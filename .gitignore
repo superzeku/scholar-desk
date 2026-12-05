@@ -1,0 +1,18 @@
+@"
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+formal-spec/.lake/
+models/
+data/
+*.gguf
+*.db
+*.db-wal
+*.db-shm
+.env
+"@ | Out-File -FilePath ".\.gitignore" -Encoding ascii
+
+git add .
+git commit -m "chore: bootstrap ScholarDesk specs, 4-ring harness, and verify gate"

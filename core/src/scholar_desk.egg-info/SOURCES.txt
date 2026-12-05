@@ -1,0 +1,8 @@
+pyproject.toml
+core/src/scholar_desk.egg-info/PKG-INFO
+core/src/scholar_desk.egg-info/SOURCES.txt
+core/src/scholar_desk.egg-info/dependency_links.txt
+core/src/scholar_desk.egg-info/entry_points.txt
+core/src/scholar_desk.egg-info/requires.txt
+core/src/scholar_desk.egg-info/top_level.txt
+core/src/scholar_desk.egg-info/SOURCES.txt

@@ -1,0 +1,11 @@
+Metadata-Version: 2.4
+Name: scholar-desk
+Version: 0.1.0
+Summary: 100% offline, local-first Academic File Organizer and Grounded Study Companion
+Requires-Python: >=3.11
+Requires-Dist: pydantic<3.0.0,>=2.0.0
+Requires-Dist: pymupdf>=1.24.0
+Provides-Extra: dev
+Requires-Dist: hypothesis>=6.100.0; extra == "dev"
+Requires-Dist: pytest>=8.0.0; extra == "dev"
+Requires-Dist: ruff>=0.6.0; extra == "dev"

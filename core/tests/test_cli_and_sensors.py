@@ -9,6 +9,7 @@ Binding contracts:
 
 from __future__ import annotations
 
+import json
 import shutil
 import sqlite3
 import subprocess
@@ -20,6 +21,7 @@ import pytest
 from scholardesk import cli
 from scholardesk.approval import ApprovalTokenStore
 from scholardesk.db import connect_ro
+from scholardesk.llm_runtime import LlamaRuntimeError, LlamaServerClient
 from scholardesk.vault import compute_sha256
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -422,3 +424,331 @@ def test_ring3_fault_injection_catches_datetime_now_in_system_prompt(tmp_path: P
     assert proc.returncode != 0
     assert "KV_CACHE_STATIC_PREFIX" in proc.stdout
     assert "core/src/triage_system_prompt.py:4" in proc.stdout
+
+
+# ---------------------------------------------------------------------------
+# 6. Slice 9b: Stage-B Local LLM Escalation wired into `sdesk organize`
+# ---------------------------------------------------------------------------
+
+
+def _make_stage_b_proposal_json(
+    *,
+    file_sha256: str,
+    src_rel_path: str,
+    target_rel_path: str,
+    subject: str,
+    doc_type: str = "notes",
+    op_type: str = "move",
+    confidence: float = 0.91,
+    rationale: str = "Classified from document preview by local Qwen3-4B.",
+) -> str:
+    return json.dumps(
+        {
+            "confidence": confidence,
+            "doc_type": doc_type,
+            "file_sha256": file_sha256,
+            "op_type": op_type,
+            "rationale": rationale,
+            "src_rel_path": src_rel_path,
+            "subject": subject,
+            "target_rel_path": target_rel_path,
+        },
+        sort_keys=True,
+    )
+
+
+def test_cli_organize_without_use_llm_makes_zero_stage_b_calls(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    vault_root = tmp_path / "vault"
+    db_path = tmp_path / "scholardesk.db"
+    assert cli.main(["init", "--vault", str(vault_root), "--db", str(db_path)]) == 0
+    capsys.readouterr()
+
+    _write_vault_file(vault_root, "inbox/CS201_Lecture06.pdf", b"cs201 lecture 6 bytes")
+    ambiguous = _write_vault_file(vault_root, "inbox/mystery_scan.txt", b"ambiguous notes")
+
+    def _forbid_llm(*_args: object, **_kwargs: object) -> str:
+        raise AssertionError("Stage-B LLM must NEVER be called when --use-llm is omitted.")
+
+    monkeypatch.setattr(LlamaServerClient, "complete_json", _forbid_llm)
+
+    rc = cli.main(["organize", "--vault", str(vault_root), "--db", str(db_path), "--dry-run"])
+    out = capsys.readouterr().out
+
+    assert rc == 0
+    assert "Stage-A" in out
+    assert "Stage-B" not in out
+    assert "Needs manual review (1): inbox/mystery_scan.txt" in out
+    assert ambiguous.is_file()
+
+
+@pytest.mark.parametrize(
+    "remote_url",
+    [
+        "https://api.openai.com",
+        "http://192.168.1.50:8080",
+        "http://10.0.0.5:8080",
+        "file:///etc/passwd",
+    ],
+)
+def test_cli_organize_use_llm_blocks_non_loopback_url_before_network_call(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    remote_url: str,
+) -> None:
+    vault_root = tmp_path / "vault"
+    db_path = tmp_path / "scholardesk.db"
+    assert cli.main(["init", "--vault", str(vault_root), "--db", str(db_path)]) == 0
+    capsys.readouterr()
+
+    _write_vault_file(vault_root, "inbox/ambiguous_remote_test.txt", b"ambiguous content")
+
+    def _forbid_llm(*_args: object, **_kwargs: object) -> str:
+        raise AssertionError("Non-loopback URL must be rejected before any LLM network call.")
+
+    monkeypatch.setattr(LlamaServerClient, "complete_json", _forbid_llm)
+
+    rc = cli.main(
+        [
+            "organize",
+            "--vault",
+            str(vault_root),
+            "--db",
+            str(db_path),
+            "--use-llm",
+            "--llm-url",
+            remote_url,
+            "--dry-run",
+        ]
+    )
+    captured = capsys.readouterr()
+
+    assert rc != 0
+    assert "NON_LOOPBACK_ENDPOINT" in (captured.out + captured.err)
+
+
+def test_cli_organize_use_llm_dry_run_escalates_only_needs_stage_b_with_zero_mutations(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    vault_root = tmp_path / "vault"
+    db_path = tmp_path / "scholardesk.db"
+    assert cli.main(["init", "--vault", str(vault_root), "--db", str(db_path)]) == 0
+    capsys.readouterr()
+
+    stage_a_src = _write_vault_file(vault_root, "inbox/CS201_Lecture07.pdf", b"cs201 lecture 7")
+    _write_vault_file(vault_root, "CS201/notes/CS201_Notes.txt", b"already organized notes")
+    ambiguous_src = _write_vault_file(
+        vault_root,
+        "inbox/mystery_algorithms_blob.txt",
+        b"Dynamic programming and graph shortest paths for CS301.",
+    )
+    ambiguous_sha = compute_sha256(ambiguous_src)
+
+    llm_prompts: list[str] = []
+
+    def _mock_complete_json(
+        self: LlamaServerClient,
+        *,
+        system_prompt: str,
+        user_prompt: str,
+        grammar: str,
+        **_kwargs: object,
+    ) -> str:
+        llm_prompts.append(user_prompt)
+        return _make_stage_b_proposal_json(
+            file_sha256=ambiguous_sha,
+            src_rel_path="inbox/mystery_algorithms_blob.txt",
+            target_rel_path="CS301/notes/mystery_algorithms_blob.txt",
+            subject="CS301",
+            doc_type="notes",
+        )
+
+    def _forbid_prompt(_prompt: str = "") -> str:
+        raise AssertionError("--dry-run --use-llm must NEVER prompt for approval.")
+
+    monkeypatch.setattr(LlamaServerClient, "complete_json", _mock_complete_json)
+    monkeypatch.setattr("builtins.input", _forbid_prompt)
+
+    rc = cli.main(
+        [
+            "organize",
+            "--vault",
+            str(vault_root),
+            "--db",
+            str(db_path),
+            "--use-llm",
+            "--dry-run",
+        ]
+    )
+    out = capsys.readouterr().out
+
+    assert rc == 0
+    # Stage-B MUST be invoked ONLY for the single needs_stage_b file
+    assert len(llm_prompts) == 1
+    assert "inbox/mystery_algorithms_blob.txt" in llm_prompts[0]
+    assert "CS201_Lecture07.pdf" not in llm_prompts[0]
+    assert "CS201_Notes.txt" not in llm_prompts[0]
+    # Diff table labels both Stage-A and Stage-B proposals
+    assert "Stage-A" in out
+    assert "Stage-B" in out
+    assert "CS201/lectures/CS201_Lecture07.pdf" in out
+    assert "CS301/notes/mystery_algorithms_blob.txt" in out
+    # Zero disk mutations and zero file_ops_log rows
+    assert stage_a_src.is_file()
+    assert ambiguous_src.is_file()
+    assert not (vault_root / "CS301/notes/mystery_algorithms_blob.txt").exists()
+
+    conn = connect_ro(db_path)
+    try:
+        assert conn.execute("SELECT COUNT(*) FROM file_ops_log").fetchone()[0] == 0
+    finally:
+        conn.close()
+
+
+def test_cli_organize_use_llm_approved_executes_stage_b_via_lean_gate_and_logs_committed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    vault_root = tmp_path / "vault"
+    db_path = tmp_path / "scholardesk.db"
+    assert cli.main(["init", "--vault", str(vault_root), "--db", str(db_path)]) == 0
+    capsys.readouterr()
+
+    ambiguous_src = _write_vault_file(
+        vault_root,
+        "inbox/unknown_quantum_doc.txt",
+        b"Quantum mechanics perturbation theory paper for PHYS401.",
+    )
+    expected_sha = compute_sha256(ambiguous_src)
+
+    def _mock_complete_json(self: LlamaServerClient, **_kwargs: object) -> str:
+        return _make_stage_b_proposal_json(
+            file_sha256=expected_sha,
+            src_rel_path="inbox/unknown_quantum_doc.txt",
+            target_rel_path="PHYS401/papers/unknown_quantum_doc.txt",
+            subject="PHYS401",
+            doc_type="paper",
+        )
+
+    monkeypatch.setattr(LlamaServerClient, "complete_json", _mock_complete_json)
+    monkeypatch.setattr("builtins.input", lambda _prompt="": "y")
+
+    rc = cli.main(
+        [
+            "organize",
+            "--vault",
+            str(vault_root),
+            "--db",
+            str(db_path),
+            "--use-llm",
+            "--llm-url",
+            "http://127.0.0.1:8080",
+        ]
+    )
+    out = capsys.readouterr().out
+
+    assert rc == 0
+    assert "Stage-B" in out
+    assert "ALLOW" in out
+    assert "COMMITTED" in out
+    assert not ambiguous_src.exists()
+    dst = vault_root / "PHYS401/papers/unknown_quantum_doc.txt"
+    assert dst.is_file()
+    assert compute_sha256(dst) == expected_sha
+
+    conn = connect_ro(db_path)
+    try:
+        row = conn.execute(
+            "SELECT file_sha256, op_type, src_rel_path, dst_rel_path, lean_verdict, human_approved, status "
+            "FROM file_ops_log"
+        ).fetchone()
+        assert row is not None
+        assert row["file_sha256"] == expected_sha
+        assert row["op_type"] == "move"
+        assert row["src_rel_path"] == "inbox/unknown_quantum_doc.txt"
+        assert row["dst_rel_path"] == "PHYS401/papers/unknown_quantum_doc.txt"
+        assert row["lean_verdict"] == "ALLOW"
+        assert row["human_approved"] == 1
+        assert row["status"] == "COMMITTED"
+    finally:
+        conn.close()
+
+
+def test_cli_organize_use_llm_declined_moves_nothing_and_logs_zero_ops(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    vault_root = tmp_path / "vault"
+    db_path = tmp_path / "scholardesk.db"
+    assert cli.main(["init", "--vault", str(vault_root), "--db", str(db_path)]) == 0
+    capsys.readouterr()
+
+    ambiguous_src = _write_vault_file(vault_root, "inbox/unknown_bio_doc.txt", b"cell biology notes")
+    expected_sha = compute_sha256(ambiguous_src)
+
+    def _mock_complete_json(self: LlamaServerClient, **_kwargs: object) -> str:
+        return _make_stage_b_proposal_json(
+            file_sha256=expected_sha,
+            src_rel_path="inbox/unknown_bio_doc.txt",
+            target_rel_path="BIO101/notes/unknown_bio_doc.txt",
+            subject="BIO101",
+            doc_type="notes",
+        )
+
+    monkeypatch.setattr(LlamaServerClient, "complete_json", _mock_complete_json)
+    monkeypatch.setattr("builtins.input", lambda _prompt="": "n")
+
+    rc = cli.main(["organize", "--vault", str(vault_root), "--db", str(db_path), "--use-llm"])
+    out = capsys.readouterr().out
+
+    assert rc == 0
+    assert "Stage-B" in out
+    assert ambiguous_src.is_file()
+    assert not (vault_root / "BIO101/notes/unknown_bio_doc.txt").exists()
+
+    conn = connect_ro(db_path)
+    try:
+        assert conn.execute("SELECT COUNT(*) FROM file_ops_log").fetchone()[0] == 0
+    finally:
+        conn.close()
+
+
+def test_cli_organize_use_llm_unreachable_server_fails_closed_to_manual_review(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    vault_root = tmp_path / "vault"
+    db_path = tmp_path / "scholardesk.db"
+    assert cli.main(["init", "--vault", str(vault_root), "--db", str(db_path)]) == 0
+    capsys.readouterr()
+
+    ambiguous_src = _write_vault_file(vault_root, "inbox/offline_ambiguous.txt", b"unclassified")
+
+    def _raise_unreachable(self: LlamaServerClient, **_kwargs: object) -> str:
+        raise LlamaRuntimeError("Local llama-server request failed: Connection refused")
+
+    monkeypatch.setattr(LlamaServerClient, "complete_json", _raise_unreachable)
+
+    rc = cli.main(
+        ["organize", "--vault", str(vault_root), "--db", str(db_path), "--use-llm", "--dry-run"]
+    )
+    out = capsys.readouterr().out
+
+    assert rc == 0
+    assert "Needs manual review (1): inbox/offline_ambiguous.txt" in out
+    assert ambiguous_src.is_file()
+
+    conn = connect_ro(db_path)
+    try:
+        assert conn.execute("SELECT COUNT(*) FROM file_ops_log").fetchone()[0] == 0
+    finally:
+        conn.close()

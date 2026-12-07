@@ -16,16 +16,25 @@ import sys
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import cast
+from typing import Literal, cast
 
 from scholardesk.db import connect_ro, init_db
 from scholardesk.file_ops import FileOpsEngine
+from scholardesk.llm_runtime import (
+    DEFAULT_HOST,
+    DEFAULT_PORT,
+    LlamaServerClient,
+    LoopbackOnlyError,
+    validate_loopback_url,
+)
 from scholardesk.schemas import ExecuteVerifiedMoveInput, MoveDiffPreview, SafeOpType, TriageProposal
 from scholardesk.triage_filter import DeterministicTriageFilter
+from scholardesk.triage_stage_b import StageBTriager
 from scholardesk.vault import VaultJail, VaultJailViolation, compute_sha256
 
 _DEFAULT_VAULT_ENV = "SCHOLARDESK_VAULT"
 _DEFAULT_DB_ENV = "SCHOLARDESK_DB"
+_DEFAULT_LLM_URL = f"http://{DEFAULT_HOST}:{DEFAULT_PORT}"
 
 
 @dataclass(frozen=True)
@@ -33,6 +42,7 @@ class _PlannedMove:
     proposal: TriageProposal
     op_type: SafeOpType
     preview: MoveDiffPreview
+    source: Literal["Stage-A", "Stage-B"] = "Stage-A"
 
 
 def _default_vault_path() -> Path:
@@ -80,8 +90,8 @@ def _scan_vault_files(vault: VaultJail, *, include_archive: bool = False) -> lis
 
 
 def _print_diff_table(planned: Sequence[_PlannedMove]) -> None:
-    headers = ("#", "Op", "Before", "After", "Verdict")
-    rows: list[tuple[str, str, str, str, str]] = []
+    headers = ("#", "Source", "Op", "Before", "After", "Verdict")
+    rows: list[tuple[str, str, str, str, str, str]] = []
     for idx, item in enumerate(planned, start=1):
         verdict_label = item.preview.lean_verdict
         if verdict_label != "ALLOW" and item.preview.error:
@@ -89,6 +99,7 @@ def _print_diff_table(planned: Sequence[_PlannedMove]) -> None:
         rows.append(
             (
                 str(idx),
+                item.source,
                 item.op_type,
                 item.proposal.src_rel_path,
                 item.proposal.target_rel_path,
@@ -170,6 +181,16 @@ def _cmd_organize(args: argparse.Namespace) -> int:
     triage_filter = DeterministicTriageFilter(vault_root=vault_root, db_path=db_path)
     engine = FileOpsEngine(vault_root=vault_root, db_path=db_path)
 
+    stage_b_triager: StageBTriager | None = None
+    if args.use_llm:
+        try:
+            validated_llm_url = validate_loopback_url(args.llm_url)
+        except LoopbackOnlyError as exc:
+            print(f"[BLOCKED] {exc.code}: {exc}", file=sys.stderr)
+            return 1
+        llm_client = LlamaServerClient(base_url=validated_llm_url)
+        stage_b_triager = StageBTriager(vault_root=vault_root, client=llm_client)
+
     planned: list[_PlannedMove] = []
     manual_review: list[str] = []
     already_organized = 0
@@ -179,18 +200,33 @@ def _cmd_organize(args: argparse.Namespace) -> int:
         if stage_a.decision == "already_organized":
             already_organized += 1
             continue
-        if stage_a.proposal is None or stage_a.proposal.op_type == "needs_manual_review":
+
+        proposal: TriageProposal | None = stage_a.proposal
+        source: Literal["Stage-A", "Stage-B"] = "Stage-A"
+
+        if stage_a.decision == "needs_stage_b":
+            if stage_b_triager is not None:
+                stage_b = stage_b_triager.triage_file(rel)
+                proposal = stage_b.proposal
+                source = "Stage-B"
+            else:
+                manual_review.append(rel)
+                continue
+
+        if proposal is None or proposal.op_type == "needs_manual_review":
             manual_review.append(rel)
             continue
 
-        safe_op = cast(SafeOpType, stage_a.proposal.op_type)
+        safe_op = cast(SafeOpType, proposal.op_type)
         preview = engine.preview_move_diff(
-            src_rel_path=stage_a.proposal.src_rel_path,
-            dst_rel_path=stage_a.proposal.target_rel_path,
-            file_sha256=stage_a.proposal.file_sha256,
+            src_rel_path=proposal.src_rel_path,
+            dst_rel_path=proposal.target_rel_path,
+            file_sha256=proposal.file_sha256,
             op_type=safe_op,
         )
-        planned.append(_PlannedMove(proposal=stage_a.proposal, op_type=safe_op, preview=preview))
+        planned.append(
+            _PlannedMove(proposal=proposal, op_type=safe_op, preview=preview, source=source)
+        )
 
     if planned:
         _print_diff_table(planned)
@@ -444,7 +480,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     org_p = subparsers.add_parser(
         "organize",
-        help="Scan Vault via Stage-A filter, show Before/After diff, prompt [y/N], and execute.",
+        help=(
+            "Scan Vault via Stage-A filter (and optional Stage-B LLM), "
+            "show Before/After diff, prompt [y/N], and execute."
+        ),
     )
     _add_shared_path_args(org_p, suppress_defaults=True)
     org_p.add_argument("rel_path", nargs="?", default=None, help="Optional single Vault-relative path.")
@@ -452,6 +491,17 @@ def build_parser() -> argparse.ArgumentParser:
         "--dry-run",
         action="store_true",
         help="Preview Before/After diff with zero disk mutations and zero approval prompt.",
+    )
+    org_p.add_argument(
+        "--use-llm",
+        action="store_true",
+        default=False,
+        help="Escalate ambiguous Stage-A files (needs_stage_b) to local loopback Stage-B Qwen3-4B.",
+    )
+    org_p.add_argument(
+        "--llm-url",
+        default=_DEFAULT_LLM_URL,
+        help=f"Loopback-only llama-server base URL (default: {_DEFAULT_LLM_URL}).",
     )
     org_p.set_defaults(handler=_cmd_organize)
 

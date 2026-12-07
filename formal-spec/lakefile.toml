@@ -1,0 +1,7 @@
+name = "scholar_desk_formal_spec"
+version = "0.1.0"
+defaultTargets = ["file_safety_kernel"]
+
+[[lean_exe]]
+name = "file_safety_kernel"
+root = "FileSafetyKernel"

@@ -1,9 +1,10 @@
-"""ScholarDesk Milestone 1 CLI (`sdesk`).
+"""ScholarDesk Milestone 1 & 2 CLI (`sdesk`).
 
 Binding contracts:
 - docs/ARCHITECTURE.md Sections 3, 5, 6, 7
 - docs/HARNESS_AND_EVALS.md Section 1 (Ring-1 Containment & Ring-4 Permissions)
 - plans/milestone-1-core-organizer.md Slice 8 & Section 6 (single-process interactive organize)
+- plans/milestone-2-local-rag.md Slice 14 (index, search, ask, sessions)
 - pyproject.toml [project.scripts] (sdesk = scholardesk.cli:main)
 """
 
@@ -20,20 +21,33 @@ from typing import Literal, cast
 
 from scholardesk.db import connect_ro, init_db
 from scholardesk.file_ops import FileOpsEngine
+from scholardesk.ingestion import DEFAULT_CHUNK_OVERLAP, DEFAULT_CHUNK_SIZE, VaultIngestor
 from scholardesk.llm_runtime import (
     DEFAULT_HOST,
     DEFAULT_PORT,
+    LlamaRuntimeError,
     LlamaServerClient,
     LoopbackOnlyError,
     validate_loopback_url,
 )
+from scholardesk.qa_engine import DEFAULT_TOP_K, GroundedQAEngine
+from scholardesk.rag_schemas import Citation
+from scholardesk.retrieval import (
+    DeterministicHashEmbedder,
+    Embedder,
+    HybridRetriever,
+    LlamaServerEmbedder,
+    SubjectFilterRequiredError,
+)
 from scholardesk.schemas import ExecuteVerifiedMoveInput, MoveDiffPreview, SafeOpType, TriageProposal
+from scholardesk.sessions import SessionNotFoundError, StudySessionStore, SubjectMismatchError
 from scholardesk.triage_filter import DeterministicTriageFilter
 from scholardesk.triage_stage_b import StageBTriager
 from scholardesk.vault import VaultJail, VaultJailViolation, compute_sha256
 
 _DEFAULT_VAULT_ENV = "SCHOLARDESK_VAULT"
 _DEFAULT_DB_ENV = "SCHOLARDESK_DB"
+_DEFAULT_LANCEDB_ENV = "SCHOLARDESK_LANCEDB"
 _DEFAULT_LLM_URL = f"http://{DEFAULT_HOST}:{DEFAULT_PORT}"
 
 
@@ -65,6 +79,61 @@ def _resolve_paths(args: argparse.Namespace) -> tuple[Path, Path]:
     vault_root = Path(vault_arg).resolve() if vault_arg else _default_vault_path().resolve()
     db_path = Path(db_arg).resolve() if db_arg else _default_db_path().resolve()
     return vault_root, db_path
+
+
+def _resolve_lancedb_path(args: argparse.Namespace, db_path: Path) -> Path:
+    lancedb_arg = getattr(args, "lancedb", None)
+    if lancedb_arg:
+        return Path(lancedb_arg).resolve(strict=False)
+    env_val = os.environ.get(_DEFAULT_LANCEDB_ENV)
+    if env_val:
+        return Path(env_val).resolve(strict=False)
+    return (db_path.parent / "lancedb").resolve(strict=False)
+
+
+def _format_pages(page_start: int, page_end: int) -> str:
+    return str(page_start) if page_start == page_end else f"{page_start}-{page_end}"
+
+
+def _truncate_snippet(text: str, *, max_len: int = 80) -> str:
+    collapsed = " ".join(text.split())
+    if len(collapsed) <= max_len:
+        return collapsed
+    return f"{collapsed[: max_len - 3].rstrip()}..."
+
+
+def _print_table(headers: Sequence[str], rows: Sequence[Sequence[str]]) -> None:
+    widths = [len(h) for h in headers]
+    for row in rows:
+        for idx, cell in enumerate(row):
+            if len(cell) > widths[idx]:
+                widths[idx] = len(cell)
+    fmt = "  ".join(f"{{:<{w}}}" for w in widths)
+    print(fmt.format(*headers))
+    print(fmt.format(*("-" * w for w in widths)))
+    for row in rows:
+        print(fmt.format(*row))
+
+
+def _print_citations_table(citations: Sequence[Citation]) -> None:
+    rows = [
+        (
+            str(idx),
+            citation.rel_path,
+            _format_pages(citation.page_start, citation.page_end),
+            citation.chunk_id,
+            _truncate_snippet(citation.quote_span, max_len=64),
+        )
+        for idx, citation in enumerate(citations, start=1)
+    ]
+    _print_table(("#", "File (rel_path)", "Pages", "Chunk ID", "Quote"), rows)
+
+
+def _build_embedder(embedder_kind: str, llm_url: str) -> Embedder:
+    if embedder_kind == "llama":
+        validated_url = validate_loopback_url(llm_url)
+        return LlamaServerEmbedder(base_url=validated_url)
+    return DeterministicHashEmbedder()
 
 
 def _scan_vault_files(vault: VaultJail, *, include_archive: bool = False) -> list[str]:
@@ -445,6 +514,320 @@ def _cmd_status(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_index(args: argparse.Namespace) -> int:
+    vault_root, db_path = _resolve_paths(args)
+    if not db_path.is_file():
+        print(f"Database not initialized: {db_path}. Run 'sdesk init' first.", file=sys.stderr)
+        return 1
+
+    lancedb_dir = _resolve_lancedb_path(args, db_path)
+    try:
+        embedder = _build_embedder(args.embedder, args.llm_url)
+    except LoopbackOnlyError as exc:
+        print(f"[BLOCKED] {exc.code}: {exc}", file=sys.stderr)
+        return 1
+
+    try:
+        retriever = HybridRetriever(
+            lancedb_dir=lancedb_dir,
+            vault_root=vault_root,
+            db_path=db_path,
+            embedder=embedder,
+        )
+    except ValueError as exc:
+        print(f"[BLOCKED] LANCEDB_OUTSIDE_VAULT_REQUIRED: {exc}", file=sys.stderr)
+        return 1
+
+    try:
+        ingestor = VaultIngestor(
+            vault_root=vault_root,
+            db_path=db_path,
+            chunk_size=args.chunk_size,
+            chunk_overlap=args.chunk_overlap,
+        )
+    except ValueError as exc:
+        print(f"Invalid chunking parameters: {exc}", file=sys.stderr)
+        return 1
+
+    indexed_count = 0
+    reindexed_count = 0
+    skipped_count = 0
+    empty_count = 0
+    chunks_written = 0
+    subjects: set[str] = set()
+
+    try:
+        if args.rel_path:
+            res = ingestor.ingest_file(args.rel_path, subject=args.course, force=args.force)
+            subjects.add(res.subject)
+            if res.status == "indexed":
+                indexed_count = 1
+            elif res.status == "reindexed":
+                reindexed_count = 1
+            elif res.status == "skipped_unchanged":
+                skipped_count = 1
+            elif res.status == "empty":
+                empty_count = 1
+            if res.chunks or res.previous_sha256 is not None:
+                chunks_written += retriever.index_chunks(
+                    res.chunks,
+                    previous_sha256=res.previous_sha256,
+                )
+        else:
+            summary = ingestor.ingest_vault(subject=args.course, force=args.force)
+            indexed_count = summary.indexed_count
+            reindexed_count = summary.reindexed_count
+            skipped_count = summary.skipped_count
+            empty_count = summary.empty_count
+            for file_res in summary.files:
+                subjects.add(file_res.subject)
+                if file_res.chunks or file_res.previous_sha256 is not None:
+                    chunks_written += retriever.index_chunks(
+                        file_res.chunks,
+                        previous_sha256=file_res.previous_sha256,
+                    )
+    except VaultJailViolation as exc:
+        print(f"[BLOCKED] {exc.code}: {exc}", file=sys.stderr)
+        return 1
+    except FileNotFoundError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+    except LlamaRuntimeError as exc:
+        print(f"[ERROR] Local embedding server unavailable: {exc}", file=sys.stderr)
+        return 1
+
+    subject_display = ", ".join(sorted(subjects)) if subjects else "none"
+    print(f"Indexed:           {indexed_count} (reindexed: {reindexed_count})")
+    print(f"Skipped unchanged: {skipped_count}")
+    if empty_count:
+        print(f"Empty files:       {empty_count}")
+    print(f"Chunks written:    {chunks_written}")
+    print(f"Subjects:          {subject_display}")
+    return 0
+
+
+def _cmd_search(args: argparse.Namespace) -> int:
+    vault_root, db_path = _resolve_paths(args)
+    if args.course is None or not args.course.strip():
+        print(
+            "[BLOCKED] SUBJECT_FILTER_REQUIRED: --course / --subject must be non-empty.",
+            file=sys.stderr,
+        )
+        return 1
+    cleaned_subject = args.course.strip()
+
+    if args.top_k < 1:
+        print(f"Invalid --top-k value: {args.top_k} (must be >= 1).", file=sys.stderr)
+        return 1
+
+    lancedb_dir = _resolve_lancedb_path(args, db_path)
+    try:
+        embedder = _build_embedder(args.embedder, args.llm_url)
+    except LoopbackOnlyError as exc:
+        print(f"[BLOCKED] {exc.code}: {exc}", file=sys.stderr)
+        return 1
+
+    try:
+        retriever = HybridRetriever(
+            lancedb_dir=lancedb_dir,
+            vault_root=vault_root,
+            db_path=db_path,
+            embedder=embedder,
+        )
+        hits = retriever.search(args.query, subject=cleaned_subject, top_k=args.top_k)
+    except SubjectFilterRequiredError as exc:
+        print(f"[BLOCKED] {exc.code}: {exc}", file=sys.stderr)
+        return 1
+    except ValueError as exc:
+        print(f"[BLOCKED] {exc}", file=sys.stderr)
+        return 1
+    except LlamaRuntimeError as exc:
+        print(f"[ERROR] Local embedding server unavailable: {exc}", file=sys.stderr)
+        return 1
+
+    if not hits:
+        print(f"No matching chunks found for subject '{cleaned_subject}'.")
+        return 0
+
+    rows = [
+        (
+            str(idx),
+            f"{hit.rrf_score:.4f}",
+            hit.rel_path,
+            _format_pages(hit.page_start, hit.page_end),
+            hit.chunk_id,
+            _truncate_snippet(hit.text, max_len=72),
+        )
+        for idx, hit in enumerate(hits, start=1)
+    ]
+    _print_table(("#", "Score", "File (rel_path)", "Pages", "Chunk ID", "Snippet"), rows)
+    return 0
+
+
+def _cmd_ask(args: argparse.Namespace) -> int:
+    vault_root, db_path = _resolve_paths(args)
+    if args.course is None or not args.course.strip():
+        print(
+            "[BLOCKED] SUBJECT_FILTER_REQUIRED: --course / --subject must be non-empty.",
+            file=sys.stderr,
+        )
+        return 1
+    cleaned_subject = args.course.strip()
+
+    if args.top_k < 1:
+        print(f"Invalid --top-k value: {args.top_k} (must be >= 1).", file=sys.stderr)
+        return 1
+
+    # Ring-1 Containment: always validate loopback URL before any retrieval or network I/O.
+    try:
+        validated_llm_url = validate_loopback_url(args.llm_url)
+        embedder = _build_embedder(args.embedder, validated_llm_url)
+    except LoopbackOnlyError as exc:
+        print(f"[BLOCKED] {exc.code}: {exc}", file=sys.stderr)
+        return 1
+
+    lancedb_dir = _resolve_lancedb_path(args, db_path)
+    try:
+        retriever = HybridRetriever(
+            lancedb_dir=lancedb_dir,
+            vault_root=vault_root,
+            db_path=db_path,
+            embedder=embedder,
+        )
+    except ValueError as exc:
+        print(f"[BLOCKED] LANCEDB_OUTSIDE_VAULT_REQUIRED: {exc}", file=sys.stderr)
+        return 1
+
+    persist_session = bool(args.session) or bool(args.save_session)
+    store: StudySessionStore | None = None
+    target_session_id: str | None = None
+    history: list[tuple[str, str]] | None = None
+
+    if persist_session:
+        if not db_path.is_file():
+            print(f"Database not initialized: {db_path}. Run 'sdesk init' first.", file=sys.stderr)
+            return 1
+        store = StudySessionStore(db_path)
+        if args.session:
+            existing = store.get_session(args.session)
+            if existing is not None:
+                if existing.subject != cleaned_subject:
+                    print(
+                        f"[BLOCKED] SUBJECT_MISMATCH: session '{existing.session_id}' is bound "
+                        f"to '{existing.subject}', not '{cleaned_subject}'.",
+                        file=sys.stderr,
+                    )
+                    return 1
+                target_session_id = existing.session_id
+                history = store.get_history_for_prompt(existing.session_id)
+            else:
+                created = store.create_session(
+                    subject=cleaned_subject,
+                    title=args.question.strip()[:80] or f"{cleaned_subject} Study Session",
+                    session_id=args.session,
+                )
+                target_session_id = created.session_id
+
+    qa_engine = GroundedQAEngine(
+        retriever=retriever,
+        llm_url=validated_llm_url,
+        top_k=args.top_k,
+    )
+    try:
+        qa_result = qa_engine.ask(
+            args.question,
+            subject=cleaned_subject,
+            top_k=args.top_k,
+            history=history,
+        )
+    except SubjectFilterRequiredError as exc:
+        print(f"[BLOCKED] {exc.code}: {exc}", file=sys.stderr)
+        return 1
+    except LoopbackOnlyError as exc:
+        print(f"[BLOCKED] {exc.code}: {exc}", file=sys.stderr)
+        return 1
+
+    if persist_session and store is not None:
+        if target_session_id is None:
+            created = store.create_session(
+                subject=cleaned_subject,
+                title=args.question.strip()[:80] or f"{cleaned_subject} Study Session",
+            )
+            target_session_id = created.session_id
+        try:
+            store.record_qa_turn(
+                target_session_id,
+                question=args.question,
+                qa_result=qa_result,
+            )
+        except (SubjectMismatchError, SessionNotFoundError) as exc:
+            print(f"[BLOCKED] {exc.code}: {exc}", file=sys.stderr)
+            return 1
+
+    answer = qa_result.answer
+    if answer.status == "REFUSED":
+        print(f"[REFUSED] {answer.refusal_reason}")
+        print(answer.answer_markdown)
+    else:
+        print(answer.answer_markdown)
+        print("\nCitations:")
+        _print_citations_table(answer.citations)
+
+    if target_session_id is not None:
+        print(f"\nSession: {target_session_id}")
+    return 0
+
+
+def _cmd_sessions(args: argparse.Namespace) -> int:
+    _vault_root, db_path = _resolve_paths(args)
+    if not db_path.is_file():
+        print(f"Database not initialized: {db_path}. Run 'sdesk init' first.", file=sys.stderr)
+        return 1
+
+    store = StudySessionStore(db_path)
+
+    if args.show:
+        session = store.get_session(args.show)
+        if session is None:
+            print(f"Study session not found: {args.show}", file=sys.stderr)
+            return 1
+        messages = store.get_messages(session.session_id)
+        print(f"Session: {session.session_id}")
+        print(f"Subject: {session.subject}")
+        print(f"Title:   {session.title}")
+        print(f"Updated: {session.updated_at}")
+        if not messages:
+            print("\nNo messages recorded in this session yet.")
+            return 0
+        print("")
+        for msg in messages:
+            print(f"Turn {msg.turn_index} [{msg.role}] ({msg.gate_verdict}):")
+            print(f"  {msg.content}")
+            if msg.citations:
+                _print_citations_table(msg.citations)
+        return 0
+
+    try:
+        sessions = store.list_sessions(subject=args.course, limit=args.limit)
+    except SubjectFilterRequiredError as exc:
+        print(f"[BLOCKED] {exc.code}: {exc}", file=sys.stderr)
+        return 1
+    except ValueError as exc:
+        print(f"Invalid arguments: {exc}", file=sys.stderr)
+        return 1
+
+    if not sessions:
+        print("No study sessions recorded yet.")
+        return 0
+
+    rows = [
+        (s.session_id, s.subject, _truncate_snippet(s.title, max_len=60), s.updated_at)
+        for s in sessions
+    ]
+    _print_table(("session_id", "subject", "title", "updated_at"), rows)
+    return 0
+
+
 def _add_shared_path_args(parser: argparse.ArgumentParser, *, suppress_defaults: bool) -> None:
     default_val: object = argparse.SUPPRESS if suppress_defaults else None
     parser.add_argument(
@@ -456,6 +839,11 @@ def _add_shared_path_args(parser: argparse.ArgumentParser, *, suppress_defaults:
         "--db",
         default=default_val,
         help="Path to the ScholarDesk SQLite WAL database file.",
+    )
+    parser.add_argument(
+        "--lancedb",
+        default=default_val,
+        help="Path to the embedded LanceDB directory (must be outside Vault).",
     )
 
 
@@ -522,6 +910,147 @@ def build_parser() -> argparse.ArgumentParser:
     status_p = subparsers.add_parser("status", help="Display Vault and SQLite status (read-only).")
     _add_shared_path_args(status_p, suppress_defaults=True)
     status_p.set_defaults(handler=_cmd_status)
+
+    index_p = subparsers.add_parser(
+        "index",
+        help="Incrementally ingest Vault documents (read-only) and index chunks into LanceDB.",
+    )
+    _add_shared_path_args(index_p, suppress_defaults=True)
+    index_p.add_argument("rel_path", nargs="?", default=None, help="Optional single Vault-relative path.")
+    index_p.add_argument(
+        "--course",
+        "--subject",
+        dest="course",
+        default=None,
+        help="Optional subject/course code override (otherwise inferred from Vault folder).",
+    )
+    index_p.add_argument(
+        "--chunk-size",
+        type=int,
+        default=DEFAULT_CHUNK_SIZE,
+        help=f"Chunk size in characters (default: {DEFAULT_CHUNK_SIZE}).",
+    )
+    index_p.add_argument(
+        "--chunk-overlap",
+        type=int,
+        default=DEFAULT_CHUNK_OVERLAP,
+        help=f"Chunk overlap in characters (default: {DEFAULT_CHUNK_OVERLAP}).",
+    )
+    index_p.add_argument(
+        "--embedder",
+        choices=("hash", "llama"),
+        default="hash",
+        help="Local offline embedder backend (default: hash).",
+    )
+    index_p.add_argument(
+        "--llm-url",
+        default=_DEFAULT_LLM_URL,
+        help=f"Loopback-only llama-server base URL for --embedder llama (default: {_DEFAULT_LLM_URL}).",
+    )
+    index_p.add_argument(
+        "--force",
+        action="store_true",
+        default=False,
+        help="Re-index files even when SHA-256 is unchanged.",
+    )
+    index_p.set_defaults(handler=_cmd_index)
+
+    search_p = subparsers.add_parser(
+        "search",
+        help="Run subject-isolated local hybrid search (LanceDB + BM25 + RRF).",
+    )
+    _add_shared_path_args(search_p, suppress_defaults=True)
+    search_p.add_argument("query", help="Search query string.")
+    search_p.add_argument(
+        "--course",
+        "--subject",
+        dest="course",
+        default=None,
+        help="Mandatory subject/course filter (prevents cross-course leakage).",
+    )
+    search_p.add_argument(
+        "--top-k",
+        type=int,
+        default=DEFAULT_TOP_K,
+        help=f"Maximum number of hits to return (default: {DEFAULT_TOP_K}).",
+    )
+    search_p.add_argument(
+        "--embedder",
+        choices=("hash", "llama"),
+        default="hash",
+        help="Local offline embedder backend (default: hash).",
+    )
+    search_p.add_argument(
+        "--llm-url",
+        default=_DEFAULT_LLM_URL,
+        help=f"Loopback-only llama-server base URL for --embedder llama (default: {_DEFAULT_LLM_URL}).",
+    )
+    search_p.set_defaults(handler=_cmd_search)
+
+    ask_p = subparsers.add_parser(
+        "ask",
+        help="Ask a grounded study question with mandatory citations and fail-closed verification.",
+    )
+    _add_shared_path_args(ask_p, suppress_defaults=True)
+    ask_p.add_argument("question", help="Study question to answer from indexed Vault documents.")
+    ask_p.add_argument(
+        "--course",
+        "--subject",
+        dest="course",
+        default=None,
+        help="Mandatory subject/course filter.",
+    )
+    ask_p.add_argument(
+        "--top-k",
+        type=int,
+        default=DEFAULT_TOP_K,
+        help=f"Number of chunks to retrieve (default: {DEFAULT_TOP_K}).",
+    )
+    ask_p.add_argument(
+        "--embedder",
+        choices=("hash", "llama"),
+        default="hash",
+        help="Local offline embedder backend (default: hash).",
+    )
+    ask_p.add_argument(
+        "--llm-url",
+        default=_DEFAULT_LLM_URL,
+        help=f"Loopback-only llama-server base URL (default: {_DEFAULT_LLM_URL}).",
+    )
+    ask_p.add_argument(
+        "--session",
+        default=None,
+        help="Optional study session_id to resume or create and persist Q&A turns.",
+    )
+    ask_p.add_argument(
+        "--save-session",
+        action="store_true",
+        default=False,
+        help="Create a new study session and persist this Q&A turn.",
+    )
+    ask_p.set_defaults(handler=_cmd_ask)
+
+    sessions_p = subparsers.add_parser(
+        "sessions",
+        help="Inspect persisted study sessions and citation logs in strict read-only mode.",
+    )
+    _add_shared_path_args(sessions_p, suppress_defaults=True)
+    sessions_p.add_argument(
+        "--course",
+        "--subject",
+        dest="course",
+        default=None,
+        help="Optional subject/course filter.",
+    )
+    sessions_p.add_argument(
+        "--show",
+        "--session",
+        dest="show",
+        default=None,
+        help="Display all turns and verified citations for a specific session_id.",
+    )
+    sessions_p.add_argument("--limit", type=int, default=20, help="Maximum sessions to list.")
+    sessions_p.set_defaults(handler=_cmd_sessions)
 
     return parser
 

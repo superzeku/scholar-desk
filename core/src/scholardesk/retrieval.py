@@ -1,0 +1,573 @@
+"""Local Hybrid Retrieval Engine: Embedded LanceDB + Pure-Python Okapi BM25 + RRF (k=60).
+
+Binding contracts:
+- docs/ARCHITECTURE.md Sections 1.2, 3, 6 (100% offline, CPU-only retrieval, storage outside Vault)
+- docs/SCHEMAS.md Section 3 (LanceDB document_chunks schema & mandatory subject pre-filter)
+- .agents/rules/security-and-eval.md Section 1 (SUBJECT_FILTER_REQUIRED, zero cross-subject leakage)
+- plans/milestone-2-local-rag.md Slice 11
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import re
+import urllib.error
+import urllib.request
+from collections import Counter
+from collections.abc import Sequence
+from pathlib import Path
+from typing import Any, Protocol
+
+import lancedb
+import pyarrow as pa
+
+from scholardesk.llm_runtime import (
+    DEFAULT_HOST,
+    DEFAULT_PORT,
+    DEFAULT_REQUEST_TIMEOUT_SECONDS,
+    LlamaRuntimeError,
+    UrlopenCallable,
+    _default_urlopen,
+    validate_loopback_url,
+)
+from scholardesk.rag_schemas import DocumentChunk, RetrievalHit
+from scholardesk.schemas import DocType
+
+DEFAULT_EMBEDDING_DIM = 1024
+DEFAULT_RRF_K = 60
+DEFAULT_TABLE_NAME = "document_chunks"
+DEFAULT_CANDIDATE_K = 25
+
+_TOKEN_RE = re.compile(r"\w+", flags=re.UNICODE)
+_SHA256_RE = re.compile(r"^[a-f0-9]{64}$")
+
+
+class SubjectFilterRequiredError(ValueError):
+    """Ring-1 containment error raised when a retrieval query omits a non-empty subject filter."""
+
+    code: str = "SUBJECT_FILTER_REQUIRED"
+
+    def __init__(
+        self,
+        message: str = "A non-empty subject filter is mandatory for all hybrid retrieval queries.",
+    ) -> None:
+        super().__init__(message)
+
+
+class Embedder(Protocol):
+    """Pluggable offline embedding interface (default 1024-dim matching Qwen3-Embedding-0.6B)."""
+
+    dim: int
+
+    def embed_documents(self, texts: Sequence[str]) -> list[list[float]]: ...
+
+    def embed_query(self, text: str) -> list[float]: ...
+
+
+def tokenize_text(text: str) -> list[str]:
+    """Extract normalized Unicode word tokens (handles Vietnamese diacritics and LaTeX identifiers)."""
+    return _TOKEN_RE.findall(text.casefold())
+
+
+def _l2_normalize(vector: list[float]) -> list[float]:
+    norm_sq = sum(val * val for val in vector)
+    if norm_sq <= 0.0 or not math.isfinite(norm_sq):
+        result = [0.0] * len(vector)
+        if result:
+            result[0] = 1.0
+        return result
+    inv_norm = 1.0 / math.sqrt(norm_sq)
+    return [float(val * inv_norm) for val in vector]
+
+
+class DeterministicHashEmbedder:
+    """Zero-network, deterministic L2-normalized feature-hashing embedder for fast offline retrieval/tests."""
+
+    def __init__(self, dim: int = DEFAULT_EMBEDDING_DIM) -> None:
+        if dim < 1:
+            raise ValueError(f"Embedding dimension must be >= 1; got {dim}.")
+        self.dim = dim
+
+    def _embed_one(self, text: str) -> list[float]:
+        tokens = tokenize_text(text)
+        if not tokens:
+            vec = [0.0] * self.dim
+            vec[0] = 1.0
+            return vec
+
+        # Combine unigrams and bigrams via signed blake2b feature hashing.
+        features: list[tuple[str, float]] = [(tok, 1.0) for tok in tokens]
+        for idx in range(len(tokens) - 1):
+            features.append((f"{tokens[idx]}::{tokens[idx + 1]}", 0.5))
+
+        vec = [0.0] * self.dim
+        for feat, weight in features:
+            digest = hashlib.blake2b(feat.encode("utf-8"), digest_size=8).digest()
+            bucket = int.from_bytes(digest[:4], "little") % self.dim
+            sign = 1.0 if (digest[4] & 1) == 0 else -1.0
+            vec[bucket] += sign * weight
+
+        return _l2_normalize(vec)
+
+    def embed_documents(self, texts: Sequence[str]) -> list[list[float]]:
+        return [self._embed_one(text) for text in texts]
+
+    def embed_query(self, text: str) -> list[float]:
+        return self._embed_one(text)
+
+
+def _extract_embedding_vector(parsed: Any) -> list[float]:
+    """Parse llama-server /embedding JSON payloads into a flat float list."""
+    raw: Any = None
+    if isinstance(parsed, dict):
+        if "embedding" in parsed:
+            raw = parsed["embedding"]
+        elif "data" in parsed and isinstance(parsed["data"], list) and parsed["data"]:
+            first = parsed["data"][0]
+            if isinstance(first, dict) and "embedding" in first:
+                raw = first["embedding"]
+    elif isinstance(parsed, list) and parsed:
+        first = parsed[0]
+        if isinstance(first, dict) and "embedding" in first:
+            raw = first["embedding"]
+
+    # Newer llama-server builds may wrap token/sequence embeddings as [[float, ...]].
+    if isinstance(raw, list) and raw and isinstance(raw[0], list):
+        raw = raw[0]
+
+    if not isinstance(raw, list) or not raw:
+        raise LlamaRuntimeError("Local llama-server returned malformed or empty embedding payload.")
+
+    result: list[float] = []
+    for item in raw:
+        if isinstance(item, bool) or not isinstance(item, (int, float)):
+            raise LlamaRuntimeError("Local llama-server embedding contains non-numeric values.")
+        val = float(item)
+        if not math.isfinite(val):
+            raise LlamaRuntimeError("Local llama-server embedding contains non-finite values.")
+        result.append(val)
+    return result
+
+
+class LlamaServerEmbedder:
+    """Loopback-only HTTP embedder targeting local llama-server /embedding endpoint."""
+
+    def __init__(
+        self,
+        base_url: str = f"http://{DEFAULT_HOST}:{DEFAULT_PORT}",
+        *,
+        dim: int = DEFAULT_EMBEDDING_DIM,
+        timeout_seconds: float = DEFAULT_REQUEST_TIMEOUT_SECONDS,
+        urlopen_fn: UrlopenCallable = _default_urlopen,
+    ) -> None:
+        if dim < 1:
+            raise ValueError(f"Embedding dimension must be >= 1; got {dim}.")
+        self.base_url = validate_loopback_url(base_url)
+        self.dim = dim
+        self.timeout_seconds = timeout_seconds
+        self._urlopen = urlopen_fn
+
+    def _embed_single(self, text: str) -> list[float]:
+        endpoint = f"{validate_loopback_url(self.base_url)}/embedding"
+        payload = json.dumps({"content": text}, sort_keys=True).encode("utf-8")
+        request = urllib.request.Request(
+            endpoint,
+            data=payload,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+
+        try:
+            with self._urlopen(request, timeout=self.timeout_seconds) as response:
+                raw_bytes = response.read()
+        except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, OSError) as exc:
+            raise LlamaRuntimeError(f"Local llama-server embedding request failed: {exc}") from exc
+
+        try:
+            parsed = json.loads(raw_bytes.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise LlamaRuntimeError(f"Malformed JSON from local llama-server /embedding: {exc}") from exc
+
+        vector = _extract_embedding_vector(parsed)
+        if len(vector) != self.dim:
+            raise LlamaRuntimeError(
+                f"Local llama-server returned embedding dim {len(vector)}; expected {self.dim}."
+            )
+
+        norm_sq = sum(val * val for val in vector)
+        if norm_sq <= 0.0:
+            raise LlamaRuntimeError("Local llama-server returned a zero-norm embedding vector.")
+        return _l2_normalize(vector)
+
+    def embed_documents(self, texts: Sequence[str]) -> list[list[float]]:
+        return [self._embed_single(text) for text in texts]
+
+    def embed_query(self, text: str) -> list[float]:
+        return self._embed_single(text)
+
+
+class OkapiBM25Index:
+    """Pure-Python Okapi BM25 lexical index (k1=1.5, b=0.75) with non-negative Lucene IDF."""
+
+    def __init__(
+        self,
+        documents: Sequence[tuple[str, str]],
+        *,
+        k1: float = 1.5,
+        b: float = 0.75,
+    ) -> None:
+        self.k1 = k1
+        self.b = b
+        self._doc_ids: list[str] = []
+        self._doc_term_freqs: list[Counter[str]] = []
+        self._doc_lengths: list[int] = []
+        self._doc_freq: Counter[str] = Counter()
+
+        for doc_id, text in documents:
+            tokens = tokenize_text(text)
+            tf = Counter(tokens)
+            self._doc_ids.append(doc_id)
+            self._doc_term_freqs.append(tf)
+            self._doc_lengths.append(len(tokens))
+            for term in tf:
+                self._doc_freq[term] += 1
+
+        self._num_docs = len(self._doc_ids)
+        self._avg_doc_len = (sum(self._doc_lengths) / self._num_docs) if self._num_docs > 0 else 0.0
+
+    def _idf(self, term: str) -> float:
+        df = self._doc_freq.get(term, 0)
+        if df == 0 or self._num_docs == 0:
+            return 0.0
+        # Non-negative Okapi BM25 IDF variant so small-corpus matches always score > 0.
+        return math.log(1.0 + (self._num_docs - df + 0.5) / (df + 0.5))
+
+    def score_all(self, query: str) -> dict[str, float]:
+        """Compute BM25 scores for all indexed documents."""
+        if self._num_docs == 0:
+            return {}
+        query_terms = tokenize_text(query)
+        if not query_terms or self._avg_doc_len <= 0.0:
+            return {doc_id: 0.0 for doc_id in self._doc_ids}
+
+        scores: dict[str, float] = {}
+        for idx, doc_id in enumerate(self._doc_ids):
+            tf_map = self._doc_term_freqs[idx]
+            doc_len = self._doc_lengths[idx]
+            norm_factor = self.k1 * (1.0 - self.b + self.b * (doc_len / self._avg_doc_len))
+            total = 0.0
+            for term in query_terms:
+                tf = tf_map.get(term, 0)
+                if tf == 0:
+                    continue
+                idf = self._idf(term)
+                total += idf * ((tf * (self.k1 + 1.0)) / (tf + norm_factor))
+            scores[doc_id] = total
+        return scores
+
+    def search(self, query: str, *, top_k: int | None = None) -> list[tuple[str, float]]:
+        """Return matching (doc_id, bm25_score) pairs with score > 0 sorted deterministically."""
+        scores = self.score_all(query)
+        ranked = [(doc_id, score) for doc_id, score in scores.items() if score > 0.0]
+        ranked.sort(key=lambda item: (-item[1], item[0]))
+        if top_k is not None:
+            return ranked[:top_k]
+        return ranked
+
+
+def rrf_fuse(
+    ranked_lists: Sequence[Sequence[str]],
+    *,
+    k: int = DEFAULT_RRF_K,
+) -> list[tuple[str, float]]:
+    """Fuse multiple ranked ID lists via Reciprocal Rank Fusion (default k=60)."""
+    if k < 1:
+        raise ValueError(f"RRF constant k must be >= 1; got {k}.")
+
+    fused: dict[str, float] = {}
+    for ranked in ranked_lists:
+        seen_in_list: set[str] = set()
+        rank = 0
+        for doc_id in ranked:
+            if doc_id in seen_in_list:
+                continue
+            seen_in_list.add(doc_id)
+            rank += 1
+            fused[doc_id] = fused.get(doc_id, 0.0) + (1.0 / (k + rank))
+
+    return sorted(fused.items(), key=lambda item: (-item[1], item[0]))
+
+
+def _validate_subject(subject: str) -> str:
+    if not isinstance(subject, str) or not subject.strip():
+        raise SubjectFilterRequiredError()
+    cleaned = subject.strip()
+    if "\x00" in cleaned:
+        raise SubjectFilterRequiredError("Subject filter must not contain null bytes.")
+    return cleaned
+
+
+def _escape_sql_literal(value: str) -> str:
+    return value.replace("'", "''")
+
+
+def _build_filter_predicate(*, subject: str, doc_type: DocType | None = None) -> str:
+    escaped_subject = _escape_sql_literal(subject)
+    predicate = f"subject = '{escaped_subject}'"
+    if doc_type is not None:
+        escaped_doc_type = _escape_sql_literal(doc_type)
+        predicate = f"{predicate} AND doc_type = '{escaped_doc_type}'"
+    return predicate
+
+
+class HybridRetriever:
+    """Offline embedded LanceDB + Pure-Python Okapi BM25 + RRF hybrid retriever."""
+
+    def __init__(
+        self,
+        *,
+        lancedb_dir: Path | str | None = None,
+        vault_root: Path | str | None = None,
+        db_path: Path | str | None = None,
+        embedder: Embedder | None = None,
+        table_name: str = DEFAULT_TABLE_NAME,
+        rrf_k: int = DEFAULT_RRF_K,
+    ) -> None:
+        if rrf_k < 1:
+            raise ValueError(f"rrf_k must be >= 1; got {rrf_k}.")
+        if lancedb_dir is None:
+            if db_path is None:
+                raise ValueError("Either lancedb_dir or db_path must be provided.")
+            resolved_lancedb = (Path(db_path).resolve(strict=False).parent / "lancedb").resolve(strict=False)
+        else:
+            resolved_lancedb = Path(lancedb_dir).resolve(strict=False)
+
+        if vault_root is not None:
+            resolved_vault = Path(vault_root).resolve(strict=False)
+            if resolved_lancedb.is_relative_to(resolved_vault):
+                raise ValueError(
+                    f"LanceDB storage must remain strictly outside the Vault root: {resolved_lancedb}"
+                )
+
+        self.lancedb_dir: Path = resolved_lancedb
+        self.db_path: Path | None = Path(db_path).resolve(strict=False) if db_path is not None else None
+        self.embedder: Embedder = embedder if embedder is not None else DeterministicHashEmbedder()
+        self.table_name: str = table_name
+        self.rrf_k: int = rrf_k
+
+    def _arrow_schema(self) -> pa.Schema:
+        return pa.schema(
+            [
+                pa.field("chunk_id", pa.string(), nullable=False),
+                pa.field("file_sha256", pa.string(), nullable=False),
+                pa.field("rel_path", pa.string(), nullable=False),
+                pa.field("filename", pa.string(), nullable=False),
+                pa.field("subject", pa.string(), nullable=False),
+                pa.field("doc_type", pa.string(), nullable=False),
+                pa.field("page_number", pa.int32(), nullable=False),
+                pa.field("page_start", pa.int32(), nullable=False),
+                pa.field("page_end", pa.int32(), nullable=False),
+                pa.field("chunk_index", pa.int32(), nullable=False),
+                pa.field("char_offset", pa.int32(), nullable=False),
+                pa.field("text", pa.string(), nullable=False),
+                pa.field("vector", pa.list_(pa.float32(), self.embedder.dim), nullable=False),
+            ]
+        )
+
+    def _connect(self) -> lancedb.DBConnection:
+        self.lancedb_dir.mkdir(parents=True, exist_ok=True)
+        return lancedb.connect(str(self.lancedb_dir))
+
+    def _table_exists(self, db: lancedb.DBConnection) -> bool:
+        if hasattr(db, "list_tables"):
+            listed = db.list_tables()
+            names = listed.tables if hasattr(listed, "tables") else list(listed)
+            return self.table_name in names
+        return self.table_name in db.table_names()
+
+    def _open_table_if_exists(self) -> lancedb.table.Table | None:
+        if not self.lancedb_dir.exists():
+            return None
+        db = lancedb.connect(str(self.lancedb_dir))
+        if not self._table_exists(db):
+            return None
+        return db.open_table(self.table_name)
+
+    def _get_or_create_table(self) -> lancedb.table.Table:
+        db = self._connect()
+        if self._table_exists(db):
+            return db.open_table(self.table_name)
+        return db.create_table(self.table_name, schema=self._arrow_schema())
+
+    def delete_by_sha256(self, file_sha256: str) -> None:
+        """Delete stale vector rows for a superseded file_sha256 using LanceDB table.delete()."""
+        if not _SHA256_RE.match(file_sha256):
+            raise ValueError(f"Invalid SHA-256 digest: {file_sha256!r}")
+        table = self._open_table_if_exists()
+        if table is None:
+            return
+        table.delete(f"file_sha256 = '{_escape_sql_literal(file_sha256)}'")
+
+    def index_chunks(
+        self,
+        chunks: Sequence[DocumentChunk],
+        *,
+        previous_sha256: str | None = None,
+    ) -> int:
+        """Incrementally upsert DocumentChunks into LanceDB and clean up stale previous_sha256 rows."""
+        if previous_sha256 is not None:
+            self.delete_by_sha256(previous_sha256)
+
+        if not chunks:
+            return 0
+
+        texts = [chunk.text for chunk in chunks]
+        vectors = self.embedder.embed_documents(texts)
+        if len(vectors) != len(chunks):
+            raise RuntimeError(
+                f"Embedder returned {len(vectors)} vectors for {len(chunks)} chunks."
+            )
+
+        table = self._get_or_create_table()
+
+        # Prevent duplicate chunk_ids on idempotent re-upsert by removing existing rows for incoming file_sha256s.
+        incoming_shas = sorted({chunk.file_sha256 for chunk in chunks})
+        for sha in incoming_shas:
+            table.delete(f"file_sha256 = '{_escape_sql_literal(sha)}'")
+
+        records: list[dict[str, Any]] = []
+        for chunk, vec in zip(chunks, vectors, strict=True):
+            if len(vec) != self.embedder.dim:
+                raise RuntimeError(
+                    f"Vector dimension mismatch: expected {self.embedder.dim}, got {len(vec)}."
+                )
+            records.append(
+                {
+                    "chunk_id": chunk.chunk_id,
+                    "file_sha256": chunk.file_sha256,
+                    "rel_path": chunk.rel_path,
+                    "filename": chunk.filename,
+                    "subject": chunk.subject,
+                    "doc_type": chunk.doc_type,
+                    "page_number": int(chunk.page_number),
+                    "page_start": int(chunk.page_start),
+                    "page_end": int(chunk.page_end),
+                    "chunk_index": int(chunk.chunk_index),
+                    "char_offset": int(chunk.char_offset),
+                    "text": chunk.text,
+                    "vector": [float(v) for v in vec],
+                }
+            )
+
+        table.add(records)
+        return len(records)
+
+    def count_chunks(self, *, subject: str | None = None) -> int:
+        """Return total indexed chunk count, optionally filtered by subject."""
+        table = self._open_table_if_exists()
+        if table is None:
+            return 0
+        if subject is None:
+            return int(table.count_rows())
+        cleaned = _validate_subject(subject)
+        return int(table.count_rows(f"subject = '{_escape_sql_literal(cleaned)}'"))
+
+    def search(
+        self,
+        query: str,
+        *,
+        subject: str,
+        top_k: int = 5,
+        doc_type: DocType | None = None,
+        candidate_k: int = DEFAULT_CANDIDATE_K,
+    ) -> list[RetrievalHit]:
+        """Run subject-isolated LanceDB dense + pure-Python Okapi BM25 + RRF hybrid retrieval."""
+        cleaned_subject = _validate_subject(subject)
+        if top_k < 1:
+            raise ValueError(f"top_k must be >= 1; got {top_k}.")
+        if candidate_k < 1:
+            raise ValueError(f"candidate_k must be >= 1; got {candidate_k}.")
+        if not query or not query.strip():
+            return []
+
+        table = self._open_table_if_exists()
+        if table is None:
+            return []
+
+        predicate = _build_filter_predicate(subject=cleaned_subject, doc_type=doc_type)
+        scoped_count = int(table.count_rows(predicate))
+        if scoped_count == 0:
+            return []
+
+        columns = [
+            "chunk_id",
+            "file_sha256",
+            "rel_path",
+            "filename",
+            "subject",
+            "doc_type",
+            "page_number",
+            "page_start",
+            "page_end",
+            "text",
+        ]
+
+        # 1. Fetch subject-scoped chunks for pure-Python Okapi BM25 lexical scoring.
+        scoped_rows: list[dict[str, Any]] = (
+            table.search().where(predicate).select(columns).limit(scoped_count).to_list()
+        )
+        rows_by_id: dict[str, dict[str, Any]] = {str(row["chunk_id"]): row for row in scoped_rows}
+
+        bm25_index = OkapiBM25Index([(str(row["chunk_id"]), str(row["text"])) for row in scoped_rows])
+        bm25_ranked = bm25_index.search(query)
+        bm25_scores: dict[str, float] = dict(bm25_ranked)
+        bm25_ids: list[str] = [doc_id for doc_id, _ in bm25_ranked]
+
+        # 2. Dense vector search in LanceDB strictly pre-filtered by subject (and optional doc_type).
+        query_vector = self.embedder.embed_query(query)
+        effective_candidate_k = min(max(candidate_k, top_k), scoped_count)
+        dense_rows: list[dict[str, Any]] = (
+            table.search(query_vector)
+            .metric("cosine")
+            .where(predicate, prefilter=True)
+            .select(columns)
+            .limit(effective_candidate_k)
+            .to_list()
+        )
+        dense_ids: list[str] = []
+        vector_scores: dict[str, float] = {}
+        for row in dense_rows:
+            cid = str(row["chunk_id"])
+            distance = float(row.get("_distance", 1.0))
+            sim = 1.0 - distance if math.isfinite(distance) else 0.0
+            dense_ids.append(cid)
+            vector_scores[cid] = sim
+            if cid not in rows_by_id:
+                rows_by_id[cid] = row
+
+        # 3. Fuse dense and BM25 rankings via Reciprocal Rank Fusion (k=60).
+        fused = rrf_fuse([dense_ids, bm25_ids], k=self.rrf_k)
+
+        hits: list[RetrievalHit] = []
+        for chunk_id, rrf_score in fused[:top_k]:
+            row = rows_by_id[chunk_id]
+            hits.append(
+                RetrievalHit(
+                    chunk_id=chunk_id,
+                    file_sha256=str(row["file_sha256"]),
+                    rel_path=str(row["rel_path"]),
+                    filename=str(row["filename"]),
+                    subject=str(row["subject"]),
+                    doc_type=row["doc_type"],
+                    page_number=int(row["page_number"]),
+                    page_start=int(row["page_start"]),
+                    page_end=int(row["page_end"]),
+                    text=str(row["text"]),
+                    vector_score=vector_scores.get(chunk_id, 0.0),
+                    bm25_score=bm25_scores.get(chunk_id, 0.0),
+                    rrf_score=rrf_score,
+                )
+            )
+        return hits

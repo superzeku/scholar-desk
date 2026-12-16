@@ -17,6 +17,7 @@ import urllib.error
 import urllib.request
 from collections import Counter
 from collections.abc import Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -322,6 +323,43 @@ def _build_filter_predicate(*, subject: str, doc_type: DocType | None = None) ->
     return predicate
 
 
+class _RerankerProtocol(Protocol):
+    """Duck-typed reranker interface (avoids circular import with scholardesk.reranker)."""
+
+    def rerank(
+        self,
+        query: str,
+        hits: Sequence[RetrievalHit],
+        top_k: int = 5,
+    ) -> list[RetrievalHit]: ...
+
+
+@dataclass(frozen=True)
+class ChunkContextResult:
+    """Read-only result of fetching a target chunk and its same-document neighboring window."""
+
+    target: DocumentChunk
+    chunks: tuple[DocumentChunk, ...]
+    window_size: int
+
+
+def _row_to_document_chunk(row: dict[str, Any]) -> DocumentChunk:
+    return DocumentChunk(
+        chunk_id=str(row["chunk_id"]),
+        file_sha256=str(row["file_sha256"]),
+        rel_path=str(row["rel_path"]),
+        filename=str(row["filename"]),
+        subject=str(row["subject"]),
+        doc_type=row["doc_type"],
+        page_number=int(row["page_number"]),
+        page_start=int(row["page_start"]),
+        page_end=int(row["page_end"]),
+        chunk_index=int(row["chunk_index"]),
+        char_offset=int(row["char_offset"]),
+        text=str(row["text"]),
+    )
+
+
 class HybridRetriever:
     """Offline embedded LanceDB + Pure-Python Okapi BM25 + RRF hybrid retriever."""
 
@@ -474,6 +512,90 @@ class HybridRetriever:
         cleaned = _validate_subject(subject)
         return int(table.count_rows(f"subject = '{_escape_sql_literal(cleaned)}'"))
 
+    def fetch_chunk_context(
+        self,
+        chunk_id: str,
+        *,
+        subject: str,
+        window_size: int = 1,
+    ) -> ChunkContextResult | None:
+        """Read-only lookup of a target chunk plus neighboring window scoped strictly to subject and rel_path."""
+        cleaned_subject = _validate_subject(subject)
+        if not isinstance(window_size, int) or isinstance(window_size, bool) or window_size < 0:
+            raise ValueError(f"window_size must be a non-negative integer; got {window_size!r}.")
+        if not isinstance(chunk_id, str) or not chunk_id.strip() or "\x00" in chunk_id:
+            return None
+
+        table = self._open_table_if_exists()
+        if table is None:
+            return None
+
+        cleaned_chunk_id = chunk_id.strip()
+        columns = [
+            "chunk_id",
+            "file_sha256",
+            "rel_path",
+            "filename",
+            "subject",
+            "doc_type",
+            "page_number",
+            "page_start",
+            "page_end",
+            "chunk_index",
+            "char_offset",
+            "text",
+        ]
+
+        escaped_subject = _escape_sql_literal(cleaned_subject)
+        escaped_chunk_id = _escape_sql_literal(cleaned_chunk_id)
+        target_predicate = f"chunk_id = '{escaped_chunk_id}' AND subject = '{escaped_subject}'"
+        target_rows: list[dict[str, Any]] = (
+            table.search().where(target_predicate).select(columns).limit(1).to_list()
+        )
+        if not target_rows:
+            return None
+
+        target = _row_to_document_chunk(target_rows[0])
+        if target.subject != cleaned_subject:
+            return None
+
+        low_idx = max(0, target.chunk_index - window_size)
+        high_idx = target.chunk_index + window_size
+        escaped_rel_path = _escape_sql_literal(target.rel_path)
+        window_predicate = (
+            f"subject = '{escaped_subject}' "
+            f"AND rel_path = '{escaped_rel_path}' "
+            f"AND chunk_index >= {low_idx} "
+            f"AND chunk_index <= {high_idx}"
+        )
+        window_count = int(table.count_rows(window_predicate))
+        if window_count <= 0:
+            return ChunkContextResult(target=target, chunks=(target,), window_size=window_size)
+
+        window_rows: list[dict[str, Any]] = (
+            table.search().where(window_predicate).select(columns).limit(window_count).to_list()
+        )
+        neighbors: list[DocumentChunk] = []
+        seen_ids: set[str] = set()
+        for row in window_rows:
+            chunk = _row_to_document_chunk(row)
+            if chunk.subject != cleaned_subject or chunk.rel_path != target.rel_path:
+                continue
+            if chunk.chunk_id in seen_ids:
+                continue
+            seen_ids.add(chunk.chunk_id)
+            neighbors.append(chunk)
+
+        if target.chunk_id not in seen_ids:
+            neighbors.append(target)
+
+        neighbors.sort(key=lambda item: (item.chunk_index, item.chunk_id))
+        return ChunkContextResult(
+            target=target,
+            chunks=tuple(neighbors),
+            window_size=window_size,
+        )
+
     def search(
         self,
         query: str,
@@ -482,6 +604,7 @@ class HybridRetriever:
         top_k: int = 5,
         doc_type: DocType | None = None,
         candidate_k: int = DEFAULT_CANDIDATE_K,
+        reranker: _RerankerProtocol | None = None,
     ) -> list[RetrievalHit]:
         """Run subject-isolated LanceDB dense + pure-Python Okapi BM25 + RRF hybrid retrieval."""
         cleaned_subject = _validate_subject(subject)
@@ -549,9 +672,10 @@ class HybridRetriever:
 
         # 3. Fuse dense and BM25 rankings via Reciprocal Rank Fusion (k=60).
         fused = rrf_fuse([dense_ids, bm25_ids], k=self.rrf_k)
+        limit = effective_candidate_k if reranker is not None else top_k
 
         hits: list[RetrievalHit] = []
-        for chunk_id, rrf_score in fused[:top_k]:
+        for chunk_id, rrf_score in fused[:limit]:
             row = rows_by_id[chunk_id]
             hits.append(
                 RetrievalHit(
@@ -570,4 +694,6 @@ class HybridRetriever:
                     rrf_score=rrf_score,
                 )
             )
+        if reranker is not None:
+            return reranker.rerank(query, hits, top_k=top_k)
         return hits

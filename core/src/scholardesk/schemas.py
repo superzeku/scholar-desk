@@ -25,8 +25,10 @@ SafeOpType = Literal["move", "rename", "archive"]
 TriageOpType = Literal["move", "rename", "archive", "needs_manual_review"]
 LeanVerdict = Literal["ALLOW", "BLOCK"]
 FileOpStatus = Literal["PENDING", "COMMITTED", "ROLLED_BACK", "BLOCKED", "FAILED"]
+TopicSourceStage = Literal["deterministic", "local_llm", "fallback"]
 
 SHA256_PATTERN = r"^[a-f0-9]{64}$"
+TOPIC_SLUG_PATTERN = r"^[a-z0-9]+(?:-[a-z0-9]+)*$"
 
 
 class StrictSchema(BaseModel):
@@ -104,3 +106,26 @@ class FileOpResult(StrictSchema):
     restored_rel_path: str | None = None
     rollback_ready: bool | None = None
     status: FileOpStatus
+
+
+class TopicProposal(StrictSchema):
+    """Immutable content-aware topic and filename proposal (zero Vault mutations)."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    confidence: float = Field(ge=0.0, le=1.0, allow_inf_nan=False)
+    proposed_filename: str = Field(min_length=1, max_length=255)
+    reason: str = Field(min_length=5, max_length=500)
+    source_rel_path: str = Field(min_length=1)
+    source_stage: TopicSourceStage
+    target_rel_path: str = Field(min_length=1)
+    topic_slug: str = Field(min_length=1, max_length=64, pattern=TOPIC_SLUG_PATTERN)
+
+
+class TopicLLMRefinement(StrictSchema):
+    """Strict JSON output contract for optional loopback-only local LLM topic refinement."""
+
+    confidence: float = Field(ge=0.0, le=1.0, allow_inf_nan=False)
+    proposed_filename: str = Field(min_length=1, max_length=255)
+    reason: str = Field(min_length=5, max_length=500)
+    topic_slug: str = Field(min_length=1, max_length=64)

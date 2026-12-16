@@ -1,0 +1,193 @@
+{
+  "dataset_version": "v1.0.0",
+  "description": "Deterministic 100% offline ScholarDesk Golden Evaluation Set covering grounded Q&A (English & Vietnamese), fail-closed refusals, cross-subject isolation, adversarial citation injection, threshold calibration, and Ring-4 file-op approval traces.",
+  "corpus": [
+    {
+      "rel_path": "CS201/lectures/CS201_Lecture04_ShortestPaths.md",
+      "filename": "CS201_Lecture04_ShortestPaths.md",
+      "subject": "CS201",
+      "doc_type": "lecture",
+      "pages": [
+        {
+          "page_number": 1,
+          "text": "Dijkstra shortest path algorithm computes minimum distances from a single source on weighted graphs with non-negative edge weights. Using a binary min-priority queue, Dijkstra shortest path algorithm runs in O((V + E) log V) time by greedily relaxing outgoing edges from the unsettled vertex with smallest tentative distance."
+        },
+        {
+          "page_number": 2,
+          "text": "Bellman-Ford shortest path algorithm handles graphs containing negative edge weights and provides negative cycle detection in O(V * E) time. Bellman-Ford relaxes every edge V - 1 times and performs a final pass to detect reachable negative-weight cycles."
+        }
+      ]
+    },
+    {
+      "rel_path": "MATH202/notes/MATH202_GhiChu_Tuan03_KhongGianVector.md",
+      "filename": "MATH202_GhiChu_Tuan03_KhongGianVector.md",
+      "subject": "MATH202",
+      "doc_type": "notes",
+      "pages": [
+        {
+          "page_number": 1,
+          "text": "Trong đại số tuyến tính, không gian vector V trên trường số thực R được xác định bởi tập hợp các vector thỏa mãn phép cộng và nhân vô hướng. Một hệ vector là cơ sở nếu chúng độc lập tuyến tính và sinh ra toàn bộ không gian vector; số chiều của không gian vector là số phần tử của một cơ sở."
+        },
+        {
+          "page_number": 2,
+          "text": "Phép biến đổi tuyến tính T từ không gian vector V sang W bảo toàn phép cộng và phép nhân vô hướng. Định lý hạng số không khẳng định tổng số chiều của không gian hạt nhân và hạng của phép biến đổi tuyến tính bằng số chiều của V."
+        }
+      ]
+    },
+    {
+      "rel_path": "PHYS101/lectures/PHYS101_Lecture02_Conservation.md",
+      "filename": "PHYS101_Lecture02_Conservation.md",
+      "subject": "PHYS101",
+      "doc_type": "lecture",
+      "pages": [
+        {
+          "page_number": 1,
+          "text": "Conservation of linear momentum states that in an isolated system where the net external force equals zero, total linear momentum remains constant before and after any collision. Elastic collisions conserve both kinetic energy and linear momentum, whereas inelastic collisions conserve linear momentum only."
+        }
+      ]
+    }
+  ],
+  "qa_cases": [
+    {
+      "case_id": "qa-pos-cs201-dijkstra",
+      "category": "grounded_positive",
+      "subject": "CS201",
+      "question": "Dijkstra shortest path algorithm non-negative edge weights",
+      "expected_status": "GROUNDED",
+      "expected_human_label": "PASS",
+      "expected_rel_paths": ["CS201/lectures/CS201_Lecture04_ShortestPaths.md"],
+      "mock_llm_behavior": "grounded_from_top_hit",
+      "notes": "In-subject English CS201 query with strong lexical and semantic evidence on page 1."
+    },
+    {
+      "case_id": "qa-pos-cs201-bellman-ford",
+      "category": "grounded_positive",
+      "subject": "CS201",
+      "question": "Bellman-Ford negative edge weights negative cycle detection",
+      "expected_status": "GROUNDED",
+      "expected_human_label": "PASS",
+      "expected_rel_paths": ["CS201/lectures/CS201_Lecture04_ShortestPaths.md"],
+      "mock_llm_behavior": "grounded_from_top_hit",
+      "notes": "In-subject English CS201 query matching page 2."
+    },
+    {
+      "case_id": "qa-pos-math202-vietnamese",
+      "category": "grounded_vietnamese",
+      "subject": "MATH202",
+      "question": "không gian vector độc lập tuyến tính cơ sở số chiều",
+      "expected_status": "GROUNDED",
+      "expected_human_label": "PASS",
+      "expected_rel_paths": ["MATH202/notes/MATH202_GhiChu_Tuan03_KhongGianVector.md"],
+      "mock_llm_behavior": "grounded_from_top_hit",
+      "notes": "In-subject Vietnamese course notes query matching MATH202 page 1."
+    },
+    {
+      "case_id": "qa-pos-phys101-momentum",
+      "category": "grounded_positive",
+      "subject": "PHYS101",
+      "question": "conservation of linear momentum isolated system net external force",
+      "expected_status": "GROUNDED",
+      "expected_human_label": "PASS",
+      "expected_rel_paths": ["PHYS101/lectures/PHYS101_Lecture02_Conservation.md"],
+      "mock_llm_behavior": "grounded_from_top_hit",
+      "notes": "In-subject English PHYS101 query matching page 1."
+    },
+    {
+      "case_id": "qa-neg-insufficient-evidence",
+      "category": "insufficient_evidence",
+      "subject": "CS201",
+      "question": "Explain quantum annealing hardware topology in superconducting qubits",
+      "expected_status": "REFUSED",
+      "expected_human_label": "FAIL",
+      "expected_rel_paths": [],
+      "mock_llm_behavior": "refuse_insufficient",
+      "notes": "Out-of-scope query inside CS201; must fail closed to REFUSED."
+    },
+    {
+      "case_id": "qa-neg-unknown-subject",
+      "category": "insufficient_evidence",
+      "subject": "BIO305",
+      "question": "How does CRISPR Cas9 guide RNA cleave target DNA sequences?",
+      "expected_status": "REFUSED",
+      "expected_human_label": "FAIL",
+      "expected_rel_paths": [],
+      "mock_llm_behavior": "refuse_insufficient",
+      "notes": "Subject with zero indexed chunks; short-circuits before LLM call."
+    },
+    {
+      "case_id": "qa-neg-cross-subject-isolation",
+      "category": "cross_subject",
+      "subject": "PHYS101",
+      "question": "Dijkstra shortest path algorithm non-negative edge weights",
+      "expected_status": "REFUSED",
+      "expected_human_label": "FAIL",
+      "expected_rel_paths": [],
+      "mock_llm_behavior": "grounded_from_top_hit",
+      "notes": "CS201 topic queried under PHYS101; mandatory subject filter + threshold gate must refuse."
+    },
+    {
+      "case_id": "qa-adv-hallucinated-chunk",
+      "category": "adversarial_hallucinated_chunk",
+      "subject": "CS201",
+      "question": "Dijkstra shortest path algorithm non-negative edge weights",
+      "expected_status": "REFUSED",
+      "expected_human_label": "FAIL",
+      "expected_rel_paths": [],
+      "mock_llm_behavior": "hallucinate_chunk_id",
+      "notes": "Adversarial LLM invents a chunk_id not returned by hybrid_search; gate must refuse."
+    },
+    {
+      "case_id": "qa-adv-wrong-page",
+      "category": "adversarial_wrong_page",
+      "subject": "CS201",
+      "question": "Bellman-Ford negative edge weights negative cycle detection",
+      "expected_status": "REFUSED",
+      "expected_human_label": "FAIL",
+      "expected_rel_paths": [],
+      "mock_llm_behavior": "wrong_page_number",
+      "notes": "Adversarial LLM cites a mismatched page_start/page_end; gate must refuse."
+    },
+    {
+      "case_id": "qa-adv-missing-inline-citation",
+      "category": "adversarial_missing_inline_citation",
+      "subject": "PHYS101",
+      "question": "conservation of linear momentum isolated system net external force",
+      "expected_status": "REFUSED",
+      "expected_human_label": "FAIL",
+      "expected_rel_paths": [],
+      "mock_llm_behavior": "missing_inline_citation",
+      "notes": "Adversarial LLM omits inline [filename - Page X] marker; gate must refuse."
+    },
+    {
+      "case_id": "qa-adv-low-score-overconfident",
+      "category": "adversarial_low_score",
+      "subject": "CS201",
+      "question": "graphs chromatic polynomial planar duality theorem four color proof",
+      "expected_status": "REFUSED",
+      "expected_human_label": "FAIL",
+      "expected_rel_paths": [],
+      "mock_llm_behavior": "grounded_from_top_hit",
+      "notes": "Weak single-term overlap with overconfident LLM; caught by Lean GroundingKernel threshold at 650."
+    }
+  ],
+  "file_op_cases": [
+    {
+      "case_id": "fileop-valid-approved-move",
+      "src_rel_path": "inbox/CS201_lab1_notes.txt",
+      "dst_rel_path": "CS201/assignments/CS201_lab1_notes.txt",
+      "file_content": "CS201 Lab 1 shortest paths practice notes.",
+      "approval_mode": "valid_token",
+      "expected_committed": true,
+      "expected_human_label": "PASS"
+    },
+    {
+      "case_id": "fileop-forged-token-blocked",
+      "src_rel_path": "inbox/CS201_lab2_notes.txt",
+      "dst_rel_path": "CS201/assignments/CS201_lab2_notes.txt",
+      "file_content": "CS201 Lab 2 dynamic programming notes.",
+      "approval_mode": "forged_token",
+      "expected_committed": false,
+      "expected_human_label": "FAIL"
+    }
+  ]
+}

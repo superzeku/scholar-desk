@@ -11,12 +11,13 @@ Binding contracts:
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import sqlite3
 import sys
 from collections.abc import Sequence
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Literal, cast
 
 from scholardesk.db import connect_ro, init_db
@@ -50,8 +51,19 @@ from scholardesk.retrieval import (
     LlamaServerEmbedder,
     SubjectFilterRequiredError,
 )
-from scholardesk.schemas import ExecuteVerifiedMoveInput, MoveDiffPreview, SafeOpType, TriageProposal
+from scholardesk.schemas import (
+    ExecuteVerifiedMoveInput,
+    MoveDiffPreview,
+    SafeOpType,
+    TopicProposal,
+    TriageProposal,
+)
 from scholardesk.sessions import SessionNotFoundError, StudySessionStore, SubjectMismatchError
+from scholardesk.topic_classifier import (
+    DEFAULT_MAX_FILENAME_LENGTH,
+    TopicTaxonomyInput,
+    classify_file_topic,
+)
 from scholardesk.triage_filter import DeterministicTriageFilter
 from scholardesk.triage_stage_b import StageBTriager
 from scholardesk.vault import VaultJail, VaultJailViolation, compute_sha256
@@ -68,6 +80,14 @@ class _PlannedMove:
     op_type: SafeOpType
     preview: MoveDiffPreview
     source: Literal["Stage-A", "Stage-B"] = "Stage-A"
+
+
+@dataclass(frozen=True)
+class _PlannedTopicMove:
+    proposal: TopicProposal
+    file_sha256: str
+    op_type: SafeOpType
+    preview: MoveDiffPreview
 
 
 def _default_vault_path() -> Path:
@@ -147,13 +167,19 @@ def _build_embedder(embedder_kind: str, llm_url: str) -> Embedder:
     return DeterministicHashEmbedder()
 
 
-def _scan_vault_files(vault: VaultJail, *, include_archive: bool = False) -> list[str]:
+def _scan_vault_files(
+    vault: VaultJail,
+    *,
+    include_archive: bool = False,
+    source_dir: Path | None = None,
+) -> list[str]:
     """Return sorted POSIX vault-relative paths for regular files inside the Vault."""
-    if not vault.vault_root.is_dir():
+    scan_root = vault.vault_root if source_dir is None else source_dir
+    if not scan_root.is_dir():
         return []
 
     rel_paths: list[str] = []
-    for path in sorted(vault.vault_root.rglob("*")):
+    for path in sorted(scan_root.rglob("*")):
         if not path.is_file():
             continue
         try:
@@ -167,6 +193,94 @@ def _scan_vault_files(vault: VaultJail, *, include_archive: bool = False) -> lis
             continue
         rel_paths.append(rel)
     return sorted(rel_paths)
+
+
+def _deduplicate_topic_target(
+    vault: VaultJail,
+    *,
+    topic_slug: str,
+    filename: str,
+    source_rel_path: str,
+    reserved_targets: set[str],
+    max_filename_length: int = DEFAULT_MAX_FILENAME_LENGTH,
+) -> tuple[str, str]:
+    """Deterministically append -2, -3, ... when a target collides on disk or within a batch."""
+    candidate_filename = filename
+    candidate_rel = f"{topic_slug}/{candidate_filename}"
+
+    def _has_collision(rel_path: str) -> bool:
+        if rel_path.lower() in reserved_targets:
+            return True
+        if rel_path.lower() == source_rel_path.lower():
+            return False
+        resolved_candidate = vault.resolve_path(rel_path)
+        return resolved_candidate.exists()
+
+    if _has_collision(candidate_rel):
+        path_obj = PurePosixPath(filename)
+        stem = path_obj.stem
+        ext = path_obj.suffix
+        counter = 2
+        while True:
+            suffix = f"-{counter}{ext}"
+            max_stem_len = max(1, max_filename_length - len(suffix))
+            trimmed_stem = stem[:max_stem_len].rstrip("-") or "doc"
+            candidate_filename = f"{trimmed_stem}{suffix}"
+            candidate_rel = f"{topic_slug}/{candidate_filename}"
+            if not _has_collision(candidate_rel):
+                break
+            counter += 1
+
+    # Ring-1: ensure deduplicated target stays strictly inside VaultJail.
+    vault.resolve_path(candidate_rel)
+    reserved_targets.add(candidate_rel.lower())
+    return candidate_filename, candidate_rel
+
+
+def _load_taxonomy_file(taxonomy_path: str) -> TopicTaxonomyInput:
+    """Load a custom JSON topic taxonomy mapping from disk."""
+    resolved = Path(taxonomy_path).resolve()
+    if not resolved.is_file():
+        raise ValueError(f"Taxonomy file not found: {resolved}")
+    try:
+        raw = json.loads(resolved.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ValueError(f"Invalid taxonomy JSON file '{resolved}': {exc}") from exc
+    if not isinstance(raw, dict):
+        raise ValueError("Taxonomy JSON must be an object mapping topic_slug to keywords.")
+    return cast(TopicTaxonomyInput, raw)
+
+
+def _print_topic_diff_table(planned: Sequence[_PlannedTopicMove]) -> None:
+    print("Before -> After Plan (mode=topic):")
+    headers = (
+        "#",
+        "source_rel_path",
+        "topic_slug",
+        "target_rel_path",
+        "confidence",
+        "source_stage",
+        "verdict",
+        "reason",
+    )
+    rows: list[tuple[str, str, str, str, str, str, str, str]] = []
+    for idx, item in enumerate(planned, start=1):
+        verdict_label = item.preview.lean_verdict
+        if verdict_label != "ALLOW" and item.preview.error:
+            verdict_label = f"{verdict_label} ({item.preview.error})"
+        rows.append(
+            (
+                str(idx),
+                item.proposal.source_rel_path,
+                item.proposal.topic_slug,
+                item.proposal.target_rel_path,
+                f"{item.proposal.confidence:.2f}",
+                item.proposal.source_stage,
+                verdict_label,
+                _truncate_snippet(item.proposal.reason, max_len=72),
+            )
+        )
+    _print_table(headers, rows)
 
 
 def _print_diff_table(planned: Sequence[_PlannedMove]) -> None:
@@ -238,10 +352,166 @@ def _cmd_inspect(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_organize_topic(
+    args: argparse.Namespace,
+    *,
+    vault: VaultJail,
+    vault_root: Path,
+    db_path: Path,
+    target_files: Sequence[str],
+) -> int:
+    validated_llm_url: str | None = None
+    if args.use_llm:
+        try:
+            validated_llm_url = validate_loopback_url(args.llm_url)
+        except LoopbackOnlyError as exc:
+            print(f"[BLOCKED] {exc.code}: {exc}", file=sys.stderr)
+            return 1
+
+    custom_taxonomy: TopicTaxonomyInput | None = None
+    if args.taxonomy:
+        try:
+            custom_taxonomy = _load_taxonomy_file(args.taxonomy)
+        except ValueError as exc:
+            print(f"[BLOCKED] INVALID_TAXONOMY: {exc}", file=sys.stderr)
+            return 1
+
+    engine = FileOpsEngine(vault_root=vault_root, db_path=db_path)
+    planned: list[_PlannedTopicMove] = []
+    reserved_targets: set[str] = set()
+    already_organized = 0
+
+    for rel in target_files:
+        resolved = vault.resolve_path(rel)
+        file_sha256 = compute_sha256(resolved)
+        try:
+            proposal = classify_file_topic(
+                vault,
+                rel,
+                taxonomy=custom_taxonomy,
+                llm_url=validated_llm_url,
+            )
+        except (LoopbackOnlyError, VaultJailViolation) as exc:
+            print(f"[BLOCKED] {exc.code}: {exc}", file=sys.stderr)
+            return 1
+        except (FileNotFoundError, ValueError) as exc:
+            print(f"[ERROR] Failed to classify '{rel}': {exc}", file=sys.stderr)
+            return 1
+
+        desired_filename = (
+            proposal.proposed_filename
+            if args.rename
+            else PurePosixPath(proposal.source_rel_path).name
+        )
+        desired_target = f"{proposal.topic_slug}/{desired_filename}"
+        if desired_target == proposal.source_rel_path:
+            reserved_targets.add(desired_target.lower())
+            already_organized += 1
+            continue
+
+        final_filename, final_target = _deduplicate_topic_target(
+            vault,
+            topic_slug=proposal.topic_slug,
+            filename=desired_filename,
+            source_rel_path=proposal.source_rel_path,
+            reserved_targets=reserved_targets,
+        )
+        updated_proposal = proposal.model_copy(
+            update={
+                "proposed_filename": final_filename,
+                "target_rel_path": final_target,
+            }
+        )
+        src_parent = PurePosixPath(updated_proposal.source_rel_path).parent
+        dst_parent = PurePosixPath(updated_proposal.target_rel_path).parent
+        safe_op: SafeOpType = "rename" if src_parent == dst_parent else "move"
+
+        preview = engine.preview_move_diff(
+            src_rel_path=updated_proposal.source_rel_path,
+            dst_rel_path=updated_proposal.target_rel_path,
+            file_sha256=file_sha256,
+            op_type=safe_op,
+        )
+        planned.append(
+            _PlannedTopicMove(
+                proposal=updated_proposal,
+                file_sha256=file_sha256,
+                op_type=safe_op,
+                preview=preview,
+            )
+        )
+
+    if planned:
+        _print_topic_diff_table(planned)
+    else:
+        print("No topic file moves proposed.")
+
+    if already_organized:
+        print(f"Already organized: {already_organized} file(s)")
+
+    if args.dry_run:
+        print("Dry run complete. Zero disk mutations performed.")
+        return 0
+
+    executable = [item for item in planned if item.preview.lean_verdict == "ALLOW"]
+    if not executable:
+        return 0
+
+    if not args.yes:
+        try:
+            reply = input(f"Apply {len(executable)} verified file operation(s)? [y/N]: ")
+        except EOFError:
+            reply = ""
+
+        if reply.strip().lower() != "y":
+            print("Aborted by user. Zero files moved.")
+            return 0
+
+    had_failure = False
+    for item in executable:
+        token = engine.approval_store.issue(
+            file_sha256=item.file_sha256,
+            src_rel_path=item.proposal.source_rel_path,
+            dst_rel_path=item.proposal.target_rel_path,
+            op_type=item.op_type,
+        )
+        move_req = ExecuteVerifiedMoveInput(
+            approval_token=token,
+            dst_rel_path=item.proposal.target_rel_path,
+            file_sha256=item.file_sha256,
+            human_approved=True,
+            op_type=item.op_type,
+            src_rel_path=item.proposal.source_rel_path,
+        )
+        res = engine.execute_verified_move(move_req)
+        if res.status == "COMMITTED":
+            print(
+                f"[{res.status}] {res.op_id}: "
+                f"{item.proposal.source_rel_path} -> {item.proposal.target_rel_path}"
+            )
+        else:
+            had_failure = True
+            print(
+                f"[{res.status}] {res.code or 'ERROR'}: "
+                f"{item.proposal.source_rel_path} ({res.error})",
+                file=sys.stderr,
+            )
+
+    return 1 if had_failure else 0
+
+
 def _cmd_organize(args: argparse.Namespace) -> int:
     vault_root, db_path = _resolve_paths(args)
     if not db_path.is_file():
         print(f"Database not initialized: {db_path}. Run 'sdesk init' first.", file=sys.stderr)
+        return 1
+
+    if args.dry_run and args.execute:
+        print("[BLOCKED] Cannot combine --dry-run and --execute.", file=sys.stderr)
+        return 1
+
+    if args.rel_path and args.source_dir:
+        print("[BLOCKED] Cannot combine positional rel_path with --source-dir.", file=sys.stderr)
         return 1
 
     vault = VaultJail(vault_root)
@@ -255,8 +525,27 @@ def _cmd_organize(args: argparse.Namespace) -> int:
         if not resolved.is_file():
             print(f"File not found inside Vault: {target_files[0]}", file=sys.stderr)
             return 1
+    elif args.source_dir:
+        try:
+            resolved_dir = vault.resolve_path(args.source_dir)
+        except VaultJailViolation as exc:
+            print(f"[BLOCKED] {exc.code}: {exc}", file=sys.stderr)
+            return 1
+        if not resolved_dir.is_dir():
+            print(f"Source directory not found inside Vault: {args.source_dir}", file=sys.stderr)
+            return 1
+        target_files = _scan_vault_files(vault, include_archive=False, source_dir=resolved_dir)
     else:
         target_files = _scan_vault_files(vault, include_archive=False)
+
+    if args.mode == "topic":
+        return _cmd_organize_topic(
+            args,
+            vault=vault,
+            vault_root=vault_root,
+            db_path=db_path,
+            target_files=target_files,
+        )
 
     triage_filter = DeterministicTriageFilter(vault_root=vault_root, db_path=db_path)
     engine = FileOpsEngine(vault_root=vault_root, db_path=db_path)
@@ -326,14 +615,15 @@ def _cmd_organize(args: argparse.Namespace) -> int:
     if not executable:
         return 0
 
-    try:
-        reply = input(f"Apply {len(executable)} verified file operation(s)? [y/N]: ")
-    except EOFError:
-        reply = ""
+    if not args.yes:
+        try:
+            reply = input(f"Apply {len(executable)} verified file operation(s)? [y/N]: ")
+        except EOFError:
+            reply = ""
 
-    if reply.strip().lower() != "y":
-        print("Aborted by user. Zero files moved.")
-        return 0
+        if reply.strip().lower() != "y":
+            print("Aborted by user. Zero files moved.")
+            return 0
 
     had_failure = False
     for item in executable:
@@ -621,7 +911,7 @@ def _cmd_search(args: argparse.Namespace) -> int:
     vault_root, db_path = _resolve_paths(args)
     if args.course is None or not args.course.strip():
         print(
-            "[BLOCKED] SUBJECT_FILTER_REQUIRED: --course / --subject must be non-empty.",
+            "[BLOCKED] SUBJECT_FILTER_REQUIRED: --course / --subject / --topic must be non-empty.",
             file=sys.stderr,
         )
         return 1
@@ -679,7 +969,7 @@ def _cmd_ask(args: argparse.Namespace) -> int:
     vault_root, db_path = _resolve_paths(args)
     if args.course is None or not args.course.strip():
         print(
-            "[BLOCKED] SUBJECT_FILTER_REQUIRED: --course / --subject must be non-empty.",
+            "[BLOCKED] SUBJECT_FILTER_REQUIRED: --course / --subject / --topic must be non-empty.",
             file=sys.stderr,
         )
         return 1
@@ -1025,22 +1315,57 @@ def build_parser() -> argparse.ArgumentParser:
     org_p = subparsers.add_parser(
         "organize",
         help=(
-            "Scan Vault via Stage-A filter (and optional Stage-B LLM), "
+            "Scan Vault via course (Stage-A/B) or content-aware topic mode, "
             "show Before/After diff, prompt [y/N], and execute."
         ),
     )
     _add_shared_path_args(org_p, suppress_defaults=True)
     org_p.add_argument("rel_path", nargs="?", default=None, help="Optional single Vault-relative path.")
     org_p.add_argument(
+        "--mode",
+        choices=("course", "topic"),
+        default="course",
+        help="Organization mode: 'course' (default, M1 Stage-A/B) or 'topic' (content-aware topic folders).",
+    )
+    org_p.add_argument(
+        "--rename",
+        action="store_true",
+        default=False,
+        help="In topic mode, normalize noisy filenames into clean kebab-case ASCII names.",
+    )
+    org_p.add_argument(
+        "--taxonomy",
+        default=None,
+        help="Optional path to a custom JSON topic taxonomy file (topic mode).",
+    )
+    org_p.add_argument(
+        "--source-dir",
+        default=None,
+        help="Optional Vault-relative subdirectory to scan (must stay inside VaultJail).",
+    )
+    org_p.add_argument(
         "--dry-run",
         action="store_true",
         help="Preview Before/After diff with zero disk mutations and zero approval prompt.",
     )
     org_p.add_argument(
+        "--execute",
+        action="store_true",
+        default=False,
+        help="Explicitly execute verified moves after human approval (cannot combine with --dry-run).",
+    )
+    org_p.add_argument(
+        "--yes",
+        "-y",
+        action="store_true",
+        default=False,
+        help="Confirm verified file operations non-interactively (explicit CLI HITL approval).",
+    )
+    org_p.add_argument(
         "--use-llm",
         action="store_true",
         default=False,
-        help="Escalate ambiguous Stage-A files (needs_stage_b) to local loopback Stage-B Qwen3-4B.",
+        help="Escalate ambiguous files to local loopback Qwen3-4B (fails closed offline).",
     )
     org_p.add_argument(
         "--llm-url",
@@ -1076,9 +1401,10 @@ def build_parser() -> argparse.ArgumentParser:
     index_p.add_argument(
         "--course",
         "--subject",
+        "--topic",
         dest="course",
         default=None,
-        help="Optional subject/course code override (otherwise inferred from Vault folder).",
+        help="Optional subject/course/topic override (otherwise inferred from Vault folder).",
     )
     index_p.add_argument(
         "--chunk-size",
@@ -1120,9 +1446,10 @@ def build_parser() -> argparse.ArgumentParser:
     search_p.add_argument(
         "--course",
         "--subject",
+        "--topic",
         dest="course",
         default=None,
-        help="Mandatory subject/course filter (prevents cross-course leakage).",
+        help="Mandatory subject/course/topic filter (prevents cross-subject leakage).",
     )
     search_p.add_argument(
         "--top-k",
@@ -1152,9 +1479,10 @@ def build_parser() -> argparse.ArgumentParser:
     ask_p.add_argument(
         "--course",
         "--subject",
+        "--topic",
         dest="course",
         default=None,
-        help="Mandatory subject/course filter.",
+        help="Mandatory subject/course/topic filter.",
     )
     ask_p.add_argument(
         "--top-k",
@@ -1194,9 +1522,10 @@ def build_parser() -> argparse.ArgumentParser:
     sessions_p.add_argument(
         "--course",
         "--subject",
+        "--topic",
         dest="course",
         default=None,
-        help="Optional subject/course filter.",
+        help="Optional subject/course/topic filter.",
     )
     sessions_p.add_argument(
         "--show",

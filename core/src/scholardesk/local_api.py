@@ -14,8 +14,8 @@ import socket
 import sqlite3
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from pathlib import Path
-from typing import Any
+from pathlib import Path, PurePosixPath
+from typing import Any, Literal
 
 from pydantic import Field, ValidationError
 
@@ -50,6 +50,8 @@ from scholardesk.retrieval import (
 )
 from scholardesk.schemas import DocType, ExecuteVerifiedMoveInput, SafeOpType, StrictSchema
 from scholardesk.sessions import SessionNotFoundError, StudySessionStore, SubjectMismatchError
+from scholardesk.topic_classifier import DEFAULT_MAX_FILENAME_LENGTH, classify_file_topic
+from scholardesk.vault import VaultJail, VaultJailViolation, compute_sha256
 
 DEFAULT_API_HOST = "127.0.0.1"
 DEFAULT_API_PORT = 8765
@@ -62,6 +64,7 @@ class SearchRequest(StrictSchema):
 
     query: str = Field(min_length=1)
     subject: str = ""
+    topic: str | None = None
     top_k: int = Field(default=DEFAULT_TOP_K, ge=1, le=50)
     doc_type: DocType | None = None
 
@@ -71,6 +74,7 @@ class AskRequest(StrictSchema):
 
     question: str = Field(min_length=1)
     subject: str = ""
+    topic: str | None = None
     top_k: int = Field(default=DEFAULT_TOP_K, ge=1, le=50)
     llm_url: str | None = None
     session_id: str | None = None
@@ -81,10 +85,16 @@ class AskRequest(StrictSchema):
 class TriagePreviewRequest(StrictSchema):
     """Strict JSON request schema for `POST /triage/preview` (read-only diff + Lean verdict)."""
 
-    src_rel_path: str = Field(min_length=1)
-    dst_rel_path: str = Field(min_length=1)
-    file_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    mode: Literal["direct", "course", "topic"] = "direct"
+    src_rel_path: str | None = None
+    dst_rel_path: str | None = None
+    file_sha256: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
     op_type: SafeOpType = "move"
+    rename: bool = False
+    source_dir: str | None = None
+    use_llm: bool = False
+    llm_url: str | None = None
+    taxonomy: dict[str, dict[str, float] | list[str]] | None = None
 
 
 class TriageExecuteRequest(StrictSchema):
@@ -96,6 +106,8 @@ class TriageExecuteRequest(StrictSchema):
     file_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
     human_approved: bool = False
     op_type: SafeOpType = "move"
+    mode: Literal["direct", "course", "topic"] = "direct"
+    rename: bool = False
 
 
 class _RerankingRetrieverAdapter:
@@ -135,6 +147,91 @@ def _check_db_readable(db_path: Path) -> bool:
             conn.close()
     except (OSError, sqlite3.Error):
         return False
+
+
+def _resolve_subject_or_topic(
+    subject: str,
+    topic: str | None,
+) -> tuple[str | None, tuple[int, str, str] | None]:
+    """Resolve `subject` or its alias `topic`, enforcing non-empty and non-conflicting values."""
+    cleaned_subject = subject.strip()
+    cleaned_topic = topic.strip() if topic is not None else ""
+    if cleaned_subject and cleaned_topic and cleaned_subject != cleaned_topic:
+        return None, (
+            400,
+            "INVALID_REQUEST",
+            "Conflicting 'subject' and 'topic' values provided.",
+        )
+    resolved = cleaned_subject or cleaned_topic
+    if not resolved:
+        return None, (
+            400,
+            "SUBJECT_FILTER_REQUIRED",
+            "Field 'subject' (or 'topic') must be a non-empty string.",
+        )
+    return resolved, None
+
+
+def _scan_api_vault_files(vault: VaultJail, *, source_dir: Path | None = None) -> list[str]:
+    """Return sorted POSIX vault-relative paths for regular files inside Vault (excluding _archive)."""
+    scan_root = vault.vault_root if source_dir is None else source_dir
+    if not scan_root.is_dir():
+        return []
+    rel_paths: list[str] = []
+    for path in sorted(scan_root.rglob("*")):
+        if not path.is_file():
+            continue
+        try:
+            rel = vault.to_rel_path(path)
+        except VaultJailViolation:
+            continue
+        parts = rel.split("/")
+        if any(part.startswith(".") for part in parts):
+            continue
+        if parts[0] == "_archive":
+            continue
+        rel_paths.append(rel)
+    return sorted(rel_paths)
+
+
+def _deduplicate_api_topic_target(
+    vault: VaultJail,
+    *,
+    topic_slug: str,
+    filename: str,
+    source_rel_path: str,
+    reserved_targets: set[str],
+    max_filename_length: int = DEFAULT_MAX_FILENAME_LENGTH,
+) -> tuple[str, str]:
+    """Deterministically append -2, -3, ... when a target collides on disk or within a batch."""
+    candidate_filename = filename
+    candidate_rel = f"{topic_slug}/{candidate_filename}"
+
+    def _has_collision(rel_path: str) -> bool:
+        if rel_path.lower() in reserved_targets:
+            return True
+        if rel_path.lower() == source_rel_path.lower():
+            return False
+        return vault.resolve_path(rel_path).exists()
+
+    if _has_collision(candidate_rel):
+        path_obj = PurePosixPath(filename)
+        stem = path_obj.stem
+        ext = path_obj.suffix
+        counter = 2
+        while True:
+            suffix = f"-{counter}{ext}"
+            max_stem_len = max(1, max_filename_length - len(suffix))
+            trimmed_stem = stem[:max_stem_len].rstrip("-") or "doc"
+            candidate_filename = f"{trimmed_stem}{suffix}"
+            candidate_rel = f"{topic_slug}/{candidate_filename}"
+            if not _has_collision(candidate_rel):
+                break
+            counter += 1
+
+    vault.resolve_path(candidate_rel)
+    reserved_targets.add(candidate_rel.lower())
+    return candidate_filename, candidate_rel
 
 
 def _parse_positive_int_query(params: dict[str, list[str]], key: str, default: int) -> int:
@@ -358,13 +455,13 @@ class _LocalAPIHandler(BaseHTTPRequestHandler):
             return
 
         subject: str | None = None
-        if "subject" in params:
-            raw_subject = params["subject"][0]
+        if "subject" in params or "topic" in params:
+            raw_subject = params["subject"][0] if "subject" in params else params["topic"][0]
             if not raw_subject.strip():
                 self._send_error_json(
                     400,
                     "SUBJECT_FILTER_REQUIRED",
-                    "Query parameter 'subject' must be non-empty when provided.",
+                    "Query parameter 'subject' (or 'topic') must be non-empty when provided.",
                 )
                 return
             subject = raw_subject.strip()
@@ -466,13 +563,10 @@ class _LocalAPIHandler(BaseHTTPRequestHandler):
             self._send_error_json(400, "INVALID_REQUEST", _format_validation_error(exc))
             return
 
-        cleaned_subject = req.subject.strip()
-        if not cleaned_subject:
-            self._send_error_json(
-                400,
-                "SUBJECT_FILTER_REQUIRED",
-                "Field 'subject' must be a non-empty string.",
-            )
+        cleaned_subject, err = _resolve_subject_or_topic(req.subject, req.topic)
+        if err is not None or cleaned_subject is None:
+            status_code, code, message = err or (400, "SUBJECT_FILTER_REQUIRED", "Missing subject.")
+            self._send_error_json(status_code, code, message)
             return
 
         try:
@@ -509,13 +603,10 @@ class _LocalAPIHandler(BaseHTTPRequestHandler):
             self._send_error_json(400, "INVALID_REQUEST", _format_validation_error(exc))
             return
 
-        cleaned_subject = req.subject.strip()
-        if not cleaned_subject:
-            self._send_error_json(
-                400,
-                "SUBJECT_FILTER_REQUIRED",
-                "Field 'subject' must be a non-empty string.",
-            )
+        cleaned_subject, err = _resolve_subject_or_topic(req.subject, req.topic)
+        if err is not None or cleaned_subject is None:
+            status_code, code, message = err or (400, "SUBJECT_FILTER_REQUIRED", "Missing subject.")
+            self._send_error_json(status_code, code, message)
             return
 
         target_llm_url = self.server.llm_url
@@ -621,6 +712,132 @@ class _LocalAPIHandler(BaseHTTPRequestHandler):
             },
         )
 
+    def _handle_triage_preview_topic(self, req: TriagePreviewRequest) -> None:
+        validated_llm_url: str | None = None
+        if req.use_llm or req.llm_url is not None:
+            raw_llm_url = req.llm_url if req.llm_url is not None else self.server.llm_url
+            try:
+                validated_llm_url = validate_loopback_url(raw_llm_url)
+            except LoopbackOnlyError as exc:
+                self._send_error_json(400, exc.code, str(exc))
+                return
+
+        vault = self.server.file_ops.vault
+        if req.src_rel_path is not None and req.source_dir is not None:
+            self._send_error_json(
+                400,
+                "INVALID_REQUEST",
+                "Cannot combine 'src_rel_path' and 'source_dir' in the same preview request.",
+            )
+            return
+
+        if req.src_rel_path is not None:
+            if not req.src_rel_path.strip():
+                self._send_error_json(400, "INVALID_REQUEST", "Field 'src_rel_path' must be non-empty.")
+                return
+            try:
+                resolved = vault.resolve_path(req.src_rel_path)
+            except VaultJailViolation as exc:
+                self._send_error_json(403, exc.code, str(exc))
+                return
+            if not resolved.is_file():
+                self._send_error_json(404, "FILE_NOT_FOUND", f"Vault file not found: {req.src_rel_path}")
+                return
+            target_files = [vault.to_rel_path(resolved)]
+        elif req.source_dir is not None:
+            if not req.source_dir.strip():
+                self._send_error_json(400, "INVALID_REQUEST", "Field 'source_dir' must be non-empty.")
+                return
+            try:
+                resolved_dir = vault.resolve_path(req.source_dir)
+            except VaultJailViolation as exc:
+                self._send_error_json(403, exc.code, str(exc))
+                return
+            if not resolved_dir.is_dir():
+                self._send_error_json(404, "DIR_NOT_FOUND", f"Vault directory not found: {req.source_dir}")
+                return
+            target_files = _scan_api_vault_files(vault, source_dir=resolved_dir)
+        else:
+            target_files = _scan_api_vault_files(vault)
+
+        proposals: list[dict[str, Any]] = []
+        reserved_targets: set[str] = set()
+        already_organized = 0
+
+        for rel in target_files:
+            resolved = vault.resolve_path(rel)
+            file_sha256 = compute_sha256(resolved)
+            try:
+                proposal = classify_file_topic(
+                    vault,
+                    rel,
+                    taxonomy=req.taxonomy,
+                    llm_url=validated_llm_url if req.use_llm else None,
+                )
+            except LoopbackOnlyError as exc:
+                self._send_error_json(400, exc.code, str(exc))
+                return
+            except VaultJailViolation as exc:
+                self._send_error_json(403, exc.code, str(exc))
+                return
+            except (FileNotFoundError, ValueError) as exc:
+                self._send_error_json(400, "INVALID_REQUEST", str(exc))
+                return
+
+            desired_filename = (
+                proposal.proposed_filename
+                if req.rename
+                else PurePosixPath(proposal.source_rel_path).name
+            )
+            desired_target = f"{proposal.topic_slug}/{desired_filename}"
+            if desired_target == proposal.source_rel_path:
+                reserved_targets.add(desired_target.lower())
+                already_organized += 1
+                continue
+
+            final_filename, final_target = _deduplicate_api_topic_target(
+                vault,
+                topic_slug=proposal.topic_slug,
+                filename=desired_filename,
+                source_rel_path=proposal.source_rel_path,
+                reserved_targets=reserved_targets,
+            )
+            src_parent = PurePosixPath(proposal.source_rel_path).parent
+            dst_parent = PurePosixPath(final_target).parent
+            safe_op: SafeOpType = "rename" if src_parent == dst_parent else "move"
+
+            preview = self.server.file_ops.preview_move_diff(
+                src_rel_path=proposal.source_rel_path,
+                dst_rel_path=final_target,
+                file_sha256=file_sha256,
+                op_type=safe_op,
+            )
+            proposals.append(
+                {
+                    "confidence": proposal.confidence,
+                    "dst_rel_path": final_target,
+                    "file_sha256": file_sha256,
+                    "op_type": safe_op,
+                    "preview": preview.model_dump(),
+                    "proposed_filename": final_filename,
+                    "reason": proposal.reason,
+                    "source_stage": proposal.source_stage,
+                    "src_rel_path": proposal.source_rel_path,
+                    "topic_slug": proposal.topic_slug,
+                }
+            )
+
+        payload: dict[str, Any] = {
+            "already_organized": already_organized,
+            "mode": "topic",
+            "ok": True,
+            "proposals": proposals,
+            "rename": req.rename,
+        }
+        if req.src_rel_path is not None and len(proposals) == 1:
+            payload["preview"] = proposals[0]["preview"]
+        self._send_json(200, payload)
+
     def _handle_triage_preview(self) -> None:
         body = self._read_json_body()
         if body is None:
@@ -629,6 +846,18 @@ class _LocalAPIHandler(BaseHTTPRequestHandler):
             req = TriagePreviewRequest.model_validate(body)
         except ValidationError as exc:
             self._send_error_json(400, "INVALID_REQUEST", _format_validation_error(exc))
+            return
+
+        if req.mode == "topic":
+            self._handle_triage_preview_topic(req)
+            return
+
+        if not req.src_rel_path or not req.dst_rel_path or not req.file_sha256:
+            self._send_error_json(
+                400,
+                "INVALID_REQUEST",
+                "Fields 'src_rel_path', 'dst_rel_path', and 'file_sha256' are required when mode != 'topic'.",
+            )
             return
 
         preview = self.server.file_ops.preview_move_diff(

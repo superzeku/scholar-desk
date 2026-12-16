@@ -16,3 +16,6 @@ data/
 
 git add .
 git commit -m "chore: bootstrap ScholarDesk specs, 4-ring harness, and verify gate"
+graphify-out/
+
+graphify-out/

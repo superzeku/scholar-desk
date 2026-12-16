@@ -1,7 +1,11 @@
 name = "scholar_desk_formal_spec"
 version = "0.1.0"
-defaultTargets = ["file_safety_kernel"]
+defaultTargets = ["file_safety_kernel", "grounding_kernel"]
 
 [[lean_exe]]
 name = "file_safety_kernel"
 root = "FileSafetyKernel"
+
+[[lean_exe]]
+name = "grounding_kernel"
+root = "GroundingKernel"

@@ -20,6 +20,14 @@ from pathlib import Path
 from typing import Literal, cast
 
 from scholardesk.db import connect_ro, init_db
+from scholardesk.eval_runner import (
+    DEFAULT_GOLDEN_DATASET_PATH,
+    format_eval_report,
+    list_eval_runs,
+    persist_eval_run,
+    run_calibration_sweep,
+    run_eval_suite,
+)
 from scholardesk.file_ops import FileOpsEngine
 from scholardesk.ingestion import DEFAULT_CHUNK_OVERLAP, DEFAULT_CHUNK_SIZE, VaultIngestor
 from scholardesk.llm_runtime import (
@@ -28,10 +36,13 @@ from scholardesk.llm_runtime import (
     LlamaRuntimeError,
     LlamaServerClient,
     LoopbackOnlyError,
+    validate_loopback_host,
     validate_loopback_url,
 )
+from scholardesk.local_api import DEFAULT_API_HOST, DEFAULT_API_PORT, create_local_api_server
 from scholardesk.qa_engine import DEFAULT_TOP_K, GroundedQAEngine
 from scholardesk.rag_schemas import Citation
+from scholardesk.reranker import DEFAULT_GROUNDING_THRESHOLD_X1000
 from scholardesk.retrieval import (
     DeterministicHashEmbedder,
     Embedder,
@@ -828,6 +839,151 @@ def _cmd_sessions(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_eval(args: argparse.Namespace) -> int:
+    _vault_root, db_path = _resolve_paths(args)
+
+    if args.history:
+        if not db_path.is_file():
+            print(f"Database not initialized: {db_path}. Run 'sdesk init' first.", file=sys.stderr)
+            return 1
+        try:
+            runs = list_eval_runs(db_path, limit=args.limit)
+        except (ValueError, sqlite3.Error) as exc:
+            print(f"Failed to read eval_metrics: {exc}", file=sys.stderr)
+            return 1
+        if not runs:
+            print("No evaluation runs persisted yet.")
+            return 0
+        rows = [
+            (
+                r.run_id,
+                r.dataset_version,
+                f"{r.citation_rate:.3f}",
+                f"{r.search_before_answer_rate:.3f}",
+                f"{r.refusal_accuracy:.3f}",
+                f"{r.approval_before_move_rate:.3f}",
+                str(r.false_pass_count),
+                r.created_at,
+            )
+            for r in runs
+        ]
+        _print_table(
+            ("run_id", "dataset", "cite", "search", "refusal", "approval", "false_pass", "created_at"),
+            rows,
+        )
+        return 0
+
+    if args.threshold < 0 or args.threshold > 1000:
+        print(f"Invalid --threshold value: {args.threshold} (must be in 0..1000).", file=sys.stderr)
+        return 1
+
+    validated_llm_url: str | None = None
+    if args.llm_url is not None:
+        try:
+            validated_llm_url = validate_loopback_url(args.llm_url)
+        except LoopbackOnlyError as exc:
+            print(f"[BLOCKED] {exc.code}: {exc}", file=sys.stderr)
+            return 1
+
+    dataset_path = Path(args.dataset).resolve() if args.dataset else DEFAULT_GOLDEN_DATASET_PATH
+    if not dataset_path.is_file():
+        print(f"Golden eval dataset not found: {dataset_path}", file=sys.stderr)
+        return 1
+
+    if args.calibrate:
+        sweep = run_calibration_sweep(dataset_path=dataset_path)
+        rows = [
+            (
+                str(pt.min_threshold_x1000),
+                str(pt.grounded_count),
+                str(pt.refused_count),
+                str(pt.calibration.true_pass),
+                str(pt.calibration.false_fail),
+                str(pt.calibration.false_pass_count),
+                str(pt.calibration.true_fail),
+                "PASS" if pt.gate_passed else "FAIL",
+            )
+            for pt in sweep.points
+        ]
+        print(f"Calibration Sweep ({sweep.dataset_version}):")
+        _print_table(
+            ("threshold", "grounded", "refused", "true_pass", "false_fail", "false_pass", "true_fail", "gate"),
+            rows,
+        )
+        if sweep.recommended_threshold_x1000 is not None:
+            print(f"\nRecommended threshold: {sweep.recommended_threshold_x1000}/1000")
+            return 0
+        print("\nRecommended threshold: NONE (all thresholds had False Pass > 0)", file=sys.stderr)
+        return 1
+
+    if args.persist and not db_path.is_file():
+        print(f"Database not initialized: {db_path}. Run 'sdesk init' first.", file=sys.stderr)
+        return 1
+
+    report = run_eval_suite(
+        dataset_path=dataset_path,
+        min_threshold_x1000=args.threshold,
+        llm_url=validated_llm_url,
+        enable_gpu_probe=bool(args.gpu_probe),
+    )
+    print(format_eval_report(report))
+
+    if args.persist:
+        run_id = persist_eval_run(db_path, report)
+        print(f"\nPersisted eval run: {run_id}")
+
+    if (
+        report.calibration.false_pass_count > 0
+        or report.search_before_answer_rate < 1.0
+        or report.approval_before_move_rate < 1.0
+        or not report.gate_passed
+    ):
+        return 1
+    return 0
+
+
+def _cmd_serve(args: argparse.Namespace) -> int:
+    vault_root, db_path = _resolve_paths(args)
+    lancedb_dir = _resolve_lancedb_path(args, db_path)
+
+    # Ring-1 Containment: reject non-loopback host or LLM URL BEFORE binding any socket.
+    try:
+        validated_host = validate_loopback_host(args.host)
+        validated_llm_url = validate_loopback_url(args.llm_url)
+        embedder = _build_embedder(args.embedder, validated_llm_url)
+    except LoopbackOnlyError as exc:
+        print(f"[BLOCKED] {exc.code}: {exc}", file=sys.stderr)
+        return 1
+
+    try:
+        server = create_local_api_server(
+            host=validated_host,
+            port=args.port,
+            vault_root=vault_root,
+            db_path=db_path,
+            lancedb_dir=lancedb_dir,
+            llm_url=validated_llm_url,
+            embedder=embedder,
+            min_threshold_x1000=args.threshold,
+        )
+    except LoopbackOnlyError as exc:
+        print(f"[BLOCKED] {exc.code}: {exc}", file=sys.stderr)
+        return 1
+    except (ValueError, OSError) as exc:
+        print(f"[ERROR] Failed to start local API server: {exc}", file=sys.stderr)
+        return 1
+
+    print(f"ScholarDesk local API listening on {server.base_url} (loopback-only)")
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.shutdown()
+        server.server_close()
+    return 0
+
+
 def _add_shared_path_args(parser: argparse.ArgumentParser, *, suppress_defaults: bool) -> None:
     default_val: object = argparse.SUPPRESS if suppress_defaults else None
     parser.add_argument(
@@ -1051,6 +1207,89 @@ def build_parser() -> argparse.ArgumentParser:
     )
     sessions_p.add_argument("--limit", type=int, default=20, help="Maximum sessions to list.")
     sessions_p.set_defaults(handler=_cmd_sessions)
+
+    eval_p = subparsers.add_parser(
+        "eval",
+        help="Run offline behavioral trace evals, calibration sweep, or inspect eval_metrics history.",
+    )
+    _add_shared_path_args(eval_p, suppress_defaults=True)
+    eval_p.add_argument(
+        "--dataset",
+        default=None,
+        help=f"Path to Golden Eval JSON dataset (default: {DEFAULT_GOLDEN_DATASET_PATH}).",
+    )
+    eval_p.add_argument(
+        "--threshold",
+        type=int,
+        default=DEFAULT_GROUNDING_THRESHOLD_X1000,
+        help=f"Lean GroundingKernel min_threshold_x1000 (0..1000, default: {DEFAULT_GROUNDING_THRESHOLD_X1000}).",
+    )
+    eval_p.add_argument(
+        "--calibrate",
+        action="store_true",
+        default=False,
+        help="Run threshold calibration sweep (False-Pass -> 0) and print recommended threshold.",
+    )
+    eval_p.add_argument(
+        "--persist",
+        action="store_true",
+        default=False,
+        help="Persist evaluation metrics to SQLite WAL eval_metrics table.",
+    )
+    eval_p.add_argument(
+        "--history",
+        action="store_true",
+        default=False,
+        help="List persisted eval_metrics runs in strict read-only mode.",
+    )
+    eval_p.add_argument("--limit", type=int, default=20, help="Maximum history rows to display.")
+    eval_p.add_argument(
+        "--llm-url",
+        default=None,
+        help="Optional loopback-only llama-server URL (defaults to offline deterministic mock LLM).",
+    )
+    eval_p.add_argument(
+        "--gpu-probe",
+        action="store_true",
+        default=False,
+        help="Probe local nvidia-smi for peak GPU VRAM usage (MB).",
+    )
+    eval_p.set_defaults(handler=_cmd_eval)
+
+    serve_p = subparsers.add_parser(
+        "serve",
+        help="Start loopback-only (127.0.0.1) local HTTP JSON API bridge for the ScholarDesk UI.",
+    )
+    _add_shared_path_args(serve_p, suppress_defaults=True)
+    serve_p.add_argument(
+        "--host",
+        default=DEFAULT_API_HOST,
+        help=f"Loopback bind host ONLY (default: {DEFAULT_API_HOST}).",
+    )
+    serve_p.add_argument(
+        "--port",
+        type=int,
+        default=DEFAULT_API_PORT,
+        help=f"Loopback bind port (default: {DEFAULT_API_PORT}).",
+    )
+    serve_p.add_argument(
+        "--embedder",
+        choices=("hash", "llama"),
+        default="hash",
+        help="Local offline embedder backend (default: hash).",
+    )
+    serve_p.add_argument(
+        "--llm-url",
+        default=_DEFAULT_LLM_URL,
+        help=f"Loopback-only llama-server base URL (default: {_DEFAULT_LLM_URL}).",
+    )
+    serve_p.add_argument(
+        "--threshold",
+        type=int,
+        default=DEFAULT_GROUNDING_THRESHOLD_X1000,
+        help=f"Lean GroundingKernel min_threshold_x1000 (default: {DEFAULT_GROUNDING_THRESHOLD_X1000}).",
+    )
+    serve_p.set_defaults(handler=_cmd_serve)
 
     return parser
 

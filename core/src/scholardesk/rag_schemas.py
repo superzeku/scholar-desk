@@ -101,6 +101,7 @@ class RetrievalHit(StrictSchema):
     vector_score: float = Field(allow_inf_nan=False)
     bm25_score: float = Field(allow_inf_nan=False)
     rrf_score: float = Field(ge=0.0, allow_inf_nan=False)
+    rerank_score: float | None = Field(default=None, ge=0.0, le=1.0, allow_inf_nan=False)
 
     @model_validator(mode="after")
     def _validate_page_bounds(self) -> RetrievalHit:
@@ -187,3 +188,52 @@ class StudyMessageRecord(StrictSchema):
     chunk_ids: list[str] = Field(default_factory=list)
     gate_verdict: GateVerdict = "NA"
     created_at: str = Field(min_length=1)
+
+
+class GroundingRetrievedHit(StrictSchema):
+    """Single retrieved hit entry sent to Lean 4 GroundingKernel (integer score_x1000)."""
+
+    chunk_id: str = Field(min_length=1)
+    rel_path: str = Field(min_length=1)
+    page_start: int = Field(ge=1)
+    page_end: int = Field(ge=1)
+    score_x1000: int = Field(ge=0, le=1000)
+
+    @model_validator(mode="after")
+    def _validate_page_bounds(self) -> GroundingRetrievedHit:
+        if self.page_end < self.page_start:
+            raise ValueError(f"page_end ({self.page_end}) must be >= page_start ({self.page_start}).")
+        return self
+
+
+class GroundingCitedChunk(StrictSchema):
+    """Single cited chunk pointer sent to Lean 4 GroundingKernel."""
+
+    chunk_id: str = Field(min_length=1)
+    rel_path: str = Field(min_length=1)
+    page_start: int = Field(ge=1)
+    page_end: int = Field(ge=1)
+
+    @model_validator(mode="after")
+    def _validate_page_bounds(self) -> GroundingCitedChunk:
+        if self.page_end < self.page_start:
+            raise ValueError(f"page_end ({self.page_end}) must be >= page_start ({self.page_start}).")
+        return self
+
+
+class GroundingKernelInput(StrictSchema):
+    """Input JSON contract for Lean 4 GroundingKernel (formal-spec/GroundingKernel.lean)."""
+
+    search_executed: bool
+    subject_matched: bool
+    has_inline_citations: bool
+    min_threshold_x1000: int = Field(default=650, ge=0, le=1000)
+    retrieved_hits: list[GroundingRetrievedHit] = Field(default_factory=list)
+    citations: list[GroundingCitedChunk] = Field(default_factory=list)
+
+
+class GroundingKernelVerdict(StrictSchema):
+    """Output JSON contract from Lean 4 GroundingKernel (docs/TOOLS_SPEC.md Section 4.2)."""
+
+    reasons: list[str] = Field(default_factory=list)
+    verdict: GroundingStatus

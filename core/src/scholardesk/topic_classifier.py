@@ -54,6 +54,11 @@ _NOISE_TOKEN_RE = re.compile(
 _LONG_NUMERIC_ID_RE = re.compile(r"(?<![a-z0-9])\d{9,}(?![a-z0-9])")
 _LONG_HEX_HASH_RE = re.compile(r"(?<![a-z0-9])(?=[a-f0-9]{10,}(?![a-z0-9]))(?=.*\d)(?=.*[a-f])[a-f0-9]+(?![a-z0-9])")
 _SQL_QUERY_STRUCTURE_RE = re.compile(r"\bselect\b.{1,100}\bfrom\b.{1,100}\bwhere\b", re.IGNORECASE | re.DOTALL)
+_CPP_LANG_TOKEN_RE = re.compile(r"(?<![a-z0-9])c\+\+(?![a-z0-9+])", re.IGNORECASE)
+_CSHARP_LANG_TOKEN_RE = re.compile(r"(?<![a-z0-9])c#(?![a-z0-9#])", re.IGNORECASE)
+_FILENAME_SEPARATOR_RE = re.compile(r"[_\-\.]+")
+
+FILENAME_KEYWORD_WEIGHT_MULTIPLIER = 2.2
 
 TopicTaxonomyInput = Mapping[str, Mapping[str, float] | Sequence[str]]
 
@@ -121,7 +126,9 @@ DEFAULT_TOPIC_TAXONOMY: dict[str, dict[str, float]] = {
         "học sâu": 4.0,
         "transformer": 3.5,
         "large language model": 4.0,
+        "large language models": 4.0,
         "llm": 3.0,
+        "llms": 3.0,
         "attention mechanism": 3.5,
         "self-attention": 3.5,
         "backpropagation": 3.5,
@@ -402,6 +409,8 @@ def propose_clean_filename(
 
     # Strip noisy suffixes, parenthesized counters, and long ISBN/hash tokens.
     folded = _fold_diacritics(raw_stem)
+    folded = _CPP_LANG_TOKEN_RE.sub("cpp", folded)
+    folded = _CSHARP_LANG_TOKEN_RE.sub("csharp", folded)
     folded = _PAREN_NOISE_RE.sub(" ", folded)
     folded = _LONG_NUMERIC_ID_RE.sub(" ", folded)
     folded = _LONG_HEX_HASH_RE.sub(" ", folded)
@@ -479,6 +488,7 @@ def _score_taxonomy(
     """Score folded content + filename against weighted taxonomy keywords."""
     folded_content = _fold_diacritics(content_snippet)
     folded_filename = _fold_diacritics(filename_stem)
+    folded_filename_spaced = _FILENAME_SEPARATOR_RE.sub(" ", folded_filename)
 
     scores: dict[str, float] = {}
     matched_terms: dict[str, list[str]] = {}
@@ -498,14 +508,14 @@ def _score_taxonomy(
         for kw, weight in keywords.items():
             pattern = _compile_keyword_pattern(kw)
             content_count = len(pattern.findall(folded_content))
-            filename_hit = bool(pattern.search(folded_filename))
+            filename_hit = bool(pattern.search(folded_filename) or pattern.search(folded_filename_spaced))
 
             if content_count > 0:
                 # Diminishing returns for repeated occurrences of the same keyword.
                 total_score += weight * (1.0 + 0.25 * min(content_count - 1, 4))
                 hits.append(kw)
             if filename_hit:
-                total_score += weight * 0.85
+                total_score += weight * FILENAME_KEYWORD_WEIGHT_MULTIPLIER
                 if kw not in hits:
                     hits.append(kw)
 

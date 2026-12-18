@@ -13,6 +13,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shutil
 import sqlite3
 import sys
 from collections.abc import Sequence
@@ -131,6 +132,20 @@ def _truncate_snippet(text: str, *, max_len: int = 80) -> str:
     if len(collapsed) <= max_len:
         return collapsed
     return f"{collapsed[: max_len - 3].rstrip()}..."
+
+
+def _truncate_middle(text: str, *, max_len: int = 40) -> str:
+    collapsed = " ".join(text.split())
+    if len(collapsed) <= max_len:
+        return collapsed
+    if max_len <= 3:
+        return collapsed[:max_len]
+    keep = max_len - 3
+    head = (keep + 1) // 2
+    tail = keep - head
+    if tail <= 0:
+        return f"{collapsed[:head]}..."
+    return f"{collapsed[:head]}...{collapsed[-tail:]}"
 
 
 def _print_table(headers: Sequence[str], rows: Sequence[Sequence[str]]) -> None:
@@ -263,21 +278,40 @@ def _print_topic_diff_table(planned: Sequence[_PlannedTopicMove]) -> None:
         "verdict",
         "reason",
     )
-    rows: list[tuple[str, str, str, str, str, str, str, str]] = []
-    for idx, item in enumerate(planned, start=1):
+    verdict_labels: list[str] = []
+    for item in planned:
         verdict_label = item.preview.lean_verdict
         if verdict_label != "ALLOW" and item.preview.error:
             verdict_label = f"{verdict_label} ({item.preview.error})"
+        verdict_labels.append(verdict_label)
+
+    # Compute sane per-column width caps so long paths never wrap or corrupt PowerShell output.
+    idx_width = max(len(headers[0]), len(str(len(planned))))
+    topic_width = max([len(headers[2]), *(len(item.proposal.topic_slug) for item in planned)])
+    conf_width = len(headers[4])
+    stage_width = max([len(headers[5]), *(len(item.proposal.source_stage) for item in planned)])
+    verdict_width = max([len(headers[6]), *(len(v) for v in verdict_labels)])
+    separators_width = 2 * (len(headers) - 1)
+    fixed_width = idx_width + topic_width + conf_width + stage_width + verdict_width + separators_width
+
+    term_width = shutil.get_terminal_size(fallback=(160, 24)).columns
+    available = max(54, term_width - fixed_width)
+    src_max = min(40, max(18, int(available * 0.36)))
+    dst_max = min(40, max(18, int(available * 0.36)))
+    reason_max = min(40, max(16, available - src_max - dst_max))
+
+    rows: list[tuple[str, str, str, str, str, str, str, str]] = []
+    for idx, (item, verdict_label) in enumerate(zip(planned, verdict_labels, strict=True), start=1):
         rows.append(
             (
                 str(idx),
-                item.proposal.source_rel_path,
+                _truncate_middle(item.proposal.source_rel_path, max_len=src_max),
                 item.proposal.topic_slug,
-                item.proposal.target_rel_path,
+                _truncate_middle(item.proposal.target_rel_path, max_len=dst_max),
                 f"{item.proposal.confidence:.2f}",
                 item.proposal.source_stage,
                 verdict_label,
-                _truncate_snippet(item.proposal.reason, max_len=72),
+                _truncate_snippet(item.proposal.reason, max_len=reason_max),
             )
         )
     _print_table(headers, rows)

@@ -265,6 +265,40 @@ class TestContentDrivenClassification:
         assert "PAGE_FOUR_SHOULD_NOT_APPEAR" not in snippet
         assert "PAGE_FIVE_SHOULD_NOT_APPEAR" not in snippet
 
+    def test_filename_title_outweighs_incidental_copyright_page_keywords(self, tmp_path: Path) -> None:
+        vault = tmp_path / "vault"
+        vault.mkdir()
+
+        stewart_name = "Stewart J., Clegg D., Watson S. Calculus. Early Transcendentals 9ed 2020.pdf"
+        _create_pdf(
+            vault / stewart_name,
+            [
+                "Cengage Learning. All rights reserved. Printed in the United States of America.",
+                (
+                    "Library of Congress Control Number: 2019940201. "
+                    "Publisher catalog: Mathematics and Statistics Division. "
+                    "Statistics and reference catalog information."
+                ),
+            ],
+        )
+        p_calc = classify_file_topic(vault, stewart_name)
+        assert p_calc.topic_slug == "calculus"
+        assert p_calc.source_stage == "deterministic"
+        assert p_calc.confidence >= 0.65
+
+        llm_book_name = "Hands-On_Large_Language_Models_-_Jay_Alammar.pdf"
+        _create_pdf(
+            vault / llm_book_name,
+            [
+                "O'Reilly Media, Inc. Copyright 2024. Printed in the United States of America.",
+                "Covers Python tooling and practical workflows for modern AI practitioners.",
+            ],
+        )
+        p_dl = classify_file_topic(vault, llm_book_name)
+        assert p_dl.topic_slug == "deep-learning"
+        assert p_dl.source_stage == "deterministic"
+        assert p_dl.confidence >= 0.65
+
 
 # ---------------------------------------------------------------------------
 # 2. Smart Filename Normalization Tests
@@ -287,6 +321,13 @@ class TestSmartFilenameNormalizer:
             ("quy hoạch dong.doc", "quy-hoach-dong.doc"),
             ("  Deep__Learning   Notes___copy  .MD ", "deep-learning-notes.md"),
             ("Lecture_04_a1b2c3d4e5f67890.pptx", "lecture-04.pptx"),
+            ("C++.pdf", "cpp.pdf"),
+            ("c++ (1).pdf", "cpp.pdf"),
+            ("Intro_to_C++_Pointers.pdf", "intro-to-cpp-pointers.pdf"),
+            ("C#.pdf", "csharp.pdf"),
+            ("Effective C# (2).pdf", "effective-csharp.pdf"),
+            ("Learn_C++_and_C#.pdf", "learn-cpp-and-csharp.pdf"),
+            ("basic++notes.pdf", "basic-notes.pdf"),
         ],
     )
     def test_cleans_noisy_names_and_preserves_extension(self, raw_name: str, expected: str) -> None:

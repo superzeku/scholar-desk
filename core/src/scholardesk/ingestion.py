@@ -105,6 +105,22 @@ def infer_doc_type_from_rel_path(rel_path: str) -> DocType:
     return "other"
 
 
+def _suppress_mupdf_diagnostics() -> None:
+    """Suppress noisy C-level MuPDF stderr warnings/errors without swallowing Python exceptions."""
+    tools = getattr(pymupdf, "TOOLS", None)
+    if tools is None:
+        return
+    display_errors = getattr(tools, "mupdf_display_errors", None)
+    if callable(display_errors):
+        display_errors(False)
+    display_warnings = getattr(tools, "mupdf_display_warnings", None)
+    if callable(display_warnings):
+        display_warnings(False)
+
+
+_suppress_mupdf_diagnostics()
+
+
 def _normalize_newlines(text: str) -> str:
     return text.replace("\r\n", "\n").replace("\r", "\n")
 
@@ -626,6 +642,7 @@ def extract_pages(path: Path) -> list[tuple[int, str]]:
         raise ValueError(f"Unsupported file extension '{suffix}' for ingestion: {path.name}")
 
     if suffix == ".pdf":
+        _suppress_mupdf_diagnostics()
         pages: list[tuple[int, str]] = []
         with pymupdf.open(str(path)) as doc:
             for page_idx, page in enumerate(doc, start=1):

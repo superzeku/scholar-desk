@@ -303,18 +303,20 @@ _FIXED_REFINEMENT_SCHEMA_SEGMENT = json.dumps(
     sort_keys=True,
 )
 
-TOPIC_REFINEMENT_GBNF = r"""
-root ::= "{" ws
-  "\"confidence\"" ws ":" ws probability "," ws
-  "\"proposed_filename\"" ws ":" ws json-string "," ws
-  "\"reason\"" ws ":" ws json-string "," ws
-  "\"topic_slug\"" ws ":" ws json-string ws
-"}"
-
-probability ::= ("0" ("." [0-9]{1,4})?) | ("1" (".0" "0"*)?)
-json-string ::= "\"" ( [^"\\\x00-\x1f] | "\\" (["\\/bfnrt] | "u" [0-9a-fA-F]{4}) )* "\""
-ws ::= [ \t\n\r]*
-""".strip()
+TOPIC_REFINEMENT_GBNF = "\n".join(
+    [
+        (
+            r'root ::= "{" ws "\"confidence\"" ws ":" ws probability "," ws '
+            r'"\"proposed_filename\"" ws ":" ws json-string "," ws '
+            r'"\"reason\"" ws ":" ws json-string "," ws '
+            r'"\"topic_slug\"" ws ":" ws json-string ws "}"'
+        ),
+        r'probability ::= ("0" ("." [0-9] [0-9]? [0-9]? [0-9]?)?) | ("1" (".0" "0"*)?)',
+        r'hex ::= [0-9a-fA-F]',
+        r'json-string ::= "\"" ( [^"\\\x00-\x1f] | "\\" (["\\/bfnrt] | "u" hex hex hex hex) )* "\""',
+        r'ws ::= [ \t\n\r]*',
+    ]
+)
 
 
 def _fold_diacritics(text: str) -> str:

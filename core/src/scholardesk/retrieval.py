@@ -655,7 +655,7 @@ class HybridRetriever:
             table.search(query_vector)
             .metric("cosine")
             .where(predicate, prefilter=True)
-            .select(columns)
+            .select([*columns, "_distance"])
             .limit(effective_candidate_k)
             .to_list()
         )

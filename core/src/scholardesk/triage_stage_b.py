@@ -66,26 +66,33 @@ _FIXED_SCHEMA_SEGMENT = json.dumps(
 
 # Explicit llama.cpp GBNF grammar matching docs/SCHEMAS.md Section 4.1 (TriageProposal).
 # Structurally excludes delete / hard_delete and extra JSON keys.
-TRIAGE_PROPOSAL_GBNF = r"""
-root ::= "{" ws
-  "\"confidence\"" ws ":" ws probability "," ws
-  "\"doc_type\"" ws ":" ws doc-type "," ws
-  "\"file_sha256\"" ws ":" ws sha256-str "," ws
-  "\"op_type\"" ws ":" ws op-type "," ws
-  "\"rationale\"" ws ":" ws json-string "," ws
-  "\"src_rel_path\"" ws ":" ws json-string "," ws
-  "\"subject\"" ws ":" ws json-string "," ws
-  "\"target_rel_path\"" ws ":" ws json-string ws
-"}"
-
-doc-type ::= "\"lecture\"" | "\"paper\"" | "\"textbook\""
-  | "\"assignment\"" | "\"notes\"" | "\"syllabus\"" | "\"other\""
-op-type ::= "\"move\"" | "\"rename\"" | "\"archive\"" | "\"needs_manual_review\""
-probability ::= ("0" ("." [0-9]{1,4})?) | ("1" (".0" "0"*)?)
-sha256-str ::= "\"" [a-f0-9]{64} "\""
-json-string ::= "\"" ( [^"\\\x00-\x1f] | "\\" (["\\/bfnrt] | "u" [0-9a-fA-F]{4}) )* "\""
-ws ::= [ \t\n\r]*
-""".strip()
+# Each non-empty line MUST be a complete single-line `name ::= body` rule for llama.cpp GBNF.
+TRIAGE_PROPOSAL_GBNF = "\n".join(
+    [
+        (
+            r'root ::= "{" ws "\"confidence\"" ws ":" ws probability "," ws '
+            r'"\"doc_type\"" ws ":" ws doc-type "," ws '
+            r'"\"file_sha256\"" ws ":" ws sha256-str "," ws '
+            r'"\"op_type\"" ws ":" ws op-type "," ws '
+            r'"\"rationale\"" ws ":" ws json-string "," ws '
+            r'"\"src_rel_path\"" ws ":" ws json-string "," ws '
+            r'"\"subject\"" ws ":" ws json-string "," ws '
+            r'"\"target_rel_path\"" ws ":" ws json-string ws "}"'
+        ),
+        (
+            r'doc-type ::= "\"lecture\"" | "\"paper\"" | "\"textbook\"" '
+            r'| "\"assignment\"" | "\"notes\"" | "\"syllabus\"" | "\"other\""'
+        ),
+        r'op-type ::= "\"move\"" | "\"rename\"" | "\"archive\"" | "\"needs_manual_review\""',
+        r'probability ::= ("0" ("." [0-9] [0-9]? [0-9]? [0-9]?)?) | ("1" (".0" "0"*)?)',
+        r'lhex ::= [a-f0-9]',
+        r'lhex8 ::= lhex lhex lhex lhex lhex lhex lhex lhex',
+        r'sha256-str ::= "\"" lhex8 lhex8 lhex8 lhex8 lhex8 lhex8 lhex8 lhex8 "\""',
+        r'hex ::= [0-9a-fA-F]',
+        r'json-string ::= "\"" ( [^"\\\x00-\x1f] | "\\" (["\\/bfnrt] | "u" hex hex hex hex) )* "\""',
+        r'ws ::= [ \t\n\r]*',
+    ]
+)
 
 
 class StageBTriageResult(StrictSchema):

@@ -15,7 +15,9 @@ Covers:
 
 from __future__ import annotations
 
+import importlib
 import json
+import pkgutil
 import re
 import socket
 import threading
@@ -40,6 +42,8 @@ from scholardesk.retrieval import (
     HybridRetriever,
     SubjectFilterRequiredError,
 )
+from scholardesk.topic_classifier import TOPIC_REFINEMENT_GBNF
+from scholardesk.triage_stage_b import TRIAGE_PROPOSAL_GBNF
 
 
 class _MockLoopbackLlamaServer:
@@ -213,6 +217,58 @@ def test_grounded_answer_gbnf_defines_required_rules_and_fields() -> None:
         assert required_field in GROUNDED_ANSWER_GBNF
     assert "GROUNDED" in GROUNDED_ANSWER_GBNF
     assert "REFUSED" in GROUNDED_ANSWER_GBNF
+
+
+def test_all_gbnf_grammars_have_single_line_rules_and_compatible_quantifiers() -> None:
+    """Regression test: llama.cpp GBNF treats newlines as rule terminators; forbid multi-line continuations."""
+    import scholardesk
+
+    rule_line_re = re.compile(r"^[a-zA-Z0-9_-]+\s*::=\s*.+$")
+    brace_quantifier_re = re.compile(r"\{\d+(?:,\d*)?\}")
+
+    discovered: dict[str, str] = {}
+    for module_info in pkgutil.iter_modules(scholardesk.__path__):
+        mod = importlib.import_module(f"scholardesk.{module_info.name}")
+        for attr_name in dir(mod):
+            if attr_name.endswith("_GBNF"):
+                val = getattr(mod, attr_name)
+                if isinstance(val, str):
+                    discovered[f"{module_info.name}.{attr_name}"] = val
+
+    # Ensure all known GBNF constants are discovered and verified.
+    assert "qa_system_prompt.GROUNDED_ANSWER_GBNF" in discovered
+    assert "topic_classifier.TOPIC_REFINEMENT_GBNF" in discovered
+    assert "triage_stage_b.TRIAGE_PROPOSAL_GBNF" in discovered
+
+    for qualified_name, grammar in discovered.items():
+        non_empty_lines = [line for line in grammar.splitlines() if line.strip()]
+        assert non_empty_lines, f"{qualified_name} must not be empty"
+        assert any(line.startswith("root ::=") for line in non_empty_lines), (
+            f"{qualified_name} must define a root rule"
+        )
+        for line_no, line in enumerate(non_empty_lines, start=1):
+            assert rule_line_re.match(line), (
+                f"{qualified_name} line {line_no} is not a complete single-line GBNF rule: {line!r}"
+            )
+            assert brace_quantifier_re.search(line) is None, (
+                f"{qualified_name} line {line_no} uses unsupported brace quantifier: {line!r}"
+            )
+
+    # Verify schema field constraints remain intact across all 3 grammars.
+    for field in ("confidence", "proposed_filename", "reason", "topic_slug"):
+        assert f'\\"{field}\\"' in TOPIC_REFINEMENT_GBNF
+    for field in (
+        "confidence",
+        "doc_type",
+        "file_sha256",
+        "op_type",
+        "rationale",
+        "src_rel_path",
+        "subject",
+        "target_rel_path",
+    ):
+        assert f'\\"{field}\\"' in TRIAGE_PROPOSAL_GBNF
+    assert "delete" not in TRIAGE_PROPOSAL_GBNF.lower()
 
 
 # ---------------------------------------------------------------------------

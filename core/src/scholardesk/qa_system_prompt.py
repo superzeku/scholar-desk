@@ -70,35 +70,36 @@ FIXED_QA_SCHEMA_SEGMENT: str = json.dumps(
 
 # Strict llama.cpp GBNF grammar constraining JSON output to match GroundedAnswer
 # (core/src/scholardesk/rag_schemas.py and docs/SCHEMAS.md Section 4.2).
-GROUNDED_ANSWER_GBNF: str = r"""
-root ::= "{" ws
-  "\"answer_markdown\"" ws ":" ws json-string "," ws
-  "\"citations\"" ws ":" ws citation-list "," ws
-  "\"confidence\"" ws ":" ws probability "," ws
-  "\"refusal_reason\"" ws ":" ws nullable-string "," ws
-  "\"status\"" ws ":" ws grounding-status "," ws
-  "\"subject\"" ws ":" ws json-string ws
-"}"
-
-citation-list ::= "[" ws "]" | "[" ws citation ( "," ws citation )* ws "]"
-
-citation ::= "{" ws
-  "\"chunk_id\"" ws ":" ws json-string "," ws
-  "\"filename\"" ws ":" ws json-string "," ws
-  "\"page_end\"" ws ":" ws pos-int "," ws
-  "\"page_number\"" ws ":" ws pos-int "," ws
-  "\"page_start\"" ws ":" ws pos-int "," ws
-  "\"quote_span\"" ws ":" ws json-string "," ws
-  "\"rel_path\"" ws ":" ws json-string ws
-"}"
-
-grounding-status ::= "\"GROUNDED\"" | "\"REFUSED\""
-nullable-string ::= "null" | json-string
-probability ::= ("0" ("." [0-9]{1,4})?) | ("1" (".0" "0"*)?)
-pos-int ::= [1-9] [0-9]*
-json-string ::= "\"" ( [^"\\\x00-\x1f] | "\\" (["\\/bfnrt] | "u" [0-9a-fA-F]{4}) )* "\""
-ws ::= [ \t\n\r]*
-""".strip()
+# Each non-empty line MUST be a complete single-line `name ::= body` rule for llama.cpp GBNF.
+GROUNDED_ANSWER_GBNF: str = "\n".join(
+    [
+        (
+            r'root ::= "{" ws "\"answer_markdown\"" ws ":" ws json-string "," ws '
+            r'"\"citations\"" ws ":" ws citation-list "," ws '
+            r'"\"confidence\"" ws ":" ws probability "," ws '
+            r'"\"refusal_reason\"" ws ":" ws nullable-string "," ws '
+            r'"\"status\"" ws ":" ws grounding-status "," ws '
+            r'"\"subject\"" ws ":" ws json-string ws "}"'
+        ),
+        r'citation-list ::= "[" ws "]" | "[" ws citation ( "," ws citation )* ws "]"',
+        (
+            r'citation ::= "{" ws "\"chunk_id\"" ws ":" ws json-string "," ws '
+            r'"\"filename\"" ws ":" ws json-string "," ws '
+            r'"\"page_end\"" ws ":" ws pos-int "," ws '
+            r'"\"page_number\"" ws ":" ws pos-int "," ws '
+            r'"\"page_start\"" ws ":" ws pos-int "," ws '
+            r'"\"quote_span\"" ws ":" ws json-string "," ws '
+            r'"\"rel_path\"" ws ":" ws json-string ws "}"'
+        ),
+        r'grounding-status ::= "\"GROUNDED\"" | "\"REFUSED\""',
+        r'nullable-string ::= "null" | json-string',
+        r'probability ::= ("0" ("." [0-9] [0-9]? [0-9]? [0-9]?)?) | ("1" (".0" "0"*)?)',
+        r'pos-int ::= [1-9] [0-9]*',
+        r'hex ::= [0-9a-fA-F]',
+        r'json-string ::= "\"" ( [^"\\\x00-\x1f] | "\\" (["\\/bfnrt] | "u" hex hex hex hex) )* "\""',
+        r'ws ::= [ \t\n\r]*',
+    ]
+)
 
 
 def build_qa_user_prompt(

@@ -37,6 +37,8 @@ from scholardesk.schemas import StrictSchema
 MAX_QA_CYCLES = 3
 DEFAULT_TOP_K = 5
 DEFAULT_MIN_SCORE_THRESHOLD = 0.01
+DEFAULT_QA_MAX_TOKENS = 768
+MAX_QUOTE_SPAN_CHARS = 300
 REFUSAL_INSUFFICIENT_EVIDENCE = "insufficient_evidence"
 
 # External verification hook signature (allows Pure Lean 4 GroundingKernel to plug in cleanly).
@@ -73,6 +75,56 @@ def _validate_non_empty_subject(subject: str) -> str:
     if "\x00" in cleaned:
         raise SubjectFilterRequiredError("Subject filter must not contain null bytes.")
     return cleaned
+
+
+def _format_pydantic_errors(exc: ValidationError) -> str:
+    """Format Pydantic validation errors into compact 'field: msg' diagnostics."""
+    parts: list[str] = []
+    for err in exc.errors()[:5]:
+        loc = ".".join(str(segment) for segment in err.get("loc", ()))
+        msg = str(err.get("msg", "invalid value"))
+        parts.append(f"{loc}: {msg}" if loc else msg)
+    summary = "; ".join(parts) if parts else "validation failed"
+    return f"GroundedAnswer schema validation failed ({exc.error_count()} error(s)): {summary}"
+
+
+def _normalize_raw_answer_payload(parsed: object) -> object:
+    """Normalize harmless small-model JSON formatting quirks before strict Pydantic/Lean checks.
+
+    Never relaxes grounding invariants (citations, chunk_id, page bounds, or inline citations).
+    """
+    if not isinstance(parsed, dict):
+        return parsed
+
+    data = dict(parsed)
+
+    # Small models often emit "" instead of null for refusal_reason when status is GROUNDED.
+    if (
+        data.get("status") == "GROUNDED"
+        and isinstance(data.get("refusal_reason"), str)
+        and not data["refusal_reason"].strip()
+    ):
+        data["refusal_reason"] = None
+
+    # Safely cap overly long citation quote_span strings to schema limit (valid UTF-8 code points).
+    raw_citations = data.get("citations")
+    if isinstance(raw_citations, list):
+        normalized_citations: list[object] = []
+        for item in raw_citations:
+            if isinstance(item, dict):
+                raw_quote = item.get("quote_span")
+                if isinstance(raw_quote, str) and len(raw_quote) > MAX_QUOTE_SPAN_CHARS:
+                    updated = dict(item)
+                    truncated = raw_quote[:MAX_QUOTE_SPAN_CHARS].rstrip()
+                    updated["quote_span"] = truncated if truncated else raw_quote[:MAX_QUOTE_SPAN_CHARS]
+                    normalized_citations.append(updated)
+                else:
+                    normalized_citations.append(item)
+            else:
+                normalized_citations.append(item)
+        data["citations"] = normalized_citations
+
+    return data
 
 
 def _build_refusal_answer(*, subject: str, reason: str) -> GroundedAnswer:
@@ -188,10 +240,11 @@ class GroundingGate:
         except json.JSONDecodeError as exc:
             return None, f"Invalid JSON output from local llama-server: {exc.msg}"
 
+        normalized = _normalize_raw_answer_payload(parsed)
         try:
-            answer = GroundedAnswer.model_validate(parsed)
+            answer = GroundedAnswer.model_validate(normalized)
         except ValidationError as exc:
-            return None, f"GroundedAnswer schema validation failed: {exc.error_count()} error(s)"
+            return None, _format_pydantic_errors(exc)
 
         if answer.subject != requested_subject:
             return (
@@ -264,6 +317,7 @@ class GroundedQAEngine:
         min_score_threshold: float = DEFAULT_MIN_SCORE_THRESHOLD,
         max_cycles: int = MAX_QA_CYCLES,
         top_k: int = DEFAULT_TOP_K,
+        max_tokens: int = DEFAULT_QA_MAX_TOKENS,
         request_timeout_seconds: float = DEFAULT_REQUEST_TIMEOUT_SECONDS,
         gate: GroundingGate | None = None,
     ) -> None:
@@ -271,6 +325,8 @@ class GroundedQAEngine:
             raise ValueError(f"max_cycles must be between 1 and {MAX_QA_CYCLES}; got {max_cycles}.")
         if top_k < 1:
             raise ValueError(f"top_k must be >= 1; got {top_k}.")
+        if max_tokens < 64:
+            raise ValueError(f"max_tokens must be >= 64; got {max_tokens}.")
 
         # Ring-1 Containment: validate loopback URL immediately BEFORE any retrieval or network I/O.
         if client is not None:
@@ -286,6 +342,7 @@ class GroundedQAEngine:
         self.retriever = retriever
         self.max_cycles = max_cycles
         self.top_k = top_k
+        self.max_tokens = max_tokens
         self.gate = (
             gate
             if gate is not None
@@ -358,6 +415,7 @@ class GroundedQAEngine:
                     system_prompt=QA_SYSTEM_PROMPT,
                     user_prompt=user_prompt,
                     grammar=GROUNDED_ANSWER_GBNF,
+                    max_tokens=self.max_tokens,
                 )
             except LlamaRuntimeError as exc:
                 err_msg = f"local llama-server offline or unreachable ({exc})"

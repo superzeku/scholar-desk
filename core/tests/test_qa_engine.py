@@ -30,7 +30,13 @@ from typing import Any
 import pytest
 
 from scholardesk.llm_runtime import LoopbackOnlyError
-from scholardesk.qa_engine import MAX_QA_CYCLES, GroundedQAEngine, GroundingGate
+from scholardesk.qa_engine import (
+    DEFAULT_QA_MAX_TOKENS,
+    MAX_QA_CYCLES,
+    MAX_QUOTE_SPAN_CHARS,
+    GroundedQAEngine,
+    GroundingGate,
+)
 from scholardesk.qa_system_prompt import (
     FIXED_QA_SCHEMA_SEGMENT,
     GROUNDED_ANSWER_GBNF,
@@ -634,3 +640,130 @@ def test_grounding_gate_rejects_mismatched_rel_path(tmp_path: Path) -> None:
     answer, error = gate.verify_answer(tampered, requested_subject="CS201", retrieved_hits=hits)
     assert answer is None
     assert error is not None and "rel_path" in error
+
+
+def test_normalizes_empty_refusal_reason_long_utf8_quote_span_and_bounds_max_tokens(
+    tmp_path: Path,
+) -> None:
+    """Harmless small-model formatting quirks are normalized while max_tokens is explicitly bounded."""
+    retriever, chunk = _seed_retriever(tmp_path)
+    long_vi_quote = (
+        "Thuật toán Bellman-Ford tính đường đi ngắn nhất từ một đỉnh nguồn trong đồ thị có hướng "
+        "có trọng số âm với độ phức tạp O(VE) và phát hiện chu trình âm. "
+    ) * 5
+    assert len(long_vi_quote) > MAX_QUOTE_SPAN_CHARS
+
+    quirky_payload = json.dumps(
+        {
+            "answer_markdown": (
+                "Thuật toán Bellman-Ford tìm đường đi ngắn nhất với cạnh âm [CS201_Graphs.pdf - Page 12]."
+            ),
+            "citations": [
+                {
+                    "chunk_id": chunk.chunk_id,
+                    "filename": chunk.filename,
+                    "rel_path": chunk.rel_path,
+                    "page_number": chunk.page_start,
+                    "page_start": chunk.page_start,
+                    "page_end": chunk.page_end,
+                    "quote_span": long_vi_quote,
+                }
+            ],
+            "confidence": 0.91,
+            "refusal_reason": "   ",
+            "status": "GROUNDED",
+            "subject": "CS201",
+        },
+        ensure_ascii=False,
+    )
+
+    with _running_mock_server([quirky_payload]) as server:
+        engine = GroundedQAEngine(retriever=retriever, llm_url=server.base_url)
+        result = engine.ask("Thuật toán Bellman-Ford hoạt động thế nào?", subject="CS201")
+
+    assert result.answer.status == "GROUNDED"
+    assert result.answer.refusal_reason is None
+    assert len(result.answer.citations) == 1
+    truncated_quote = result.answer.citations[0].quote_span
+    assert 1 <= len(truncated_quote) <= MAX_QUOTE_SPAN_CHARS
+    # Verify UTF-8 round-trip integrity after truncation.
+    assert truncated_quote.encode("utf-8").decode("utf-8") == truncated_quote
+    assert server.received_payloads[0]["max_tokens"] == DEFAULT_QA_MAX_TOKENS
+
+
+def test_schema_validation_errors_surface_compact_field_diagnostics_and_reject_grounding_violations(
+    tmp_path: Path,
+) -> None:
+    """Real grounding violations remain strictly rejected with compact 'field: msg' diagnostics."""
+    retriever, chunk = _seed_retriever(tmp_path)
+    hits = retriever.search("Bellman-Ford", subject="CS201", top_k=3)
+    gate = GroundingGate()
+
+    # 1. Missing citations on GROUNDED answer must still fail closed with clear reason.
+    missing_citations = json.dumps(
+        {
+            "answer_markdown": "Bellman-Ford runs in O(VE) [CS201_Graphs.pdf - Page 12].",
+            "citations": [],
+            "confidence": 0.90,
+            "refusal_reason": "",
+            "status": "GROUNDED",
+            "subject": "CS201",
+        }
+    )
+    ans1, err1 = gate.verify_answer(missing_citations, requested_subject="CS201", retrieved_hits=hits)
+    assert ans1 is None
+    assert err1 is not None
+    assert "citations" in err1
+
+    # 2. Bad page bounds (page_end < page_start) must fail closed and surface field path.
+    bad_page_bounds = json.dumps(
+        {
+            "answer_markdown": "Bellman-Ford runs in O(VE) [CS201_Graphs.pdf - Page 12].",
+            "citations": [
+                {
+                    "chunk_id": chunk.chunk_id,
+                    "filename": chunk.filename,
+                    "rel_path": chunk.rel_path,
+                    "page_number": 12,
+                    "page_start": 12,
+                    "page_end": 10,
+                    "quote_span": "Bellman-Ford algorithm",
+                }
+            ],
+            "confidence": 0.90,
+            "refusal_reason": "",
+            "status": "GROUNDED",
+            "subject": "CS201",
+        }
+    )
+    ans2, err2 = gate.verify_answer(bad_page_bounds, requested_subject="CS201", retrieved_hits=hits)
+    assert ans2 is None
+    assert err2 is not None
+    assert "citations.0" in err2
+    assert "page_end" in err2
+
+    # 3. Invalid / hallucinated chunk_id must still be strictly rejected.
+    bad_chunk_id = json.dumps(
+        {
+            "answer_markdown": "Bellman-Ford runs in O(VE) [CS201_Graphs.pdf - Page 12].",
+            "citations": [
+                {
+                    "chunk_id": "0000000000000000_p12_c9",
+                    "filename": chunk.filename,
+                    "rel_path": chunk.rel_path,
+                    "page_number": chunk.page_start,
+                    "page_start": chunk.page_start,
+                    "page_end": chunk.page_end,
+                    "quote_span": "Bellman-Ford algorithm",
+                }
+            ],
+            "confidence": 0.90,
+            "refusal_reason": "",
+            "status": "GROUNDED",
+            "subject": "CS201",
+        }
+    )
+    ans3, err3 = gate.verify_answer(bad_chunk_id, requested_subject="CS201", retrieved_hits=hits)
+    assert ans3 is None
+    assert err3 is not None
+    assert "Hallucinated citation chunk_id" in err3

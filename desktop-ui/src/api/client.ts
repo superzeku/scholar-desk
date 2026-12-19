@@ -14,17 +14,24 @@ import type {
   AskRequest,
   AskResponse,
   EvalsListResponse,
+  FileOpsHistoryResponse,
   HealthResponse,
+  IndexRequest,
+  IndexResponse,
   LatestEvalResponse,
-  PendingBackendRouteStatus,
   SearchRequest,
   SearchResponse,
   SessionDetailResponse,
   SessionsListResponse,
+  TopicsResponse,
+  TriageApproveRequest,
+  TriageApproveResponse,
   TriageExecuteRequest,
   TriageExecuteResponse,
   TriagePreviewRequest,
   TriageTopicPreviewResponse,
+  TriageUndoRequest,
+  TriageUndoResponse,
 } from "./types";
 
 export const DEFAULT_API_BASE = (import.meta.env.VITE_API_BASE ?? "http://127.0.0.1:8765").replace(
@@ -369,40 +376,71 @@ export function postTriageExecute(
   });
 }
 
-/* ---------- Clean Typed Adapter Stubs (Awaiting Stage 3/4 Backend Routes) ---------- */
-
-export function getApprovalTokenIssueStub(): PendingBackendRouteStatus {
-  return {
-    available: false,
-    missingRoute: "POST /triage/approve (cấp mã xác nhận đơn dụng Ring-4)",
-    reasonVi:
-      "Backend hiện chỉ kiểm tra `approval_token` trong `/triage/execute` nhưng chưa mở route cấp token sau khi người dùng xác nhận trên giao diện.",
-  };
+export function getTopics(apiBase?: string, signal?: AbortSignal): Promise<TopicsResponse> {
+  return requestJson<TopicsResponse>({
+    apiBase,
+    method: "GET",
+    path: "/topics",
+    timeoutMs: FAST_READ_TIMEOUT_MS,
+    signal,
+  });
 }
 
-export function getUndoRouteStub(): PendingBackendRouteStatus {
-  return {
-    available: false,
-    missingRoute: "POST /triage/undo & GET /file-ops/history",
-    reasonVi:
-      "Chức năng Hoàn tác (rollback) đã có ở CLI `sdesk undo`, đang chờ mở endpoint HTTP trong `sdesk serve` ở Giai đoạn 3.",
-  };
+export function postIndex(
+  payload: IndexRequest = {},
+  apiBase?: string,
+  signal?: AbortSignal
+): Promise<IndexResponse> {
+  return requestJson<IndexResponse>({
+    apiBase,
+    method: "POST",
+    path: "/index",
+    body: payload,
+    timeoutMs: LLM_TIMEOUT_MS,
+    signal,
+  });
 }
 
-export function getReindexRouteStub(): PendingBackendRouteStatus {
-  return {
-    available: false,
-    missingRoute: "POST /index",
-    reasonVi:
-      "Chức năng Lập chỉ mục lại tài liệu đã có ở CLI `sdesk index`, đang chờ mở endpoint HTTP trong `sdesk serve` ở Giai đoạn 3.",
-  };
+export function postTriageApprove(
+  payload: TriageApproveRequest,
+  apiBase?: string,
+  signal?: AbortSignal
+): Promise<TriageApproveResponse> {
+  return requestJson<TriageApproveResponse>({
+    apiBase,
+    method: "POST",
+    path: "/triage/approve",
+    body: payload,
+    timeoutMs: FAST_READ_TIMEOUT_MS,
+    signal,
+  });
 }
 
-export function getLocalLlmHealthStub(): PendingBackendRouteStatus {
-  return {
-    available: false,
-    missingRoute: "GET /health (bổ sung llm_ready, llm_url, paths) hoặc Tauri Sidecar Giai đoạn 4",
-    reasonVi:
-      "Route `/health` hiện trả về trạng thái SQLite, LanceDB và Vault; kiểm tra trực tiếp `llama-server` và tự động tải mô hình Qwen GGUF sẽ được nối ở Giai đoạn 3/4.",
-  };
+export function postTriageUndo(
+  payload: TriageUndoRequest = {},
+  apiBase?: string,
+  signal?: AbortSignal
+): Promise<TriageUndoResponse> {
+  return requestJson<TriageUndoResponse>({
+    apiBase,
+    method: "POST",
+    path: "/triage/undo",
+    body: payload,
+    timeoutMs: FAST_READ_TIMEOUT_MS,
+    signal,
+  });
+}
+
+export function getFileOpsHistory(
+  limit = 20,
+  apiBase?: string,
+  signal?: AbortSignal
+): Promise<FileOpsHistoryResponse> {
+  return requestJson<FileOpsHistoryResponse>({
+    apiBase,
+    method: "GET",
+    path: `/file-ops/history?limit=${encodeURIComponent(String(limit))}`,
+    timeoutMs: FAST_READ_TIMEOUT_MS,
+    signal,
+  });
 }

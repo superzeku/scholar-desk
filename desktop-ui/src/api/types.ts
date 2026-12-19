@@ -37,13 +37,44 @@ export interface HealthResponse {
   db_ready: boolean;
   lancedb_ready: boolean;
   vault_ready: boolean;
+  llm_ready: boolean;
+  llm_url: string;
+  vault_root: string;
+  db_path: string;
+  lancedb_dir: string;
+}
+
+/* ---------- GET /topics ---------- */
+
+export interface TopicsResponse {
+  ok: true;
+  topics: string[];
+}
+
+/* ---------- POST /index ---------- */
+
+export interface IndexRequest {
+  rel_path?: string | null;
+  subject?: string | null;
+  force?: boolean;
+}
+
+export interface IndexResponse {
+  ok: true;
+  indexed_count: number;
+  reindexed_count: number;
+  skipped_count: number;
+  empty_count: number;
+  chunks_written: number;
+  total_chunks: number;
+  subjects: string[];
 }
 
 /* ---------- POST /search ---------- */
 
 export interface SearchRequest {
   query: string;
-  subject?: string;
+  subject?: string | null;
   topic?: string | null;
   top_k?: number;
   doc_type?: DocType | null;
@@ -76,7 +107,7 @@ export interface SearchResponse {
 
 export interface AskRequest {
   question: string;
-  subject?: string;
+  subject?: string | null;
   topic?: string | null;
   top_k?: number;
   llm_url?: string | null;
@@ -266,10 +297,50 @@ export interface TriageExecuteResponse {
   result: FileOpResult;
 }
 
-/* ---------- Typed Adapter Stubs for Pending Stage 3/4 Backend Routes ---------- */
+/* ---------- POST /triage/approve ---------- */
 
-export interface PendingBackendRouteStatus {
-  available: false;
-  missingRoute: string;
-  reasonVi: string;
+export interface TriageApproveRequest {
+  src_rel_path: string;
+  dst_rel_path: string;
+  file_sha256: string;
+  op_type?: SafeOpType;
+  human_confirmed: boolean;
+}
+
+export interface TriageApproveResponse {
+  ok: true;
+  approval_token: string;
+  preview: MoveDiffPreview;
+}
+
+/* ---------- POST /triage/undo ---------- */
+
+export interface TriageUndoRequest {
+  op_id?: string | null;
+}
+
+export interface TriageUndoResponse {
+  ok: true;
+  result: FileOpResult;
+}
+
+/* ---------- GET /file-ops/history ---------- */
+
+export interface FileOpHistoryEntry {
+  op_id: string;
+  file_sha256: string;
+  op_type: SafeOpType | "rollback";
+  src_rel_path: string;
+  dst_rel_path: string;
+  lean_verdict: LeanVerdict;
+  human_approved: boolean;
+  status: FileOpStatus;
+  error_detail: string | null;
+  created_at: string;
+  completed_at: string | null;
+}
+
+export interface FileOpsHistoryResponse {
+  ok: true;
+  operations: FileOpHistoryEntry[];
 }

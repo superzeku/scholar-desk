@@ -285,6 +285,48 @@ pre,
   min-width: 0;
 }
 
+.field-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.field-stack > .field {
+  flex: 0 0 auto;
+}
+
+.input-inline-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: nowrap;
+}
+
+.input-inline-row .input {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.filter-bar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.filter-bar .select {
+  width: auto;
+  min-width: 180px;
+  padding: 5px 10px;
+  font-size: 13px;
+}
+
+.filter-bar .input-topk {
+  width: 72px;
+  padding: 5px 8px;
+  font-size: 13px;
+}
+
 .field-compact {
   flex: 0 1 140px;
 }

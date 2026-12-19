@@ -536,10 +536,15 @@ class LeanGroundingVerifier:
             )
             for citation in answer.citations
         ]
+        is_all_vault = answer.subject.strip().casefold() == "all"
         resolved_subject_matched = (
             subject_matched
             if subject_matched is not None
-            else (bool(retrieved_hits) and all(hit.subject == answer.subject for hit in retrieved_hits))
+            else (
+                bool(retrieved_hits)
+                if is_all_vault
+                else (bool(retrieved_hits) and all(hit.subject == answer.subject for hit in retrieved_hits))
+            )
         )
         resolved_inline = (
             has_inline_citations

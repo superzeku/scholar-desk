@@ -40,6 +40,7 @@ DEFAULT_EMBEDDING_DIM = 1024
 DEFAULT_RRF_K = 60
 DEFAULT_TABLE_NAME = "document_chunks"
 DEFAULT_CANDIDATE_K = 25
+ALL_VAULT_SUBJECT = "all"
 
 _TOKEN_RE = re.compile(r"\w+", flags=re.UNICODE)
 _SHA256_RE = re.compile(r"^[a-f0-9]{64}$")
@@ -314,13 +315,15 @@ def _escape_sql_literal(value: str) -> str:
     return value.replace("'", "''")
 
 
-def _build_filter_predicate(*, subject: str, doc_type: DocType | None = None) -> str:
-    escaped_subject = _escape_sql_literal(subject)
-    predicate = f"subject = '{escaped_subject}'"
+def _build_filter_predicate(*, subject: str, doc_type: DocType | None = None) -> str | None:
+    clauses: list[str] = []
+    if subject.casefold() != ALL_VAULT_SUBJECT:
+        escaped_subject = _escape_sql_literal(subject)
+        clauses.append(f"subject = '{escaped_subject}'")
     if doc_type is not None:
         escaped_doc_type = _escape_sql_literal(doc_type)
-        predicate = f"{predicate} AND doc_type = '{escaped_doc_type}'"
-    return predicate
+        clauses.append(f"doc_type = '{escaped_doc_type}'")
+    return " AND ".join(clauses) if clauses else None
 
 
 class _RerankerProtocol(Protocol):
@@ -507,10 +510,28 @@ class HybridRetriever:
         table = self._open_table_if_exists()
         if table is None:
             return 0
-        if subject is None:
+        if subject is None or subject.strip().casefold() == ALL_VAULT_SUBJECT:
             return int(table.count_rows())
         cleaned = _validate_subject(subject)
         return int(table.count_rows(f"subject = '{_escape_sql_literal(cleaned)}'"))
+
+    def list_subjects(self) -> list[str]:
+        """Return sorted distinct non-empty subjects indexed in LanceDB (read-only)."""
+        table = self._open_table_if_exists()
+        if table is None:
+            return []
+        total = int(table.count_rows())
+        if total <= 0:
+            return []
+        rows: list[dict[str, Any]] = table.search().select(["subject"]).limit(total).to_list()
+        subjects = {
+            str(row["subject"]).strip()
+            for row in rows
+            if isinstance(row.get("subject"), str)
+            and str(row["subject"]).strip()
+            and str(row["subject"]).strip().casefold() != ALL_VAULT_SUBJECT
+        }
+        return sorted(subjects)
 
     def fetch_chunk_context(
         self,
@@ -620,7 +641,7 @@ class HybridRetriever:
             return []
 
         predicate = _build_filter_predicate(subject=cleaned_subject, doc_type=doc_type)
-        scoped_count = int(table.count_rows(predicate))
+        scoped_count = int(table.count_rows(predicate)) if predicate is not None else int(table.count_rows())
         if scoped_count == 0:
             return []
 
@@ -637,10 +658,11 @@ class HybridRetriever:
             "text",
         ]
 
-        # 1. Fetch subject-scoped chunks for pure-Python Okapi BM25 lexical scoring.
-        scoped_rows: list[dict[str, Any]] = (
-            table.search().where(predicate).select(columns).limit(scoped_count).to_list()
-        )
+        # 1. Fetch scoped chunks (subject-isolated or explicit All-Vault) for pure-Python Okapi BM25.
+        bm25_query = table.search()
+        if predicate is not None:
+            bm25_query = bm25_query.where(predicate)
+        scoped_rows: list[dict[str, Any]] = bm25_query.select(columns).limit(scoped_count).to_list()
         rows_by_id: dict[str, dict[str, Any]] = {str(row["chunk_id"]): row for row in scoped_rows}
 
         bm25_index = OkapiBM25Index([(str(row["chunk_id"]), str(row["text"])) for row in scoped_rows])
@@ -648,16 +670,14 @@ class HybridRetriever:
         bm25_scores: dict[str, float] = dict(bm25_ranked)
         bm25_ids: list[str] = [doc_id for doc_id, _ in bm25_ranked]
 
-        # 2. Dense vector search in LanceDB strictly pre-filtered by subject (and optional doc_type).
+        # 2. Dense vector search in LanceDB (strictly pre-filtered when predicate is present).
         query_vector = self.embedder.embed_query(query)
         effective_candidate_k = min(max(candidate_k, top_k), scoped_count)
+        dense_query = table.search(query_vector).metric("cosine")
+        if predicate is not None:
+            dense_query = dense_query.where(predicate, prefilter=True)
         dense_rows: list[dict[str, Any]] = (
-            table.search(query_vector)
-            .metric("cosine")
-            .where(predicate, prefilter=True)
-            .select([*columns, "_distance"])
-            .limit(effective_candidate_k)
-            .to_list()
+            dense_query.select([*columns, "_distance"]).limit(effective_candidate_k).to_list()
         )
         dense_ids: list[str] = []
         vector_scores: dict[str, float] = {}

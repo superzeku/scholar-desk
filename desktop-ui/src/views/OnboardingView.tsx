@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { ApiClientError, getHealth, getLocalLlmHealthStub } from "../api/client";
+import { ApiClientError, getHealth } from "../api/client";
 import type { HealthResponse } from "../api/types";
 import { StatusBadge } from "../components/Badge";
 import { RefreshIcon } from "../components/Icons";
@@ -22,8 +22,6 @@ export function OnboardingView({
   const [healthError, setHealthError] = useState<string | null>(null);
   const [checking, setChecking] = useState(false);
 
-  const llmStub = getLocalLlmHealthStub();
-
   const runHealthCheck = async (targetBase: string) => {
     setChecking(true);
     setHealthError(null);
@@ -43,7 +41,7 @@ export function OnboardingView({
   };
 
   useEffect(() => {
-    if (step === 2) {
+    if (step === 2 || step === 3) {
       void runHealthCheck(draft.apiBase);
     }
   }, [step, draft.apiBase]);
@@ -97,10 +95,10 @@ export function OnboardingView({
         </div>
 
         {step === 1 && (
-          <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+          <div className="field-stack">
             <div className="field">
               <label htmlFor="ob-vault">Đường dẫn thư mục Vault (tài liệu học tập)</label>
-              <div className="row-gap">
+              <div className="input-inline-row">
                 <input
                   id="ob-vault"
                   className="input"
@@ -114,14 +112,14 @@ export function OnboardingView({
                   disabled
                   title="Hộp thoại chọn thư mục Windows sẽ được kích hoạt khi đóng gói Tauri v2 ở Giai đoạn 4."
                 >
-                  Chọn thư mục (GĐ 4)
+                  Chọn thư mục
                 </button>
               </div>
             </div>
 
             <div className="field">
               <label htmlFor="ob-db">Đường dẫn cơ sở dữ liệu SQLite (WAL)</label>
-              <div className="row-gap">
+              <div className="input-inline-row">
                 <input
                   id="ob-db"
                   className="input"
@@ -135,7 +133,7 @@ export function OnboardingView({
                   disabled
                   title="Hộp thoại chọn tệp Windows sẽ được kích hoạt ở Giai đoạn 4 (Tauri v2)."
                 >
-                  Chọn tệp (GĐ 4)
+                  Chọn tệp
                 </button>
               </div>
             </div>
@@ -152,18 +150,18 @@ export function OnboardingView({
             </div>
 
             <div className="notice">
-              Các đường dẫn này được lưu cục bộ trên máy và sẵn sàng truyền vào bộ chọn thư mục
-              native của Tauri v2 ở Giai đoạn 4. Hiện tại `sdesk serve` đọc Vault và DB theo tham
-              số dòng lệnh khi khởi chạy.
+              Các đường dẫn này được lưu cục bộ trên máy và sẵn sàng nối với bộ chọn thư mục native
+              của Tauri v2 ở Giai đoạn 4. Hiện tại <code className="mono">sdesk serve</code> dùng
+              đường dẫn truyền vào khi khởi chạy.
             </div>
           </div>
         )}
 
         {step === 2 && (
-          <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+          <div className="field-stack">
             <div className="row-between">
               <span className="card-muted">
-                Kiểm tra trực tiếp endpoint <code className="mono">GET /health</code> tại{" "}
+                Kiểm tra trực tiếp <code className="mono">GET /health</code> tại{" "}
                 <code className="mono">{draft.apiBase}</code>
               </span>
               <button
@@ -180,48 +178,62 @@ export function OnboardingView({
             {healthError && <div className="notice notice-error">{healthError}</div>}
 
             {health && (
-              <div className="kv-grid">
-                <div className="kv-item">
-                  <span className="kv-label">Trạng thái tổng thể</span>
-                  <div className="kv-value">
-                    <StatusBadge
-                      ok={health.status === "ok"}
-                      okLabel="Sẵn sàng (OK)"
-                      failLabel="Cần kiểm tra (Degraded)"
-                    />
+              <>
+                <div className="kv-grid">
+                  <div className="kv-item">
+                    <span className="kv-label">Trạng thái tổng thể</span>
+                    <div className="kv-value">
+                      <StatusBadge
+                        ok={health.status === "ok"}
+                        okLabel="Sẵn sàng (OK)"
+                        failLabel="Cần kiểm tra"
+                      />
+                    </div>
+                  </div>
+                  <div className="kv-item">
+                    <span className="kv-label">Thư mục Vault</span>
+                    <div className="kv-value">
+                      <StatusBadge
+                        ok={health.vault_ready}
+                        okLabel="Sẵn sàng"
+                        failLabel="Chưa tìm thấy"
+                      />
+                    </div>
+                  </div>
+                  <div className="kv-item">
+                    <span className="kv-label">SQLite WAL</span>
+                    <div className="kv-value">
+                      <StatusBadge
+                        ok={health.db_ready}
+                        okLabel="Đọc ổn định"
+                        failLabel="Chưa khởi tạo"
+                      />
+                    </div>
+                  </div>
+                  <div className="kv-item">
+                    <span className="kv-label">Chỉ mục LanceDB</span>
+                    <div className="kv-value">
+                      <StatusBadge
+                        ok={health.lancedb_ready}
+                        okLabel="Đã sẵn sàng"
+                        failLabel="Chưa lập chỉ mục"
+                      />
+                    </div>
                   </div>
                 </div>
-                <div className="kv-item">
-                  <span className="kv-label">Thư mục Vault</span>
-                  <div className="kv-value">
-                    <StatusBadge
-                      ok={health.vault_ready}
-                      okLabel="Sẵn sàng"
-                      failLabel="Chưa tìm thấy"
-                    />
+
+                <div className="diff-box mono">
+                  <div>
+                    <strong>Vault đang chạy:</strong> {health.vault_root}
+                  </div>
+                  <div>
+                    <strong>SQLite DB:</strong> {health.db_path}
+                  </div>
+                  <div>
+                    <strong>LanceDB:</strong> {health.lancedb_dir}
                   </div>
                 </div>
-                <div className="kv-item">
-                  <span className="kv-label">SQLite WAL</span>
-                  <div className="kv-value">
-                    <StatusBadge
-                      ok={health.db_ready}
-                      okLabel="Đọc ổn định"
-                      failLabel="Chưa khởi tạo"
-                    />
-                  </div>
-                </div>
-                <div className="kv-item">
-                  <span className="kv-label">Chỉ mục LanceDB</span>
-                  <div className="kv-value">
-                    <StatusBadge
-                      ok={health.lancedb_ready}
-                      okLabel="Đã sẵn sàng"
-                      failLabel="Chưa lập chỉ mục"
-                    />
-                  </div>
-                </div>
-              </div>
+              </>
             )}
 
             {!health && !checking && !healthError && (
@@ -231,10 +243,10 @@ export function OnboardingView({
         )}
 
         {step === 3 && (
-          <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+          <div className="field-stack">
             <div className="field">
               <label htmlFor="ob-model">Đường dẫn tệp mô hình Qwen GGUF (Q6_K)</label>
-              <div className="row-gap">
+              <div className="input-inline-row">
                 <input
                   id="ob-model"
                   className="input"
@@ -248,7 +260,7 @@ export function OnboardingView({
                   disabled
                   title="Trình chọn tệp GGUF và tự động khởi chạy llama-server sẽ có ở Giai đoạn 4."
                 >
-                  Chọn GGUF (GĐ 4)
+                  Chọn tệp
                 </button>
               </div>
             </div>
@@ -264,9 +276,34 @@ export function OnboardingView({
               />
             </div>
 
-            <div className="notice notice-warn">
-              <strong>Trạng thái kiểm tra llama-server:</strong> Đang chờ route backend (
-              <code className="mono">{llmStub.missingRoute}</code>). {llmStub.reasonVi}
+            <div className="row-between">
+              <div className="row-gap">
+                <span className="card-muted">Trạng thái llama-server hiện tại:</span>
+                {health ? (
+                  <StatusBadge
+                    ok={health.llm_ready}
+                    okLabel="Đang hoạt động"
+                    failLabel="Chưa khởi chạy"
+                  />
+                ) : (
+                  <span className="badge">Chưa kết nối backend</span>
+                )}
+              </div>
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={() => void runHealthCheck(draft.apiBase)}
+                disabled={checking}
+              >
+                <RefreshIcon size={14} />
+                {checking ? "Đang kiểm tra..." : "Kiểm tra AI"}
+              </button>
+            </div>
+
+            <div className="notice">
+              Khi đóng gói Tauri v2 ở Giai đoạn 4, ứng dụng sẽ tự động khởi chạy{" "}
+              <code className="mono">llama-server</code> cục bộ theo đường dẫn GGUF bạn đã chọn (và
+              tự giải phóng VRAM sau 5 phút nhàn rỗi).
             </div>
           </div>
         )}

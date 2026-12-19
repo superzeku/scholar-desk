@@ -12,7 +12,9 @@ from __future__ import annotations
 import json
 import socket
 import sqlite3
+import urllib.error
 import urllib.parse
+import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path, PurePosixPath
 from typing import Any, Literal
@@ -22,6 +24,7 @@ from pydantic import Field, ValidationError
 from scholardesk.db import connect_ro
 from scholardesk.eval_runner import list_eval_runs
 from scholardesk.file_ops import FileOpsEngine
+from scholardesk.ingestion import VaultIngestor
 from scholardesk.llm_runtime import (
     DEFAULT_HOST as DEFAULT_LLM_HOST,
 )
@@ -43,6 +46,7 @@ from scholardesk.reranker import (
     Reranker,
 )
 from scholardesk.retrieval import (
+    ALL_VAULT_SUBJECT,
     DeterministicHashEmbedder,
     Embedder,
     HybridRetriever,
@@ -57,13 +61,22 @@ DEFAULT_API_HOST = "127.0.0.1"
 DEFAULT_API_PORT = 8765
 DEFAULT_LLM_URL = f"http://{DEFAULT_LLM_HOST}:{DEFAULT_LLM_PORT}"
 MAX_REQUEST_BODY_BYTES = 1024 * 1024  # 1 MiB hard ceiling
+LLM_HEALTH_PROBE_TIMEOUT_SECONDS = 1.2
+ALLOWED_CORS_ORIGINS: frozenset[str] = frozenset(
+    {
+        "http://localhost:5173",
+        "http://127.0.0.1:5173",
+        "tauri://localhost",
+        "http://tauri.localhost",
+    }
+)
 
 
 class SearchRequest(StrictSchema):
     """Strict JSON request schema for `POST /search`."""
 
     query: str = Field(min_length=1)
-    subject: str = ""
+    subject: str | None = None
     topic: str | None = None
     top_k: int = Field(default=DEFAULT_TOP_K, ge=1, le=50)
     doc_type: DocType | None = None
@@ -73,13 +86,37 @@ class AskRequest(StrictSchema):
     """Strict JSON request schema for `POST /ask`."""
 
     question: str = Field(min_length=1)
-    subject: str = ""
+    subject: str | None = None
     topic: str | None = None
     top_k: int = Field(default=DEFAULT_TOP_K, ge=1, le=50)
     llm_url: str | None = None
     session_id: str | None = None
     save_session: bool = False
     min_threshold_x1000: int | None = Field(default=None, ge=0, le=1000)
+
+
+class IndexRequest(StrictSchema):
+    """Strict JSON request schema for `POST /index` (incremental Vault indexing)."""
+
+    rel_path: str | None = None
+    subject: str | None = None
+    force: bool = False
+
+
+class TriageApproveRequest(StrictSchema):
+    """Strict JSON request schema for `POST /triage/approve` (Ring-4 single-use token issuance)."""
+
+    src_rel_path: str = Field(min_length=1)
+    dst_rel_path: str = Field(min_length=1)
+    file_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    op_type: SafeOpType = "move"
+    human_confirmed: bool = False
+
+
+class TriageUndoRequest(StrictSchema):
+    """Strict JSON request schema for `POST /triage/undo` (transactional rollback)."""
+
+    op_id: str | None = None
 
 
 class TriagePreviewRequest(StrictSchema):
@@ -149,12 +186,47 @@ def _check_db_readable(db_path: Path) -> bool:
         return False
 
 
+def _probe_llm_ready(llm_url: str, timeout_seconds: float = LLM_HEALTH_PROBE_TIMEOUT_SECONDS) -> bool:
+    """Fast loopback-only probe of local `llama-server /health`; never raises."""
+    try:
+        validated = validate_loopback_url(llm_url).rstrip("/")
+        req = urllib.request.Request(f"{validated}/health", method="GET")
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(req, timeout=timeout_seconds) as resp:
+            status = getattr(resp, "status", 200)
+            return int(status) == 200
+    except Exception:
+        return False
+
+
+def _lookup_latest_committed_op_id(db_path: Path) -> str | None:
+    """Return the latest COMMITTED non-rollback op_id strictly via read-only SQLite."""
+    if not db_path.is_file():
+        return None
+    conn = connect_ro(db_path)
+    try:
+        row = conn.execute(
+            """
+            SELECT op_id
+            FROM file_ops_log
+            WHERE status = 'COMMITTED' AND op_type != 'rollback'
+            ORDER BY rowid DESC
+            LIMIT 1
+            """
+        ).fetchone()
+        return str(row["op_id"]) if row is not None else None
+    except sqlite3.Error:
+        return None
+    finally:
+        conn.close()
+
+
 def _resolve_subject_or_topic(
-    subject: str,
+    subject: str | None,
     topic: str | None,
 ) -> tuple[str | None, tuple[int, str, str] | None]:
-    """Resolve `subject` or its alias `topic`, enforcing non-empty and non-conflicting values."""
-    cleaned_subject = subject.strip()
+    """Resolve optional `subject`/`topic`, defaulting empty/omitted/`all` to All-Vault mode."""
+    cleaned_subject = subject.strip() if subject is not None else ""
     cleaned_topic = topic.strip() if topic is not None else ""
     if cleaned_subject and cleaned_topic and cleaned_subject != cleaned_topic:
         return None, (
@@ -163,12 +235,8 @@ def _resolve_subject_or_topic(
             "Conflicting 'subject' and 'topic' values provided.",
         )
     resolved = cleaned_subject or cleaned_topic
-    if not resolved:
-        return None, (
-            400,
-            "SUBJECT_FILTER_REQUIRED",
-            "Field 'subject' (or 'topic') must be a non-empty string.",
-        )
+    if not resolved or resolved.casefold() == ALL_VAULT_SUBJECT:
+        return ALL_VAULT_SUBJECT, None
     return resolved, None
 
 
@@ -298,14 +366,34 @@ class _LocalAPIHandler(BaseHTTPRequestHandler):
     def log_message(self, format: str, *args: object) -> None:
         return None
 
-    def _send_json(self, status: int, payload: dict[str, Any]) -> None:
+    def _apply_cors_headers(self) -> None:
+        origin = self.headers.get("Origin")
+        if origin and origin in ALLOWED_CORS_ORIGINS:
+            self.send_header("Access-Control-Allow-Origin", origin)
+            self.send_header("Vary", "Origin")
+            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+            self.send_header("Access-Control-Allow-Headers", "Content-Type")
+
+    def _send_json(
+        self,
+        status: int,
+        payload: dict[str, Any],
+        *,
+        close_connection: bool = False,
+    ) -> None:
         raw = json.dumps(payload, sort_keys=True, ensure_ascii=False).encode("utf-8")
+        if close_connection:
+            self.close_connection = True
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(raw)))
         self.send_header("Cache-Control", "no-store")
+        if close_connection:
+            self.send_header("Connection", "close")
+        self._apply_cors_headers()
         self.end_headers()
         self.wfile.write(raw)
+        self.wfile.flush()
 
     def _send_error_json(
         self,
@@ -313,6 +401,8 @@ class _LocalAPIHandler(BaseHTTPRequestHandler):
         code: str,
         message: str,
         extra: dict[str, Any] | None = None,
+        *,
+        close_connection: bool = False,
     ) -> None:
         payload: dict[str, Any] = {
             "code": code,
@@ -321,7 +411,20 @@ class _LocalAPIHandler(BaseHTTPRequestHandler):
         }
         if extra:
             payload.update(extra)
-        self._send_json(status, payload)
+        self._send_json(status, payload, close_connection=close_connection)
+
+    def _drain_oversized_body(self, content_length: int) -> None:
+        """Drain bounded unread bytes before closing on 413 so Windows sockets do not emit TCP RST."""
+        remaining = min(content_length, MAX_REQUEST_BODY_BYTES * 2)
+        chunk_size = 65536
+        try:
+            while remaining > 0:
+                chunk = self.rfile.read(min(remaining, chunk_size))
+                if not chunk:
+                    break
+                remaining -= len(chunk)
+        except OSError:
+            pass
 
     def _read_json_body(self) -> dict[str, Any] | None:
         content_length_hdr = self.headers.get("Content-Length")
@@ -337,10 +440,12 @@ class _LocalAPIHandler(BaseHTTPRequestHandler):
             self._send_error_json(400, "INVALID_CONTENT_LENGTH", "Content-Length must be non-negative.")
             return None
         if content_length > MAX_REQUEST_BODY_BYTES:
+            self._drain_oversized_body(content_length)
             self._send_error_json(
                 413,
                 "PAYLOAD_TOO_LARGE",
                 f"Request body exceeds limit of {MAX_REQUEST_BODY_BYTES} bytes.",
+                close_connection=True,
             )
             return None
 
@@ -350,6 +455,7 @@ class _LocalAPIHandler(BaseHTTPRequestHandler):
                 413,
                 "PAYLOAD_TOO_LARGE",
                 f"Request body exceeds limit of {MAX_REQUEST_BODY_BYTES} bytes.",
+                close_connection=True,
             )
             return None
 
@@ -363,6 +469,21 @@ class _LocalAPIHandler(BaseHTTPRequestHandler):
             self._send_error_json(400, "INVALID_REQUEST", "JSON body must be an object.")
             return None
         return decoded
+
+    def do_OPTIONS(self) -> None:  # noqa: N802
+        origin = self.headers.get("Origin")
+        if origin and origin not in ALLOWED_CORS_ORIGINS:
+            self._send_error_json(
+                403,
+                "CORS_ORIGIN_FORBIDDEN",
+                f"Origin '{origin}' is not in the ScholarDesk loopback/Tauri allowlist.",
+            )
+            return
+        self.send_response(204)
+        self.send_header("Content-Length", "0")
+        self.send_header("Cache-Control", "no-store")
+        self._apply_cors_headers()
+        self.end_headers()
 
     def do_GET(self) -> None:  # noqa: N802
         try:
@@ -397,6 +518,12 @@ class _LocalAPIHandler(BaseHTTPRequestHandler):
         if path == "/health":
             self._handle_health()
             return
+        if path == "/topics":
+            self._handle_list_topics()
+            return
+        if path == "/file-ops/history":
+            self._handle_file_ops_history(params)
+            return
         if path == "/sessions":
             self._handle_list_sessions(params)
             return
@@ -422,11 +549,20 @@ class _LocalAPIHandler(BaseHTTPRequestHandler):
         if path == "/ask":
             self._handle_ask()
             return
+        if path == "/index":
+            self._handle_index()
+            return
         if path == "/triage/preview":
             self._handle_triage_preview()
             return
+        if path == "/triage/approve":
+            self._handle_triage_approve()
+            return
         if path == "/triage/execute":
             self._handle_triage_execute()
+            return
+        if path == "/triage/undo":
+            self._handle_triage_undo()
             return
 
         self._send_error_json(404, "NOT_FOUND", f"Unknown endpoint: {path}")
@@ -436,14 +572,201 @@ class _LocalAPIHandler(BaseHTTPRequestHandler):
         db_ready = _check_db_readable(srv.db_path)
         vault_ready = srv.vault_root.is_dir()
         lancedb_ready = srv.lancedb_dir.exists()
+        llm_ready = _probe_llm_ready(srv.llm_url)
         self._send_json(
             200,
             {
+                "db_path": str(srv.db_path),
                 "db_ready": db_ready,
+                "lancedb_dir": str(srv.lancedb_dir),
                 "lancedb_ready": lancedb_ready,
+                "llm_ready": llm_ready,
+                "llm_url": srv.llm_url,
                 "ok": True,
                 "status": "ok" if (db_ready and vault_ready) else "degraded",
                 "vault_ready": vault_ready,
+                "vault_root": str(srv.vault_root),
+            },
+        )
+
+    def _handle_list_topics(self) -> None:
+        topics: set[str] = set()
+        for subject in self.server.retriever.list_subjects():
+            cleaned = subject.strip()
+            if cleaned and cleaned.casefold() != ALL_VAULT_SUBJECT:
+                topics.add(cleaned)
+
+        if self.server.db_path.is_file():
+            conn = connect_ro(self.server.db_path)
+            try:
+                for row in conn.execute("SELECT DISTINCT subject FROM documents WHERE subject != ''").fetchall():
+                    cleaned = str(row["subject"]).strip()
+                    if cleaned and cleaned.casefold() != ALL_VAULT_SUBJECT:
+                        topics.add(cleaned)
+                for row in conn.execute("SELECT DISTINCT subject FROM study_sessions WHERE subject != ''").fetchall():
+                    cleaned = str(row["subject"]).strip()
+                    if cleaned and cleaned.casefold() != ALL_VAULT_SUBJECT:
+                        topics.add(cleaned)
+            except sqlite3.Error:
+                pass
+            finally:
+                conn.close()
+
+        self._send_json(
+            200,
+            {
+                "ok": True,
+                "topics": sorted(topics),
+            },
+        )
+
+    def _handle_file_ops_history(self, params: dict[str, list[str]]) -> None:
+        try:
+            limit = _parse_positive_int_query(params, "limit", 20)
+        except ValueError as exc:
+            self._send_error_json(400, "INVALID_REQUEST", str(exc))
+            return
+
+        if not self.server.db_path.is_file():
+            self._send_json(200, {"ok": True, "operations": []})
+            return
+
+        conn = connect_ro(self.server.db_path)
+        try:
+            rows = conn.execute(
+                """
+                SELECT
+                    op_id,
+                    file_sha256,
+                    op_type,
+                    src_rel_path,
+                    dst_rel_path,
+                    lean_verdict,
+                    human_approved,
+                    status,
+                    error_detail,
+                    created_at,
+                    completed_at
+                FROM file_ops_log
+                ORDER BY rowid DESC
+                LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+        except sqlite3.Error as exc:
+            self._send_error_json(400, "INVALID_REQUEST", str(exc))
+            return
+        finally:
+            conn.close()
+
+        operations = [
+            {
+                "completed_at": row["completed_at"],
+                "created_at": str(row["created_at"]),
+                "dst_rel_path": str(row["dst_rel_path"]),
+                "error_detail": row["error_detail"],
+                "file_sha256": str(row["file_sha256"]),
+                "human_approved": bool(row["human_approved"]),
+                "lean_verdict": str(row["lean_verdict"]),
+                "op_id": str(row["op_id"]),
+                "op_type": str(row["op_type"]),
+                "src_rel_path": str(row["src_rel_path"]),
+                "status": str(row["status"]),
+            }
+            for row in rows
+        ]
+        self._send_json(200, {"ok": True, "operations": operations})
+
+    def _handle_index(self) -> None:
+        body = self._read_json_body()
+        if body is None:
+            return
+        try:
+            req = IndexRequest.model_validate(body)
+        except ValidationError as exc:
+            self._send_error_json(400, "INVALID_REQUEST", _format_validation_error(exc))
+            return
+
+        if not self.server.db_path.is_file():
+            self._send_error_json(
+                503,
+                "DB_NOT_INITIALIZED",
+                "SQLite database is not initialized. Run 'sdesk init' first.",
+            )
+            return
+
+        ingestor = VaultIngestor(
+            vault_root=self.server.vault_root,
+            db_path=self.server.db_path,
+        )
+        indexed_count = 0
+        reindexed_count = 0
+        skipped_count = 0
+        empty_count = 0
+        chunks_written = 0
+        subjects: set[str] = set()
+
+        try:
+            if req.rel_path is not None and req.rel_path.strip():
+                res = ingestor.ingest_file(
+                    req.rel_path.strip(),
+                    subject=req.subject.strip() if req.subject and req.subject.strip() else None,
+                    force=req.force,
+                )
+                subjects.add(res.subject)
+                if res.status == "indexed":
+                    indexed_count = 1
+                elif res.status == "reindexed":
+                    reindexed_count = 1
+                elif res.status == "skipped_unchanged":
+                    skipped_count = 1
+                elif res.status == "empty":
+                    empty_count = 1
+                if res.chunks or res.previous_sha256 is not None:
+                    chunks_written += self.server.retriever.index_chunks(
+                        res.chunks,
+                        previous_sha256=res.previous_sha256,
+                    )
+            else:
+                summary = ingestor.ingest_vault(
+                    subject=req.subject.strip() if req.subject and req.subject.strip() else None,
+                    force=req.force,
+                )
+                indexed_count = summary.indexed_count
+                reindexed_count = summary.reindexed_count
+                skipped_count = summary.skipped_count
+                empty_count = summary.empty_count
+                for item in summary.files:
+                    subjects.add(item.subject)
+                    if item.chunks or item.previous_sha256 is not None:
+                        chunks_written += self.server.retriever.index_chunks(
+                            item.chunks,
+                            previous_sha256=item.previous_sha256,
+                        )
+        except VaultJailViolation as exc:
+            self._send_error_json(403, exc.code, str(exc))
+            return
+        except FileNotFoundError as exc:
+            self._send_error_json(404, "FILE_NOT_FOUND", str(exc))
+            return
+        except LlamaRuntimeError as exc:
+            self._send_error_json(503, "LOCAL_EMBEDDER_UNAVAILABLE", str(exc))
+            return
+        except ValueError as exc:
+            self._send_error_json(400, "INVALID_REQUEST", str(exc))
+            return
+
+        self._send_json(
+            200,
+            {
+                "chunks_written": chunks_written,
+                "empty_count": empty_count,
+                "indexed_count": indexed_count,
+                "ok": True,
+                "reindexed_count": reindexed_count,
+                "skipped_count": skipped_count,
+                "subjects": sorted(subjects),
+                "total_chunks": self.server.retriever.count_chunks(),
             },
         )
 
@@ -874,6 +1197,55 @@ class _LocalAPIHandler(BaseHTTPRequestHandler):
             },
         )
 
+    def _handle_triage_approve(self) -> None:
+        body = self._read_json_body()
+        if body is None:
+            return
+        try:
+            req = TriageApproveRequest.model_validate(body)
+        except ValidationError as exc:
+            self._send_error_json(400, "INVALID_REQUEST", _format_validation_error(exc))
+            return
+
+        if req.human_confirmed is not True:
+            self._send_error_json(
+                403,
+                "APPROVAL_REQUIRED",
+                "Explicit human confirmation (human_confirmed=true) is required "
+                "before issuing a Ring-4 approval token.",
+            )
+            return
+
+        preview = self.server.file_ops.preview_move_diff(
+            src_rel_path=req.src_rel_path,
+            dst_rel_path=req.dst_rel_path,
+            file_sha256=req.file_sha256,
+            op_type=req.op_type,
+        )
+        if preview.lean_verdict != "ALLOW" or preview.collision or preview.diff is None:
+            self._send_error_json(
+                403 if not preview.collision else 409,
+                "MOVE_BLOCKED",
+                preview.error or "File operation blocked by Lean 4 FileSafetyKernel.",
+                extra={"preview": preview.model_dump()},
+            )
+            return
+
+        token = self.server.file_ops.approval_store.issue(
+            file_sha256=req.file_sha256,
+            src_rel_path=preview.diff.before,
+            dst_rel_path=preview.diff.after,
+            op_type=req.op_type,
+        )
+        self._send_json(
+            200,
+            {
+                "approval_token": token,
+                "ok": True,
+                "preview": preview.model_dump(),
+            },
+        )
+
     def _handle_triage_execute(self) -> None:
         body = self._read_json_body()
         if body is None:
@@ -917,6 +1289,55 @@ class _LocalAPIHandler(BaseHTTPRequestHandler):
             http_status,
             error_code,
             result.error or "File operation blocked.",
+            extra={"result": result.model_dump()},
+        )
+
+    def _handle_triage_undo(self) -> None:
+        body = self._read_json_body()
+        if body is None:
+            return
+        try:
+            req = TriageUndoRequest.model_validate(body)
+        except ValidationError as exc:
+            self._send_error_json(400, "INVALID_REQUEST", _format_validation_error(exc))
+            return
+
+        if not self.server.db_path.is_file():
+            self._send_error_json(
+                503,
+                "DB_NOT_INITIALIZED",
+                "SQLite database is not initialized. Run 'sdesk init' first.",
+            )
+            return
+
+        target_op_id = req.op_id.strip() if req.op_id and req.op_id.strip() else None
+        if target_op_id is None:
+            target_op_id = _lookup_latest_committed_op_id(self.server.db_path)
+            if target_op_id is None:
+                self._send_error_json(
+                    404,
+                    "OP_NOT_FOUND",
+                    "No committed file operations available to undo.",
+                )
+                return
+
+        result = self.server.file_ops.rollback_file_op(target_op_id)
+        if result.status == "ROLLED_BACK":
+            self._send_json(
+                200,
+                {
+                    "ok": True,
+                    "result": result.model_dump(),
+                },
+            )
+            return
+
+        error_code = result.code or "ROLLBACK_FAILED"
+        http_status = 404 if error_code == "OP_NOT_FOUND" else 409
+        self._send_error_json(
+            http_status,
+            error_code,
+            result.error or "Rollback failed.",
             extra={"result": result.model_dump()},
         )
 

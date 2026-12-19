@@ -1,20 +1,22 @@
 import { useCallback, useEffect, useState } from "react";
 import {
   ApiClientError,
+  getFileOpsHistory,
   getHealth,
   getLatestEval,
-  getLocalLlmHealthStub,
-  getReindexRouteStub,
   getSessionDetail,
   getSessions,
+  postIndex,
+  postTriageUndo,
 } from "../api/client";
 import type {
   EvalMetricsRecord,
+  FileOpHistoryEntry,
   HealthResponse,
   StudyMessageRecord,
   StudySessionRecord,
 } from "../api/types";
-import { GroundingBadge, StatusBadge } from "../components/Badge";
+import { GroundingBadge, LeanVerdictBadge, StatusBadge } from "../components/Badge";
 import { RefreshIcon } from "../components/Icons";
 import { DEFAULT_LOCAL_SETTINGS, type LocalSettings } from "../utils/storage";
 
@@ -35,15 +37,18 @@ export function SystemView({
   const [health, setHealth] = useState<HealthResponse | null>(null);
   const [healthError, setHealthError] = useState<string | null>(null);
   const [sessions, setSessions] = useState<StudySessionRecord[]>([]);
+  const [fileOps, setFileOps] = useState<FileOpHistoryEntry[]>([]);
   const [latestEval, setLatestEval] = useState<EvalMetricsRecord | null>(null);
   const [loading, setLoading] = useState(false);
+
+  const [indexing, setIndexing] = useState(false);
+  const [indexNotice, setIndexNotice] = useState<string | null>(null);
+  const [indexError, setIndexError] = useState<string | null>(null);
+  const [undoingOpId, setUndoingOpId] = useState<string | null>(null);
 
   const [selectedSessionId, setSelectedSessionId] = useState<string | null>(null);
   const [sessionMessages, setSessionMessages] = useState<StudyMessageRecord[]>([]);
   const [loadingMessages, setLoadingMessages] = useState(false);
-
-  const reindexStub = getReindexRouteStub();
-  const llmStub = getLocalLlmHealthStub();
 
   useEffect(() => {
     setDraft(settings);
@@ -56,16 +61,19 @@ export function SystemView({
       const h = await getHealth(settings.apiBase);
       setHealth(h);
 
-      const [sessRes, evalRes] = await Promise.all([
+      const [sessRes, evalRes, opsRes] = await Promise.all([
         getSessions({ limit: 20 }, settings.apiBase).catch(() => null),
         getLatestEval(settings.apiBase).catch(() => null),
+        getFileOpsHistory(20, settings.apiBase).catch(() => null),
       ]);
       setSessions(sessRes ? sessRes.sessions : []);
       setLatestEval(evalRes ? evalRes.latest : null);
+      setFileOps(opsRes ? opsRes.operations : []);
     } catch (err: unknown) {
       setHealth(null);
       setSessions([]);
       setLatestEval(null);
+      setFileOps([]);
       if (err instanceof ApiClientError) {
         setHealthError(err.userMessageVi);
       } else {
@@ -79,6 +87,53 @@ export function SystemView({
   useEffect(() => {
     void refreshSystem();
   }, [refreshSystem]);
+
+  const handleReindex = async () => {
+    if (indexing) {
+      return;
+    }
+    setIndexing(true);
+    setIndexNotice(null);
+    setIndexError(null);
+    try {
+      const res = await postIndex({}, settings.apiBase);
+      setIndexNotice(
+        `Đã lập chỉ mục xong: ${res.indexed_count} mới, ${res.reindexed_count} cập nhật, ${res.skipped_count} không đổi (${res.total_chunks} đoạn trong LanceDB).`
+      );
+      await refreshSystem();
+    } catch (err: unknown) {
+      if (err instanceof ApiClientError) {
+        setIndexError(err.userMessageVi);
+      } else {
+        setIndexError("Không thể lập chỉ mục lại Vault.");
+      }
+    } finally {
+      setIndexing(false);
+    }
+  };
+
+  const handleUndoOp = async (opId: string) => {
+    if (undoingOpId) {
+      return;
+    }
+    setUndoingOpId(opId);
+    setIndexError(null);
+    try {
+      const res = await postTriageUndo({ op_id: opId }, settings.apiBase);
+      setIndexNotice(
+        `Đã hoàn tác ${opId} → ${res.result.restored_rel_path ?? "(đã khôi phục)"}.`
+      );
+      await refreshSystem();
+    } catch (err: unknown) {
+      if (err instanceof ApiClientError) {
+        setIndexError(err.userMessageVi);
+      } else {
+        setIndexError("Hoàn tác thất bại.");
+      }
+    } finally {
+      setUndoingOpId(null);
+    }
+  };
 
   const handleOpenSession = async (sessionId: string) => {
     if (selectedSessionId === sessionId) {
@@ -111,7 +166,7 @@ export function SystemView({
         <div>
           <h1 className="page-title">Hệ thống</h1>
           <p className="page-subtitle">
-            Trạng thái máy chủ cục bộ, cấu hình đường dẫn, lịch sử phiên học và chỉ số đánh giá.
+            Trạng thái máy chủ cục bộ, lập chỉ mục Vault, lịch sử thao tác tệp và phiên học.
           </p>
         </div>
 
@@ -131,14 +186,24 @@ export function SystemView({
         </div>
       </div>
 
-      {/* Live Health */}
+      {/* Live Enriched Health & Re-index */}
       <div className="card" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
         <div className="card-header" style={{ marginBottom: 0 }}>
           <h2 className="card-title">Trạng thái dịch vụ cục bộ</h2>
-          <span className="card-muted mono">{settings.apiBase}</span>
+          <button
+            type="button"
+            className="btn btn-primary btn-sm"
+            onClick={() => void handleReindex()}
+            disabled={indexing || !health}
+          >
+            <RefreshIcon size={14} />
+            {indexing ? "Đang lập chỉ mục..." : "Lập chỉ mục lại Vault"}
+          </button>
         </div>
 
         {healthError && <div className="notice notice-error">{healthError}</div>}
+        {indexError && <div className="notice notice-error">{indexError}</div>}
+        {indexNotice && <div className="notice notice-ok">{indexNotice}</div>}
 
         <div className="kv-grid">
           <div className="kv-item">
@@ -170,28 +235,35 @@ export function SystemView({
           <div className="kv-item">
             <span className="kv-label">AI cục bộ (llama-server)</span>
             <div className="kv-value">
-              <span className="badge badge-warn">Chờ route /health</span>
+              <StatusBadge
+                ok={Boolean(health?.llm_ready)}
+                okLabel="Đang chạy"
+                failLabel="Chưa khởi chạy"
+              />
             </div>
           </div>
         </div>
 
-        <div className="notice">
-          <strong>Lập chỉ mục lại (Re-index):</strong>{" "}
-          <button
-            type="button"
-            className="btn btn-sm"
-            style={{ marginLeft: 6, marginRight: 8 }}
-            disabled
-            title={reindexStub.reasonVi}
-          >
-            Lập chỉ mục lại Vault (chờ {reindexStub.missingRoute})
-          </button>
-          <span className="card-muted">{llmStub.reasonVi}</span>
-        </div>
+        {health && (
+          <div className="diff-box mono">
+            <div>
+              <strong>Vault đang dùng:</strong> {health.vault_root}
+            </div>
+            <div>
+              <strong>SQLite DB:</strong> {health.db_path}
+            </div>
+            <div>
+              <strong>LanceDB:</strong> {health.lancedb_dir}
+            </div>
+            <div>
+              <strong>LLM Endpoint:</strong> {health.llm_url}
+            </div>
+          </div>
+        )}
       </div>
 
       {/* Configured Paths */}
-      <form className="card" onSubmit={handleSaveSettings} style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+      <form className="card field-stack" onSubmit={handleSaveSettings}>
         <div className="card-header" style={{ marginBottom: 0 }}>
           <h2 className="card-title">Đường dẫn & Kết nối cục bộ</h2>
           <button
@@ -274,6 +346,64 @@ export function SystemView({
         </div>
       </form>
 
+      {/* File Operations Audit & Undo History (Real GET /file-ops/history & POST /triage/undo) */}
+      <div className="card" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+        <div className="card-header" style={{ marginBottom: 0 }}>
+          <h2 className="card-title">Lịch sử thao tác tệp (WAL Audit Log)</h2>
+          <span className="card-muted">{fileOps.length} bản ghi gần nhất</span>
+        </div>
+
+        {fileOps.length === 0 ? (
+          <div className="empty-state">Chưa có thao tác di chuyển tệp nào được ghi nhận.</div>
+        ) : (
+          <div className="table-wrap">
+            <table className="data-table">
+              <thead>
+                <tr>
+                  <th>Loại</th>
+                  <th>Nguồn → Đích</th>
+                  <th>Lean 4</th>
+                  <th>Trạng thái</th>
+                  <th>Hoàn tác</th>
+                </tr>
+              </thead>
+              <tbody>
+                {fileOps.map((op) => {
+                  const canUndo = op.status === "COMMITTED" && op.op_type !== "rollback";
+                  return (
+                    <tr key={op.op_id}>
+                      <td className="mono">{op.op_type}</td>
+                      <td className="mono" style={{ fontSize: 12 }}>
+                        <div>{op.src_rel_path}</div>
+                        <div className="card-muted">→ {op.dst_rel_path}</div>
+                      </td>
+                      <td>
+                        <LeanVerdictBadge verdict={op.lean_verdict} />
+                      </td>
+                      <td className="mono">{op.status}</td>
+                      <td>
+                        {canUndo ? (
+                          <button
+                            type="button"
+                            className="btn btn-sm"
+                            disabled={undoingOpId !== null}
+                            onClick={() => void handleUndoOp(op.op_id)}
+                          >
+                            {undoingOpId === op.op_id ? "Đang hoàn tác..." : "Hoàn tác"}
+                          </button>
+                        ) : (
+                          <span className="card-muted">—</span>
+                        )}
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </div>
+
       {/* Study Session History (Real GET /sessions & GET /sessions/{id}) */}
       <div className="card" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
         <div className="card-header" style={{ marginBottom: 0 }}>
@@ -291,7 +421,7 @@ export function SystemView({
               <thead>
                 <tr>
                   <th>Tiêu đề</th>
-                  <th>Chủ đề</th>
+                  <th>Phạm vi</th>
                   <th>Cập nhật</th>
                   <th>Chi tiết</th>
                 </tr>
@@ -301,7 +431,9 @@ export function SystemView({
                   <tr key={sess.session_id}>
                     <td>{sess.title}</td>
                     <td>
-                      <span className="badge mono">{sess.subject}</span>
+                      <span className="badge mono">
+                        {sess.subject === "all" ? "Tất cả tài liệu" : sess.subject}
+                      </span>
                     </td>
                     <td className="mono" style={{ fontSize: 12 }}>
                       {sess.updated_at}

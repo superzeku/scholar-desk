@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { ApiClientError, getSessions, postAsk } from "../api/client";
+import { ApiClientError, getTopics, postAsk } from "../api/client";
 import type { AskResponse } from "../api/types";
 import { GroundingBadge } from "../components/Badge";
 import { StopCircleIcon } from "../components/Icons";
@@ -8,7 +8,7 @@ import { SafeMarkdown } from "../components/SafeMarkdown";
 interface AskTurn {
   id: string;
   question: string;
-  subject: string;
+  subjectLabel: string;
   elapsedMs: number;
   response?: AskResponse;
   error?: string;
@@ -19,17 +19,19 @@ interface AskViewProps {
   llmUrl: string;
 }
 
+const ALL_TOPICS_VALUE = "all";
+
 function formatPageRange(start: number, end: number): string {
   return start === end ? `Trang ${start}` : `Trang ${start}–${end}`;
 }
 
 export function AskView({ apiBase, llmUrl }: AskViewProps) {
-  const [subject, setSubject] = useState("");
+  const [selectedTopic, setSelectedTopic] = useState<string>(ALL_TOPICS_VALUE);
+  const [availableTopics, setAvailableTopics] = useState<string[]>([]);
   const [question, setQuestion] = useState("");
   const [topK, setTopK] = useState(5);
   const [saveSession, setSaveSession] = useState(true);
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
-  const [discoveredSubjects, setDiscoveredSubjects] = useState<string[]>([]);
 
   const [turns, setTurns] = useState<AskTurn[]>([]);
   const [inFlight, setInFlight] = useState(false);
@@ -38,17 +40,12 @@ export function AskView({ apiBase, llmUrl }: AskViewProps) {
 
   const abortRef = useRef<AbortController | null>(null);
 
-  // Discover real subjects from existing sessions (never hardcoded fake topics).
+  // Load real indexed topics from GET /topics (never hardcoded fake topics).
   useEffect(() => {
     const controller = new AbortController();
-    void getSessions({ limit: 50 }, apiBase, controller.signal)
-      .then((res) => {
-        const unique = Array.from(new Set(res.sessions.map((s) => s.subject).filter(Boolean)));
-        setDiscoveredSubjects(unique);
-      })
-      .catch(() => {
-        setDiscoveredSubjects([]);
-      });
+    void getTopics(apiBase, controller.signal)
+      .then((res) => setAvailableTopics(res.topics))
+      .catch(() => setAvailableTopics([]));
     return () => controller.abort();
   }, [apiBase]);
 
@@ -80,9 +77,8 @@ export function AskView({ apiBase, llmUrl }: AskViewProps) {
     if (inFlight) {
       return;
     }
-    const cleanSubject = subject.trim();
     const cleanQuestion = question.trim();
-    if (!cleanSubject || !cleanQuestion) {
+    if (!cleanQuestion) {
       return;
     }
 
@@ -93,12 +89,14 @@ export function AskView({ apiBase, llmUrl }: AskViewProps) {
 
     const startedAt = performance.now();
     const turnId = `turn-${Date.now()}`;
+    const subjectLabel =
+      selectedTopic === ALL_TOPICS_VALUE ? "Tất cả tài liệu" : selectedTopic;
 
     try {
       const res = await postAsk(
         {
           question: cleanQuestion,
-          subject: cleanSubject,
+          subject: selectedTopic === ALL_TOPICS_VALUE ? null : selectedTopic,
           top_k: topK,
           llm_url: llmUrl.trim() || null,
           session_id: saveSession ? activeSessionId : null,
@@ -117,7 +115,7 @@ export function AskView({ apiBase, llmUrl }: AskViewProps) {
         {
           id: turnId,
           question: cleanQuestion,
-          subject: cleanSubject,
+          subjectLabel,
           elapsedMs: Math.round(performance.now() - startedAt),
           response: res,
         },
@@ -133,7 +131,7 @@ export function AskView({ apiBase, llmUrl }: AskViewProps) {
         {
           id: turnId,
           question: cleanQuestion,
-          subject: cleanSubject,
+          subjectLabel,
           elapsedMs: Math.round(performance.now() - startedAt),
           error: message,
         },
@@ -156,8 +154,8 @@ export function AskView({ apiBase, llmUrl }: AskViewProps) {
         <div>
           <h1 className="page-title">Hỏi đáp AI</h1>
           <p className="page-subtitle">
-            Mọi câu trả lời đều bắt buộc truy xuất từ tài liệu trong chủ đề đã chọn và qua cổng
-            kiểm chứng Lean 4.
+            Đặt câu hỏi trực tiếp trên toàn bộ tài liệu trong Vault hoặc lọc theo một chủ đề cụ thể.
+            Mọi câu trả lời đều qua cổng kiểm chứng trích dẫn Lean 4.
           </p>
         </div>
         {turns.length > 0 && (
@@ -172,64 +170,59 @@ export function AskView({ apiBase, llmUrl }: AskViewProps) {
         )}
       </div>
 
-      <form className="card" onSubmit={(e) => void handleSubmit(e)}>
-        <div className="field-row" style={{ marginBottom: 12 }}>
-          <div className="field">
-            <label htmlFor="ask-subject">Chủ đề / Mã môn học (bắt buộc)</label>
-            <input
-              id="ask-subject"
-              list="ask-subjects-list"
-              className="input"
-              value={subject}
-              onChange={(e) => {
-                setSubject(e.target.value);
-                if (activeSessionId) {
-                  setActiveSessionId(null);
-                }
-              }}
-              placeholder="Nhập đúng tên chủ đề/môn đã lập chỉ mục (ví dụ: CS101 hoặc machine-learning)"
-              disabled={inFlight}
-              required
-            />
-            {discoveredSubjects.length > 0 && (
-              <datalist id="ask-subjects-list">
-                {discoveredSubjects.map((item) => (
-                  <option key={item} value={item} />
-                ))}
-              </datalist>
-            )}
-          </div>
-
-          <div className="field field-compact">
-            <label htmlFor="ask-topk">Số đoạn trích (top_k)</label>
-            <input
-              id="ask-topk"
-              type="number"
-              min={1}
-              max={50}
-              className="input"
-              value={topK}
-              onChange={(e) => setTopK(Math.max(1, Math.min(50, Number(e.target.value) || 5)))}
-              disabled={inFlight}
-            />
-          </div>
-        </div>
-
-        <div className="field" style={{ marginBottom: 12 }}>
+      <form className="card field-stack" onSubmit={(e) => void handleSubmit(e)}>
+        <div className="field">
           <label htmlFor="ask-question">Câu hỏi của bạn</label>
           <textarea
             id="ask-question"
             className="textarea"
             value={question}
             onChange={(e) => setQuestion(e.target.value)}
-            placeholder="Nhập câu hỏi dựa trên tài liệu học tập của bạn..."
+            placeholder="Nhập câu hỏi dựa trên tài liệu học tập của bạn và nhấn Gửi câu hỏi..."
             disabled={inFlight}
             required
           />
         </div>
 
         <div className="row-between">
-          <div className="row-gap">
+          <div className="filter-bar">
+            <label htmlFor="ask-topic-select" className="card-muted">
+              Phạm vi:
+            </label>
+            <select
+              id="ask-topic-select"
+              className="select"
+              value={selectedTopic}
+              onChange={(e) => {
+                setSelectedTopic(e.target.value);
+                if (activeSessionId) {
+                  setActiveSessionId(null);
+                }
+              }}
+              disabled={inFlight}
+            >
+              <option value={ALL_TOPICS_VALUE}>Tất cả tài liệu</option>
+              {availableTopics.map((topic) => (
+                <option key={topic} value={topic}>
+                  {topic}
+                </option>
+              ))}
+            </select>
+
+            <label htmlFor="ask-topk" className="card-muted">
+              top_k:
+            </label>
+            <input
+              id="ask-topk"
+              type="number"
+              min={1}
+              max={50}
+              className="input input-topk"
+              value={topK}
+              onChange={(e) => setTopK(Math.max(1, Math.min(50, Number(e.target.value) || 5)))}
+              disabled={inFlight}
+            />
+
             <label className="checkbox-label">
               <input
                 type="checkbox"
@@ -237,11 +230,8 @@ export function AskView({ apiBase, llmUrl }: AskViewProps) {
                 onChange={(e) => setSaveSession(e.target.checked)}
                 disabled={inFlight}
               />
-              Lưu lịch sử phiên vào SQLite
+              Lưu phiên
             </label>
-            {activeSessionId && (
-              <span className="card-muted mono">Phiên: {activeSessionId.slice(0, 12)}</span>
-            )}
           </div>
 
           <div className="row-gap">
@@ -257,7 +247,7 @@ export function AskView({ apiBase, llmUrl }: AskViewProps) {
             <button
               type="submit"
               className="btn btn-primary"
-              disabled={inFlight || !subject.trim() || !question.trim()}
+              disabled={inFlight || !question.trim()}
             >
               {inFlight ? "Đang trả lời..." : "Gửi câu hỏi"}
             </button>
@@ -267,8 +257,8 @@ export function AskView({ apiBase, llmUrl }: AskViewProps) {
 
       {turns.length === 0 && !inFlight && (
         <div className="empty-state">
-          Chưa có câu hỏi nào trong phiên này. Nhập tên chủ đề đã lập chỉ mục và câu hỏi để bắt
-          đầu.
+          Chưa có câu hỏi nào trong phiên này. Bạn có thể hỏi ngay trên{" "}
+          <strong>Tất cả tài liệu</strong> mà không cần chọn chủ đề trước.
         </div>
       )}
 
@@ -280,7 +270,7 @@ export function AskView({ apiBase, llmUrl }: AskViewProps) {
               <div>
                 <div style={{ fontWeight: 600 }}>{turn.question}</div>
                 <div className="card-muted">
-                  Chủ đề: <code className="mono">{turn.subject}</code> · Thời gian:{" "}
+                  Phạm vi: <code className="mono">{turn.subjectLabel}</code> · Thời gian:{" "}
                   <code className="mono">{(turn.elapsedMs / 1000).toFixed(2)}s</code>
                   {turn.response && (
                     <>

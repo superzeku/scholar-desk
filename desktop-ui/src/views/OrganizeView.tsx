@@ -1,12 +1,13 @@
-import { useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import {
   ApiClientError,
-  getApprovalTokenIssueStub,
-  getUndoRouteStub,
+  getFileOpsHistory,
+  postTriageApprove,
   postTriageExecute,
   postTriageTopicPreview,
+  postTriageUndo,
 } from "../api/client";
-import type { FileOpResult, TopicProposalItem } from "../api/types";
+import type { FileOpHistoryEntry, FileOpResult, TopicProposalItem } from "../api/types";
 import { LeanVerdictBadge } from "../components/Badge";
 import { RefreshIcon } from "../components/Icons";
 
@@ -28,22 +29,34 @@ export function OrganizeView({ apiBase, llmUrl }: OrganizeViewProps) {
 
   // Ring-4 HITL Confirmation Modal state
   const [selectedItem, setSelectedItem] = useState<TopicProposalItem | null>(null);
-  const [approvalToken, setApprovalToken] = useState("");
   const [executing, setExecuting] = useState(false);
   const [execError, setExecError] = useState<string | null>(null);
-  const [lastResult, setLastResult] = useState<{
-    src: string;
-    dst: string;
-    result: FileOpResult;
-  } | null>(null);
+  const [statusNotice, setStatusNotice] = useState<string | null>(null);
 
-  const approvalStub = getApprovalTokenIssueStub();
-  const undoStub = getUndoRouteStub();
+  // Real undo state backed by GET /file-ops/history & POST /triage/undo
+  const [latestCommittedOp, setLatestCommittedOp] = useState<FileOpHistoryEntry | null>(null);
+  const [undoing, setUndoing] = useState(false);
+
+  const refreshLatestCommitted = useCallback(async () => {
+    try {
+      const hist = await getFileOpsHistory(10, apiBase);
+      const committed =
+        hist.operations.find((op) => op.status === "COMMITTED" && op.op_type !== "rollback") ??
+        null;
+      setLatestCommittedOp(committed);
+    } catch {
+      setLatestCommittedOp(null);
+    }
+  }, [apiBase]);
+
+  useEffect(() => {
+    void refreshLatestCommitted();
+  }, [refreshLatestCommitted]);
 
   const handlePreview = async () => {
     setLoadingPreview(true);
     setPreviewError(null);
-    setLastResult(null);
+    setStatusNotice(null);
     try {
       const res = await postTriageTopicPreview(
         {
@@ -72,7 +85,6 @@ export function OrganizeView({ apiBase, llmUrl }: OrganizeViewProps) {
 
   const openConfirmModal = (item: TopicProposalItem) => {
     setSelectedItem(item);
-    setApprovalToken("");
     setExecError(null);
   };
 
@@ -81,7 +93,6 @@ export function OrganizeView({ apiBase, llmUrl }: OrganizeViewProps) {
       return;
     }
     setSelectedItem(null);
-    setApprovalToken("");
     setExecError(null);
   };
 
@@ -89,20 +100,26 @@ export function OrganizeView({ apiBase, llmUrl }: OrganizeViewProps) {
     if (!selectedItem || executing) {
       return;
     }
-    const token = approvalToken.trim();
-    if (token.length < 16) {
-      setExecError(
-        "Cần mã xác nhận đơn dụng Ring-4 (>= 16 ký tự) do máy chủ cấp trước khi gọi /triage/execute."
-      );
-      return;
-    }
 
     setExecuting(true);
     setExecError(null);
     try {
+      // Step 1: Request single-use Ring-4 approval token bound to the exact verified diff.
+      const approved = await postTriageApprove(
+        {
+          src_rel_path: selectedItem.src_rel_path,
+          dst_rel_path: selectedItem.dst_rel_path,
+          file_sha256: selectedItem.file_sha256,
+          op_type: selectedItem.op_type,
+          human_confirmed: true,
+        },
+        apiBase
+      );
+
+      // Step 2: Execute verified move with the server-issued single-use token.
       const res = await postTriageExecute(
         {
-          approval_token: token,
+          approval_token: approved.approval_token,
           src_rel_path: selectedItem.src_rel_path,
           dst_rel_path: selectedItem.dst_rel_path,
           file_sha256: selectedItem.file_sha256,
@@ -113,14 +130,15 @@ export function OrganizeView({ apiBase, llmUrl }: OrganizeViewProps) {
         },
         apiBase
       );
-      setLastResult({
-        src: selectedItem.src_rel_path,
-        dst: selectedItem.dst_rel_path,
-        result: res.result,
-      });
+      const opResult: FileOpResult = res.result;
+      setStatusNotice(
+        `Đã thực thi (${opResult.status}): ${selectedItem.src_rel_path} → ${selectedItem.dst_rel_path}${
+          opResult.op_id ? ` (op_id: ${opResult.op_id})` : ""
+        }`
+      );
       setProposals((prev) => prev.filter((p) => p.src_rel_path !== selectedItem.src_rel_path));
       setSelectedItem(null);
-      setApprovalToken("");
+      await refreshLatestCommitted();
     } catch (err: unknown) {
       if (err instanceof ApiClientError) {
         setExecError(err.userMessageVi);
@@ -129,6 +147,31 @@ export function OrganizeView({ apiBase, llmUrl }: OrganizeViewProps) {
       }
     } finally {
       setExecuting(false);
+    }
+  };
+
+  const handleUndoLatest = async () => {
+    if (!latestCommittedOp || undoing) {
+      return;
+    }
+    setUndoing(true);
+    setPreviewError(null);
+    try {
+      const res = await postTriageUndo({ op_id: latestCommittedOp.op_id }, apiBase);
+      setStatusNotice(
+        `Đã hoàn tác (${res.result.status}): khôi phục về ${
+          res.result.restored_rel_path ?? latestCommittedOp.src_rel_path
+        }.`
+      );
+      await refreshLatestCommitted();
+    } catch (err: unknown) {
+      if (err instanceof ApiClientError) {
+        setPreviewError(err.userMessageVi);
+      } else {
+        setPreviewError("Không thể hoàn tác thao tác gần nhất.");
+      }
+    } finally {
+      setUndoing(false);
     }
   };
 
@@ -146,17 +189,22 @@ export function OrganizeView({ apiBase, llmUrl }: OrganizeViewProps) {
         <button
           type="button"
           className="btn btn-sm"
-          disabled
-          title={`${undoStub.missingRoute} — ${undoStub.reasonVi}`}
+          disabled={!latestCommittedOp || undoing}
+          onClick={() => void handleUndoLatest()}
+          title={
+            latestCommittedOp
+              ? `Hoàn tác: ${latestCommittedOp.dst_rel_path} → ${latestCommittedOp.src_rel_path}`
+              : "Chưa có thao tác COMMITTED nào để hoàn tác"
+          }
         >
-          Hoàn tác (chờ route backend)
+          {undoing ? "Đang hoàn tác..." : "Hoàn tác gần nhất"}
         </button>
       </div>
 
-      <div className="card" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-        <div className="field-row">
-          <div className="field">
-            <label htmlFor="org-src-dir">Thư mục con trong Vault cần quét (để trống = toàn Vault)</label>
+      <div className="card field-stack">
+        <div className="field">
+          <label htmlFor="org-src-dir">Thư mục con trong Vault cần quét (để trống = toàn Vault)</label>
+          <div className="input-inline-row">
             <input
               id="org-src-dir"
               className="input mono"
@@ -165,17 +213,16 @@ export function OrganizeView({ apiBase, llmUrl }: OrganizeViewProps) {
               placeholder="Ví dụ: inbox"
               disabled={loadingPreview}
             />
+            <button
+              type="button"
+              className="btn btn-primary"
+              onClick={() => void handlePreview()}
+              disabled={loadingPreview}
+            >
+              <RefreshIcon size={15} />
+              {loadingPreview ? "Đang quét Vault..." : "Quét & Xem trước"}
+            </button>
           </div>
-
-          <button
-            type="button"
-            className="btn btn-primary"
-            onClick={() => void handlePreview()}
-            disabled={loadingPreview}
-          >
-            <RefreshIcon size={15} />
-            {loadingPreview ? "Đang quét Vault..." : "Quét & Xem trước đề xuất"}
-          </button>
         </div>
 
         <div className="row-gap">
@@ -202,19 +249,7 @@ export function OrganizeView({ apiBase, llmUrl }: OrganizeViewProps) {
 
       {previewError && <div className="notice notice-error">{previewError}</div>}
 
-      {lastResult && (
-        <div className="notice notice-ok">
-          Đã thực thi thành công ({lastResult.result.status}):{" "}
-          <code className="mono">{lastResult.src}</code> →{" "}
-          <code className="mono">{lastResult.dst}</code>
-          {lastResult.result.op_id && (
-            <>
-              {" "}
-              (op_id: <code className="mono">{lastResult.result.op_id}</code>)
-            </>
-          )}
-        </div>
-      )}
+      {statusNotice && <div className="notice notice-ok mono">{statusNotice}</div>}
 
       {hasLoadedPreview && !previewError && (
         <div className="row-between">
@@ -222,16 +257,13 @@ export function OrganizeView({ apiBase, llmUrl }: OrganizeViewProps) {
             Tìm thấy <strong>{proposals.length}</strong> đề xuất di chuyển
             {alreadyOrganized !== null ? ` · ${alreadyOrganized} tệp đã đúng thư mục.` : "."}
           </span>
-          <span className="card-muted">
-            Hoàn tác: chờ <code className="mono">{undoStub.missingRoute}</code>
-          </span>
         </div>
       )}
 
       {!hasLoadedPreview && !loadingPreview && !previewError && (
         <div className="empty-state">
-          Nhấn "Quét & Xem trước đề xuất" để gọi <code className="mono">POST /triage/preview</code>{" "}
-          và kiểm tra các tệp thực tế trong Vault của bạn.
+          Nhấn "Quét & Xem trước" để gọi <code className="mono">POST /triage/preview</code> và kiểm
+          tra các tệp thực tế trong Vault của bạn.
         </div>
       )}
 
@@ -323,23 +355,10 @@ export function OrganizeView({ apiBase, llmUrl }: OrganizeViewProps) {
               </div>
             </div>
 
-            <div className="notice notice-warn">
-              <strong>Lưu ý tích hợp Giai đoạn 3:</strong> {approvalStub.reasonVi} (
-              <code className="mono">{approvalStub.missingRoute}</code>). Nếu bạn đã có mã xác nhận
-              đơn dụng từ máy chủ, bạn có thể dán vào bên dưới để thực thi qua{" "}
-              <code className="mono">POST /triage/execute</code>.
-            </div>
-
-            <div className="field">
-              <label htmlFor="hitl-token">Mã xác nhận đơn dụng (approval_token)</label>
-              <input
-                id="hitl-token"
-                className="input mono"
-                value={approvalToken}
-                onChange={(e) => setApprovalToken(e.target.value)}
-                placeholder="Nhập approval_token do máy chủ cấp (>= 16 ký tự)"
-                disabled={executing}
-              />
+            <div className="notice">
+              Khi nhấn <strong>Xác nhận di chuyển</strong>, hệ thống sẽ xin mã phê duyệt đơn dụng
+              Ring-4 (<code className="mono">POST /triage/approve</code>), ghi nhật ký WAL và thực
+              thi di chuyển có thể hoàn tác qua <code className="mono">POST /triage/execute</code>.
             </div>
 
             {execError && <div className="notice notice-error">{execError}</div>}
@@ -357,9 +376,9 @@ export function OrganizeView({ apiBase, llmUrl }: OrganizeViewProps) {
                 type="button"
                 className="btn btn-primary"
                 onClick={() => void handleConfirmExecute()}
-                disabled={executing || approvalToken.trim().length < 16}
+                disabled={executing}
               >
-                {executing ? "Đang thực thi..." : "Xác nhận di chuyển"}
+                {executing ? "Đang xác nhận & di chuyển..." : "Xác nhận di chuyển"}
               </button>
             </div>
           </div>

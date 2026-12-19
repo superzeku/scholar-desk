@@ -234,25 +234,26 @@ def test_ring1_search_and_ask_reject_blank_subject_extra_fields_and_bad_json(
         db_path=db_path,
         lancedb_dir=lancedb_dir,
     ) as (_srv, base_url):
-        # Blank subject on /search
+        # Blank/omitted subject on /search defaults to All-Vault ("all")
         status, body = _http_json(
             f"{base_url}/search",
             method="POST",
             payload={"query": "Dijkstra", "subject": "   "},
         )
-        assert status == 400
-        assert body["ok"] is False
-        assert body["code"] == "SUBJECT_FILTER_REQUIRED"
+        assert status == 200
+        assert body["ok"] is True
+        assert body["subject"] == "all"
+        assert len(body["hits"]) >= 1
 
-        # Blank subject on /ask
+        # Conflicting subject and topic on /search rejected with 400
         status, body = _http_json(
-            f"{base_url}/ask",
+            f"{base_url}/search",
             method="POST",
-            payload={"question": "What is Dijkstra?", "subject": ""},
+            payload={"query": "Dijkstra", "subject": "CS201", "topic": "MATH101"},
         )
         assert status == 400
         assert body["ok"] is False
-        assert body["code"] == "SUBJECT_FILTER_REQUIRED"
+        assert body["code"] == "INVALID_REQUEST"
 
         # Extra forbidden field on /search (Pydantic ConfigDict(extra="forbid"))
         status, body = _http_json(
@@ -654,3 +655,246 @@ def test_cli_serve_rejects_non_loopback_host_and_llm_url(
     err_llm = capsys.readouterr().err
     assert rc_llm == 1
     assert "NON_LOOPBACK" in err_llm
+
+
+def test_local_api_all_vault_search_and_grounded_ask_across_subjects(tmp_path: Path) -> None:
+    vault_root, db_path, lancedb_dir, cs_chunk = _setup_workspace(tmp_path)
+
+    # Add a second subject document into LanceDB so vault-wide search spans multiple subjects
+    math_file = vault_root / "MATH101" / "MATH101_Eigen.txt"
+    math_file.parent.mkdir(parents=True, exist_ok=True)
+    math_text = "Spectral theorem states every real symmetric matrix has real eigenvalues and orthogonal eigenvectors."
+    math_file.write_text(math_text, encoding="utf-8")
+    math_sha = compute_sha256(math_file)
+    math_chunk = DocumentChunk(
+        chunk_id=f"{math_sha[:16]}_p1_c0",
+        file_sha256=math_sha,
+        rel_path="MATH101/MATH101_Eigen.txt",
+        filename="MATH101_Eigen.txt",
+        subject="MATH101",
+        doc_type="lecture",
+        page_number=1,
+        page_start=1,
+        page_end=1,
+        chunk_index=0,
+        char_offset=0,
+        text=math_text,
+    )
+    retriever = HybridRetriever(
+        lancedb_dir=lancedb_dir,
+        vault_root=vault_root,
+        db_path=db_path,
+        embedder=DeterministicHashEmbedder(),
+    )
+    retriever.index_chunks([math_chunk])
+
+    all_vault_llm_payload = {
+        "answer_markdown": (
+            "The spectral theorem guarantees real eigenvalues for symmetric matrices "
+            "[MATH101_Eigen.txt - Page 1]."
+        ),
+        "citations": [
+            {
+                "chunk_id": math_chunk.chunk_id,
+                "filename": math_chunk.filename,
+                "page_end": math_chunk.page_end,
+                "page_number": math_chunk.page_number,
+                "page_start": math_chunk.page_start,
+                "quote_span": "every real symmetric matrix has real eigenvalues",
+                "rel_path": math_chunk.rel_path,
+            }
+        ],
+        "confidence": 0.94,
+        "refusal_reason": None,
+        "status": "GROUNDED",
+        "subject": "all",
+    }
+
+    with _running_mock_llama(all_vault_llm_payload) as mock_llm_url:
+        with _running_local_api(
+            vault_root=vault_root,
+            db_path=db_path,
+            lancedb_dir=lancedb_dir,
+            llm_url=mock_llm_url,
+            min_threshold_x1000=300,
+        ) as (_srv, base_url):
+            # Omitted subject -> searches entire vault and finds MATH101
+            status, body = _http_json(
+                f"{base_url}/search",
+                method="POST",
+                payload={"query": "spectral theorem eigenvalues", "top_k": 5},
+            )
+            assert status == 200
+            assert body["subject"] == "all"
+            assert any(h["chunk_id"] == math_chunk.chunk_id for h in body["hits"])
+
+            # Explicit subject="CS201" -> still strictly isolated (no MATH101 leakage)
+            status, body = _http_json(
+                f"{base_url}/search",
+                method="POST",
+                payload={"query": "spectral theorem eigenvalues", "subject": "CS201", "top_k": 5},
+            )
+            assert status == 200
+            assert body["subject"] == "CS201"
+            assert all(h["subject"] == "CS201" for h in body["hits"])
+
+            # Topic-free /ask -> passes Pydantic + Lean 4 GroundingKernel verification
+            status, body = _http_json(
+                f"{base_url}/ask",
+                method="POST",
+                payload={"question": "What does the spectral theorem state about symmetric matrices?"},
+            )
+            assert status == 200
+            assert body["ok"] is True
+            assert body["answer"]["status"] == "GROUNDED"
+            assert body["answer"]["subject"] == "all"
+            assert body["answer"]["citations"][0]["chunk_id"] == math_chunk.chunk_id
+            assert cs_chunk.chunk_id != math_chunk.chunk_id
+
+
+def test_local_api_strict_cors_allowlist_and_preflight(tmp_path: Path) -> None:
+    vault_root, db_path, lancedb_dir, _ = _setup_workspace(tmp_path)
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+    with _running_local_api(
+        vault_root=vault_root,
+        db_path=db_path,
+        lancedb_dir=lancedb_dir,
+    ) as (_srv, base_url):
+        # Allowed Vite dev origin preflight
+        req_ok = urllib.request.Request(
+            f"{base_url}/health",
+            method="OPTIONS",
+            headers={"Origin": "http://localhost:5173"},
+        )
+        with opener.open(req_ok, timeout=5.0) as resp:
+            assert resp.status == 204
+            assert resp.headers.get("Access-Control-Allow-Origin") == "http://localhost:5173"
+            assert resp.headers.get("Access-Control-Allow-Origin") != "*"
+
+        # Allowed Tauri origin on GET
+        req_tauri = urllib.request.Request(
+            f"{base_url}/health",
+            method="GET",
+            headers={"Origin": "tauri://localhost"},
+        )
+        with opener.open(req_tauri, timeout=5.0) as resp:
+            assert resp.status == 200
+            assert resp.headers.get("Access-Control-Allow-Origin") == "tauri://localhost"
+
+        # Disallowed external origin rejected on OPTIONS with 403
+        req_bad = urllib.request.Request(
+            f"{base_url}/health",
+            method="OPTIONS",
+            headers={"Origin": "https://evil.example.com"},
+        )
+        try:
+            opener.open(req_bad, timeout=5.0)
+            pytest.fail("Expected HTTP 403 for disallowed CORS origin")
+        except urllib.error.HTTPError as exc:
+            assert exc.code == 403
+            err_body = json.loads(exc.read().decode("utf-8"))
+            assert err_body["code"] == "CORS_ORIGIN_FORBIDDEN"
+            assert exc.headers.get("Access-Control-Allow-Origin") is None
+
+
+def test_local_api_enriched_health_topics_index_approve_execute_undo_history(
+    tmp_path: Path,
+) -> None:
+    vault_root, db_path, lancedb_dir, _ = _setup_workspace(tmp_path)
+    inbox_file = vault_root / "inbox" / "neural_networks_notes.txt"
+    inbox_file.parent.mkdir(parents=True, exist_ok=True)
+    inbox_file.write_text("Backpropagation computes gradients for neural network weights.", encoding="utf-8")
+    inbox_sha = compute_sha256(inbox_file)
+
+    with _running_local_api(
+        vault_root=vault_root,
+        db_path=db_path,
+        lancedb_dir=lancedb_dir,
+    ) as (_srv, base_url):
+        # 1. Enriched GET /health
+        status, health = _http_json(f"{base_url}/health", method="GET")
+        assert status == 200
+        assert health["ok"] is True
+        assert isinstance(health["llm_ready"], bool)
+        assert health["llm_url"].startswith("http://127.0.0.1:")
+        assert health["vault_root"] == str(vault_root.resolve())
+        assert health["db_path"] == str(db_path.resolve())
+        assert health["lancedb_dir"] == str(lancedb_dir.resolve())
+
+        # 2. POST /index + GET /topics
+        status, idx_res = _http_json(f"{base_url}/index", method="POST", payload={})
+        assert status == 200
+        assert idx_res["ok"] is True
+        assert idx_res["indexed_count"] >= 1
+        assert idx_res["total_chunks"] >= 1
+
+        status, topics_res = _http_json(f"{base_url}/topics", method="GET")
+        assert status == 200
+        assert topics_res["ok"] is True
+        assert "CS201" in topics_res["topics"]
+
+        # 3. POST /triage/approve rejects human_confirmed=False
+        dst_rel = "machine-learning/neural_networks_notes.txt"
+        status, denied = _http_json(
+            f"{base_url}/triage/approve",
+            method="POST",
+            payload={
+                "src_rel_path": "inbox/neural_networks_notes.txt",
+                "dst_rel_path": dst_rel,
+                "file_sha256": inbox_sha,
+                "op_type": "move",
+                "human_confirmed": False,
+            },
+        )
+        assert status == 403
+        assert denied["code"] == "APPROVAL_REQUIRED"
+
+        # 4. POST /triage/approve issues single-use token -> POST /triage/execute commits
+        status, approved = _http_json(
+            f"{base_url}/triage/approve",
+            method="POST",
+            payload={
+                "src_rel_path": "inbox/neural_networks_notes.txt",
+                "dst_rel_path": dst_rel,
+                "file_sha256": inbox_sha,
+                "op_type": "move",
+                "human_confirmed": True,
+            },
+        )
+        assert status == 200
+        assert approved["ok"] is True
+        token = approved["approval_token"]
+        assert token.startswith("hitl_")
+
+        status, exec_res = _http_json(
+            f"{base_url}/triage/execute",
+            method="POST",
+            payload={
+                "approval_token": token,
+                "src_rel_path": "inbox/neural_networks_notes.txt",
+                "dst_rel_path": dst_rel,
+                "file_sha256": inbox_sha,
+                "human_approved": True,
+                "op_type": "move",
+            },
+        )
+        assert status == 200
+        assert exec_res["result"]["status"] == "COMMITTED"
+        op_id = exec_res["result"]["op_id"]
+        assert (vault_root / dst_rel).is_file()
+        assert not inbox_file.exists()
+
+        # 5. GET /file-ops/history shows committed op
+        status, hist = _http_json(f"{base_url}/file-ops/history?limit=10", method="GET")
+        assert status == 200
+        assert hist["ok"] is True
+        assert any(op["op_id"] == op_id and op["status"] == "COMMITTED" for op in hist["operations"])
+
+        # 6. POST /triage/undo rolls back committed op and restores file
+        status, undo_res = _http_json(f"{base_url}/triage/undo", method="POST", payload={})
+        assert status == 200
+        assert undo_res["ok"] is True
+        assert undo_res["result"]["status"] == "ROLLED_BACK"
+        assert inbox_file.is_file()
+        assert not (vault_root / dst_rel).exists()

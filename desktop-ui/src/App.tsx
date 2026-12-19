@@ -1,5 +1,13 @@
 import { useEffect, useState } from "react";
 import { getHealth } from "./api/client";
+import {
+  extractLoopbackPort,
+  getAppConfig,
+  getRuntimeStatus,
+  isTauriRuntime,
+  saveAppConfig,
+  type TauriAppConfig,
+} from "./api/tauriBridge";
 import type { HealthResponse } from "./api/types";
 import {
   FolderSyncIcon,
@@ -29,6 +37,37 @@ export function App() {
   const [health, setHealth] = useState<HealthResponse | null>(null);
 
   useEffect(() => {
+    if (!isTauriRuntime()) {
+      return;
+    }
+    let active = true;
+    void Promise.all([getAppConfig(), getRuntimeStatus()])
+      .then(([cfg, status]) => {
+        if (!active) {
+          return;
+        }
+        setSettings((prev) => {
+          const merged: LocalSettings = {
+            ...prev,
+            apiBase: status.api_base_url || prev.apiBase,
+            llmUrl: status.llm_base_url || prev.llmUrl,
+            vaultPath: cfg.vault_path || prev.vaultPath,
+            dbPath: cfg.db_path || prev.dbPath,
+            modelPath: cfg.model_path || prev.modelPath,
+          };
+          saveLocalSettings(merged);
+          return merged;
+        });
+      })
+      .catch(() => {
+        // Keep local settings fallback if Tauri IPC is unavailable.
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  useEffect(() => {
     const controller = new AbortController();
     void getHealth(settings.apiBase, controller.signal)
       .then((res) => setHealth(res))
@@ -39,6 +78,18 @@ export function App() {
   const handleUpdateSettings = (next: LocalSettings) => {
     setSettings(next);
     saveLocalSettings(next);
+    if (isTauriRuntime()) {
+      const tauriCfg: TauriAppConfig = {
+        vault_path: next.vaultPath,
+        db_path: next.dbPath,
+        model_path: next.modelPath,
+        api_port: extractLoopbackPort(next.apiBase, 8765),
+        llm_port: extractLoopbackPort(next.llmUrl, 8080),
+      };
+      void saveAppConfig(tauriCfg).catch(() => {
+        // Ignore persistence errors here; explicit save/restart surfaces them in UI.
+      });
+    }
   };
 
   const handleCompleteOnboarding = () => {

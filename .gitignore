@@ -28,3 +28,7 @@ desktop-ui/*.tsbuildinfo
 dist/
 build/
 packaging/build/
+
+# Tauri v2 Stage 4 build artifacts
+desktop-ui/src-tauri/target/
+desktop-ui/src-tauri/gen/

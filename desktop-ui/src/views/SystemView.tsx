@@ -9,6 +9,22 @@ import {
   postIndex,
   postTriageUndo,
 } from "../api/client";
+import {
+  cancelModelDownload,
+  downloadQwenModel,
+  extractLoopbackPort,
+  formatBytesMB,
+  getRuntimeStatus,
+  isTauriRuntime,
+  onModelDownloadProgress,
+  pickGgufModelFile,
+  pickSqliteDbFile,
+  pickVaultDirectory,
+  startOrRestartServices,
+  type ModelDownloadProgress,
+  type RuntimeStatus,
+  type TauriAppConfig,
+} from "../api/tauriBridge";
 import type {
   EvalMetricsRecord,
   FileOpHistoryEntry,
@@ -31,8 +47,15 @@ export function SystemView({
   onUpdateSettings,
   onReopenOnboarding,
 }: SystemViewProps) {
+  const tauriMode = isTauriRuntime();
   const [draft, setDraft] = useState<LocalSettings>(settings);
   const [savedNotice, setSavedNotice] = useState(false);
+
+  const [runtimeStatus, setRuntimeStatus] = useState<RuntimeStatus | null>(null);
+  const [restarting, setRestarting] = useState(false);
+  const [downloading, setDownloading] = useState(false);
+  const [downloadProgress, setDownloadProgress] = useState<ModelDownloadProgress | null>(null);
+  const [downloadError, setDownloadError] = useState<string | null>(null);
 
   const [health, setHealth] = useState<HealthResponse | null>(null);
   const [healthError, setHealthError] = useState<string | null>(null);
@@ -54,9 +77,34 @@ export function SystemView({
     setDraft(settings);
   }, [settings]);
 
+  useEffect(() => {
+    if (!tauriMode) {
+      return;
+    }
+    let unlisten: (() => void) | null = null;
+    void onModelDownloadProgress((progress) => {
+      setDownloadProgress(progress);
+      if (progress.status === "completed" || progress.status === "cancelled") {
+        setDownloading(false);
+      }
+    }).then((fn) => {
+      unlisten = fn;
+    });
+    return () => {
+      if (unlisten) {
+        unlisten();
+      }
+    };
+  }, [tauriMode]);
+
   const refreshSystem = useCallback(async () => {
     setLoading(true);
     setHealthError(null);
+    if (tauriMode) {
+      void getRuntimeStatus()
+        .then((st) => setRuntimeStatus(st))
+        .catch(() => setRuntimeStatus(null));
+    }
     try {
       const h = await getHealth(settings.apiBase);
       setHealth(h);
@@ -82,7 +130,7 @@ export function SystemView({
     } finally {
       setLoading(false);
     }
-  }, [settings.apiBase]);
+  }, [settings.apiBase, tauriMode]);
 
   useEffect(() => {
     void refreshSystem();
@@ -153,6 +201,94 @@ export function SystemView({
     }
   };
 
+  const toTauriConfig = (s: LocalSettings): TauriAppConfig => ({
+    vault_path: s.vaultPath,
+    db_path: s.dbPath,
+    model_path: s.modelPath,
+    api_port: extractLoopbackPort(s.apiBase, 8765),
+    llm_port: extractLoopbackPort(s.llmUrl, 8080),
+  });
+
+  const handleRestartServices = async (override?: LocalSettings) => {
+    if (!tauriMode || restarting) {
+      return;
+    }
+    const target = override ?? draft;
+    setRestarting(true);
+    setIndexError(null);
+    setIndexNotice(null);
+    try {
+      onUpdateSettings(target);
+      const status = await startOrRestartServices(toTauriConfig(target));
+      setRuntimeStatus(status);
+      setIndexNotice("Đã khởi động lại dịch vụ nền (sdesk-server & llama-server).");
+      window.setTimeout(() => {
+        void refreshSystem();
+      }, 900);
+    } catch (err: unknown) {
+      setIndexError(
+        err instanceof Error ? err.message : "Không thể khởi động lại dịch vụ nền."
+      );
+    } finally {
+      setRestarting(false);
+    }
+  };
+
+  const handlePickVault = async () => {
+    const selected = await pickVaultDirectory(draft.vaultPath);
+    if (selected) {
+      setDraft((prev) => ({ ...prev, vaultPath: selected }));
+    }
+  };
+
+  const handlePickDb = async () => {
+    const selected = await pickSqliteDbFile(draft.dbPath);
+    if (selected) {
+      setDraft((prev) => ({ ...prev, dbPath: selected }));
+    }
+  };
+
+  const handlePickModel = async () => {
+    const selected = await pickGgufModelFile(draft.modelPath);
+    if (selected) {
+      setDraft((prev) => ({ ...prev, modelPath: selected }));
+    }
+  };
+
+  const handleDownloadModel = async () => {
+    if (!tauriMode || downloading) {
+      return;
+    }
+    setDownloading(true);
+    setDownloadError(null);
+    setDownloadProgress(null);
+    try {
+      const downloadedPath = await downloadQwenModel(runtimeStatus?.default_models_dir);
+      const next: LocalSettings = { ...draft, modelPath: downloadedPath };
+      setDraft(next);
+      onUpdateSettings(next);
+      setIndexNotice(`Đã tải xong mô hình Qwen 2.5 3B vào: ${downloadedPath}`);
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg !== "CANCELLED") {
+        setDownloadError(`Tải mô hình thất bại: ${msg}`);
+      }
+    } finally {
+      setDownloading(false);
+    }
+  };
+
+  const handleCancelDownload = async () => {
+    if (!tauriMode) {
+      return;
+    }
+    try {
+      await cancelModelDownload();
+    } catch {
+      // Ignore cancellation errors.
+    }
+  };
+
   const handleSaveSettings = (e: React.FormEvent) => {
     e.preventDefault();
     onUpdateSettings(draft);
@@ -190,15 +326,27 @@ export function SystemView({
       <div className="card" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
         <div className="card-header" style={{ marginBottom: 0 }}>
           <h2 className="card-title">Trạng thái dịch vụ cục bộ</h2>
-          <button
-            type="button"
-            className="btn btn-primary btn-sm"
-            onClick={() => void handleReindex()}
-            disabled={indexing || !health}
-          >
-            <RefreshIcon size={14} />
-            {indexing ? "Đang lập chỉ mục..." : "Lập chỉ mục lại Vault"}
-          </button>
+          <div className="row-gap">
+            {tauriMode && (
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={() => void handleRestartServices()}
+                disabled={restarting}
+              >
+                {restarting ? "Đang khởi động lại..." : "Khởi động lại dịch vụ nền"}
+              </button>
+            )}
+            <button
+              type="button"
+              className="btn btn-primary btn-sm"
+              onClick={() => void handleReindex()}
+              disabled={indexing || !health}
+            >
+              <RefreshIcon size={14} />
+              {indexing ? "Đang lập chỉ mục..." : "Lập chỉ mục lại Vault"}
+            </button>
+          </div>
         </div>
 
         {healthError && <div className="notice notice-error">{healthError}</div>}
@@ -236,12 +384,30 @@ export function SystemView({
             <span className="kv-label">AI cục bộ (llama-server)</span>
             <div className="kv-value">
               <StatusBadge
-                ok={Boolean(health?.llm_ready)}
+                ok={Boolean(health?.llm_ready || runtimeStatus?.llm_running)}
                 okLabel="Đang chạy"
-                failLabel="Chưa khởi chạy"
+                failLabel={
+                  runtimeStatus && !runtimeStatus.llama_binary_found
+                    ? "Chưa có tệp chạy"
+                    : "Chưa khởi chạy"
+                }
               />
             </div>
           </div>
+          {tauriMode && runtimeStatus && (
+            <div className="kv-item">
+              <span className="kv-label">Phần cứng AI (GPU/CPU)</span>
+              <div className="kv-value">
+                <StatusBadge
+                  ok={runtimeStatus.gpu_detected}
+                  okLabel={
+                    runtimeStatus.gpu_name ? `GPU: ${runtimeStatus.gpu_name}` : "NVIDIA GPU"
+                  }
+                  failLabel="Chế độ CPU"
+                />
+              </div>
+            </div>
+          )}
         </div>
 
         {health && (
@@ -298,37 +464,121 @@ export function SystemView({
 
         <div className="field-row">
           <div className="field">
-            <label htmlFor="sys-vault">Thư mục Vault (dành cho Giai đoạn 4 Tauri)</label>
-            <input
-              id="sys-vault"
-              className="input"
-              value={draft.vaultPath}
-              onChange={(e) => setDraft({ ...draft, vaultPath: e.target.value })}
-              placeholder="Chưa cấu hình"
-            />
+            <label htmlFor="sys-vault">Thư mục Vault (tài liệu học tập)</label>
+            <div className="input-inline-row">
+              <input
+                id="sys-vault"
+                className="input"
+                value={draft.vaultPath}
+                onChange={(e) => setDraft({ ...draft, vaultPath: e.target.value })}
+                placeholder="Chưa cấu hình"
+              />
+              <button
+                type="button"
+                className="btn btn-sm"
+                disabled={!tauriMode}
+                onClick={() => void handlePickVault()}
+              >
+                Chọn thư mục Vault
+              </button>
+            </div>
           </div>
           <div className="field">
-            <label htmlFor="sys-db">Tệp SQLite DB (dành cho Giai đoạn 4 Tauri)</label>
-            <input
-              id="sys-db"
-              className="input"
-              value={draft.dbPath}
-              onChange={(e) => setDraft({ ...draft, dbPath: e.target.value })}
-              placeholder="Chưa cấu hình"
-            />
+            <label htmlFor="sys-db">Tệp SQLite DB (WAL)</label>
+            <div className="input-inline-row">
+              <input
+                id="sys-db"
+                className="input"
+                value={draft.dbPath}
+                onChange={(e) => setDraft({ ...draft, dbPath: e.target.value })}
+                placeholder="Chưa cấu hình"
+              />
+              <button
+                type="button"
+                className="btn btn-sm"
+                disabled={!tauriMode}
+                onClick={() => void handlePickDb()}
+              >
+                Chọn tệp SQLite DB
+              </button>
+            </div>
           </div>
         </div>
 
         <div className="field">
-          <label htmlFor="sys-model">Tệp mô hình Qwen GGUF (dành cho Giai đoạn 4 Tauri)</label>
-          <input
-            id="sys-model"
-            className="input"
-            value={draft.modelPath}
-            onChange={(e) => setDraft({ ...draft, modelPath: e.target.value })}
-            placeholder="Chưa cấu hình"
-          />
+          <label htmlFor="sys-model">Tệp mô hình Qwen GGUF</label>
+          <div className="input-inline-row">
+            <input
+              id="sys-model"
+              className="input"
+              value={draft.modelPath}
+              onChange={(e) => setDraft({ ...draft, modelPath: e.target.value })}
+              placeholder="Chưa cấu hình"
+            />
+            <button
+              type="button"
+              className="btn btn-sm"
+              disabled={!tauriMode}
+              onClick={() => void handlePickModel()}
+            >
+              Chọn tệp Model .gguf
+            </button>
+          </div>
         </div>
+
+        {tauriMode && (
+          <div className="field-stack">
+            <div className="row-gap">
+              <button
+                type="button"
+                className="btn btn-sm"
+                disabled={downloading}
+                onClick={() => void handleDownloadModel()}
+              >
+                {downloading
+                  ? "Đang tải Qwen 2.5 3B..."
+                  : "Tải mô hình Qwen 2.5 3B (~2.1 GB)"}
+              </button>
+              {downloading && (
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  onClick={() => void handleCancelDownload()}
+                >
+                  Hủy tải
+                </button>
+              )}
+            </div>
+
+            {downloadProgress && (
+              <div className="field-stack" style={{ gap: 6 }}>
+                <div className="row-between">
+                  <span className="card-muted">{downloadProgress.message}</span>
+                  <span className="mono" style={{ fontSize: 12 }}>
+                    {formatBytesMB(downloadProgress.downloaded_bytes)}
+                    {downloadProgress.total_bytes
+                      ? ` / ${formatBytesMB(downloadProgress.total_bytes)} (${downloadProgress.percent.toFixed(1)}%)`
+                      : ""}
+                  </span>
+                </div>
+                <div
+                  className="progress-track"
+                  role="progressbar"
+                  aria-valuenow={Math.round(downloadProgress.percent)}
+                  aria-valuemin={0}
+                  aria-valuemax={100}
+                >
+                  <div
+                    className="progress-fill"
+                    style={{ width: `${Math.min(100, Math.max(0, downloadProgress.percent))}%` }}
+                  />
+                </div>
+              </div>
+            )}
+
+            {downloadError && <div className="notice notice-error">{downloadError}</div>}
+          </div>
+        )}
 
         <div className="row-between">
           {savedNotice ? (

@@ -1,5 +1,21 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { ApiClientError, getHealth } from "../api/client";
+import {
+  cancelModelDownload,
+  downloadQwenModel,
+  extractLoopbackPort,
+  formatBytesMB,
+  getRuntimeStatus,
+  isTauriRuntime,
+  onModelDownloadProgress,
+  pickGgufModelFile,
+  pickSqliteDbFile,
+  pickVaultDirectory,
+  startOrRestartServices,
+  type ModelDownloadProgress,
+  type RuntimeStatus,
+  type TauriAppConfig,
+} from "../api/tauriBridge";
 import type { HealthResponse } from "../api/types";
 import { StatusBadge } from "../components/Badge";
 import { RefreshIcon } from "../components/Icons";
@@ -16,11 +32,61 @@ export function OnboardingView({
   onUpdateSettings,
   onComplete,
 }: OnboardingViewProps) {
+  const tauriMode = isTauriRuntime();
   const [step, setStep] = useState<1 | 2 | 3>(1);
   const [draft, setDraft] = useState<LocalSettings>(settings);
   const [health, setHealth] = useState<HealthResponse | null>(null);
   const [healthError, setHealthError] = useState<string | null>(null);
   const [checking, setChecking] = useState(false);
+
+  const [runtimeStatus, setRuntimeStatus] = useState<RuntimeStatus | null>(null);
+  const [restarting, setRestarting] = useState(false);
+  const [serviceNotice, setServiceNotice] = useState<string | null>(null);
+  const [serviceError, setServiceError] = useState<string | null>(null);
+
+  const [downloading, setDownloading] = useState(false);
+  const [downloadProgress, setDownloadProgress] = useState<ModelDownloadProgress | null>(null);
+  const [downloadError, setDownloadError] = useState<string | null>(null);
+
+  useEffect(() => {
+    setDraft(settings);
+  }, [settings]);
+
+  const refreshRuntimeStatus = useCallback(async () => {
+    if (!tauriMode) {
+      return;
+    }
+    try {
+      const status = await getRuntimeStatus();
+      setRuntimeStatus(status);
+    } catch {
+      setRuntimeStatus(null);
+    }
+  }, [tauriMode]);
+
+  useEffect(() => {
+    void refreshRuntimeStatus();
+  }, [refreshRuntimeStatus]);
+
+  useEffect(() => {
+    if (!tauriMode) {
+      return;
+    }
+    let unlisten: (() => void) | null = null;
+    void onModelDownloadProgress((progress) => {
+      setDownloadProgress(progress);
+      if (progress.status === "completed" || progress.status === "cancelled") {
+        setDownloading(false);
+      }
+    }).then((fn) => {
+      unlisten = fn;
+    });
+    return () => {
+      if (unlisten) {
+        unlisten();
+      }
+    };
+  }, [tauriMode]);
 
   const runHealthCheck = async (targetBase: string) => {
     setChecking(true);
@@ -43,8 +109,97 @@ export function OnboardingView({
   useEffect(() => {
     if (step === 2 || step === 3) {
       void runHealthCheck(draft.apiBase);
+      void refreshRuntimeStatus();
     }
-  }, [step, draft.apiBase]);
+  }, [step, draft.apiBase, refreshRuntimeStatus]);
+
+  const toTauriConfig = (s: LocalSettings): TauriAppConfig => ({
+    vault_path: s.vaultPath,
+    db_path: s.dbPath,
+    model_path: s.modelPath,
+    api_port: extractLoopbackPort(s.apiBase, 8765),
+    llm_port: extractLoopbackPort(s.llmUrl, 8080),
+  });
+
+  const handlePickVault = async () => {
+    const selected = await pickVaultDirectory(draft.vaultPath);
+    if (selected) {
+      setDraft((prev) => ({ ...prev, vaultPath: selected }));
+    }
+  };
+
+  const handlePickDb = async () => {
+    const selected = await pickSqliteDbFile(draft.dbPath);
+    if (selected) {
+      setDraft((prev) => ({ ...prev, dbPath: selected }));
+    }
+  };
+
+  const handlePickModel = async () => {
+    const selected = await pickGgufModelFile(draft.modelPath);
+    if (selected) {
+      setDraft((prev) => ({ ...prev, modelPath: selected }));
+    }
+  };
+
+  const handleRestartServices = async (overrideSettings?: LocalSettings) => {
+    if (!tauriMode || restarting) {
+      return;
+    }
+    const target = overrideSettings ?? draft;
+    setRestarting(true);
+    setServiceError(null);
+    setServiceNotice(null);
+    try {
+      onUpdateSettings(target);
+      const status = await startOrRestartServices(toTauriConfig(target));
+      setRuntimeStatus(status);
+      setServiceNotice("Đã khởi động lại dịch vụ nền thành công.");
+      window.setTimeout(() => {
+        void runHealthCheck(status.api_base_url || target.apiBase);
+      }, 800);
+    } catch (err: unknown) {
+      setServiceError(
+        err instanceof Error ? err.message : "Không thể khởi động lại dịch vụ nền."
+      );
+    } finally {
+      setRestarting(false);
+    }
+  };
+
+  const handleDownloadModel = async () => {
+    if (!tauriMode || downloading) {
+      return;
+    }
+    setDownloading(true);
+    setDownloadError(null);
+    setDownloadProgress(null);
+    try {
+      const downloadedPath = await downloadQwenModel(runtimeStatus?.default_models_dir);
+      const next: LocalSettings = { ...draft, modelPath: downloadedPath };
+      setDraft(next);
+      onUpdateSettings(next);
+      setServiceNotice(`Đã tải xong mô hình vào: ${downloadedPath}`);
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg !== "CANCELLED") {
+        setDownloadError(`Tải mô hình thất bại: ${msg}`);
+      }
+    } finally {
+      setDownloading(false);
+    }
+  };
+
+  const handleCancelDownload = async () => {
+    if (!tauriMode) {
+      return;
+    }
+    try {
+      await cancelModelDownload();
+    } catch {
+      // Ignore cancel errors.
+    }
+  };
 
   const handleSaveAndNext = (nextStep: 2 | 3) => {
     onUpdateSettings(draft);
@@ -53,6 +208,11 @@ export function OnboardingView({
 
   const handleFinish = () => {
     onUpdateSettings(draft);
+    if (tauriMode) {
+      void startOrRestartServices(toTauriConfig(draft)).catch(() => {
+        // Non-blocking on finish.
+      });
+    }
     onComplete();
   };
 
@@ -109,10 +269,15 @@ export function OnboardingView({
                 <button
                   type="button"
                   className="btn"
-                  disabled
-                  title="Hộp thoại chọn thư mục Windows sẽ được kích hoạt khi đóng gói Tauri v2 ở Giai đoạn 4."
+                  disabled={!tauriMode}
+                  onClick={() => void handlePickVault()}
+                  title={
+                    tauriMode
+                      ? "Mở hộp thoại chọn thư mục Vault trên Windows"
+                      : "Khả dụng trong ứng dụng desktop Tauri"
+                  }
                 >
-                  Chọn thư mục
+                  Chọn thư mục Vault
                 </button>
               </div>
             </div>
@@ -130,10 +295,15 @@ export function OnboardingView({
                 <button
                   type="button"
                   className="btn"
-                  disabled
-                  title="Hộp thoại chọn tệp Windows sẽ được kích hoạt ở Giai đoạn 4 (Tauri v2)."
+                  disabled={!tauriMode}
+                  onClick={() => void handlePickDb()}
+                  title={
+                    tauriMode
+                      ? "Mở hộp thoại chọn tệp SQLite DB trên Windows"
+                      : "Khả dụng trong ứng dụng desktop Tauri"
+                  }
                 >
-                  Chọn tệp
+                  Chọn tệp SQLite DB
                 </button>
               </div>
             </div>
@@ -150,9 +320,9 @@ export function OnboardingView({
             </div>
 
             <div className="notice">
-              Các đường dẫn này được lưu cục bộ trên máy và sẵn sàng nối với bộ chọn thư mục native
-              của Tauri v2 ở Giai đoạn 4. Hiện tại <code className="mono">sdesk serve</code> dùng
-              đường dẫn truyền vào khi khởi chạy.
+              {tauriMode
+                ? "Cấu hình được lưu vào %APPDATA%\\ScholarDesk\\config.json và dùng để tự khởi chạy máy chủ cục bộ chạy ngầm."
+                : "Đang chạy ở chế độ trình duyệt dev. Các bộ chọn tệp native được kích hoạt khi chạy bằng ứng dụng desktop Tauri."}
             </div>
           </div>
         )}
@@ -164,17 +334,31 @@ export function OnboardingView({
                 Kiểm tra trực tiếp <code className="mono">GET /health</code> tại{" "}
                 <code className="mono">{draft.apiBase}</code>
               </span>
-              <button
-                type="button"
-                className="btn btn-sm"
-                onClick={() => void runHealthCheck(draft.apiBase)}
-                disabled={checking}
-              >
-                <RefreshIcon size={14} />
-                {checking ? "Đang kiểm tra..." : "Kiểm tra lại"}
-              </button>
+              <div className="row-gap">
+                {tauriMode && (
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    onClick={() => void handleRestartServices()}
+                    disabled={restarting}
+                  >
+                    {restarting ? "Đang khởi động lại..." : "Khởi động lại dịch vụ nền"}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  onClick={() => void runHealthCheck(draft.apiBase)}
+                  disabled={checking}
+                >
+                  <RefreshIcon size={14} />
+                  {checking ? "Đang kiểm tra..." : "Kiểm tra lại"}
+                </button>
+              </div>
             </div>
 
+            {serviceNotice && <div className="notice notice-ok">{serviceNotice}</div>}
+            {serviceError && <div className="notice notice-error">{serviceError}</div>}
             {healthError && <div className="notice notice-error">{healthError}</div>}
 
             {health && (
@@ -237,33 +421,127 @@ export function OnboardingView({
             )}
 
             {!health && !checking && !healthError && (
-              <div className="notice">Nhấn "Kiểm tra lại" để kết nối với `sdesk serve`.</div>
+              <div className="notice">Nhấn "Kiểm tra lại" để kết nối với máy chủ cục bộ.</div>
             )}
           </div>
         )}
 
         {step === 3 && (
           <div className="field-stack">
+            {tauriMode && runtimeStatus && (
+              <div className="kv-grid">
+                <div className="kv-item">
+                  <span className="kv-label">Phần cứng tăng tốc AI</span>
+                  <div className="kv-value">
+                    <StatusBadge
+                      ok={runtimeStatus.gpu_detected}
+                      okLabel={
+                        runtimeStatus.gpu_name
+                          ? `GPU: ${runtimeStatus.gpu_name}`
+                          : "NVIDIA GPU (ngl 99)"
+                      }
+                      failLabel="CPU-only (ngl 0)"
+                    />
+                  </div>
+                </div>
+                <div className="kv-item">
+                  <span className="kv-label">Tệp chạy llama-server</span>
+                  <div className="kv-value">
+                    <StatusBadge
+                      ok={runtimeStatus.llama_binary_found}
+                      okLabel={
+                        runtimeStatus.llm_running ? "Đang chạy ngầm" : "Sẵn sàng khởi chạy"
+                      }
+                      failLabel="Chưa có llama-server.exe"
+                    />
+                  </div>
+                </div>
+              </div>
+            )}
+
             <div className="field">
-              <label htmlFor="ob-model">Đường dẫn tệp mô hình Qwen GGUF (Q6_K)</label>
+              <label htmlFor="ob-model">Đường dẫn tệp mô hình Qwen GGUF</label>
               <div className="input-inline-row">
                 <input
                   id="ob-model"
                   className="input"
                   value={draft.modelPath}
                   onChange={(e) => setDraft({ ...draft, modelPath: e.target.value })}
-                  placeholder="Ví dụ: D:\Models\Qwen3-4B-Q6_K.gguf"
+                  placeholder="Ví dụ: D:\Models\qwen2.5-3b-instruct-q4_k_m.gguf"
                 />
                 <button
                   type="button"
                   className="btn"
-                  disabled
-                  title="Trình chọn tệp GGUF và tự động khởi chạy llama-server sẽ có ở Giai đoạn 4."
+                  disabled={!tauriMode}
+                  onClick={() => void handlePickModel()}
+                  title={
+                    tauriMode
+                      ? "Chọn tệp .gguf sẵn có trên máy"
+                      : "Khả dụng trong ứng dụng desktop Tauri"
+                  }
                 >
-                  Chọn tệp
+                  Chọn tệp Model .gguf
                 </button>
               </div>
             </div>
+
+            {tauriMode && (
+              <div className="field-stack">
+                <div className="row-gap">
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    disabled={downloading}
+                    onClick={() => void handleDownloadModel()}
+                  >
+                    {downloading
+                      ? "Đang tải Qwen 2.5 3B..."
+                      : "Tải mô hình Qwen 2.5 3B (~2.1 GB)"}
+                  </button>
+                  {downloading && (
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      onClick={() => void handleCancelDownload()}
+                    >
+                      Hủy tải
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    disabled={restarting}
+                    onClick={() => void handleRestartServices()}
+                  >
+                    {restarting ? "Đang khởi động lại..." : "Khởi động lại dịch vụ nền"}
+                  </button>
+                </div>
+
+                {downloadProgress && (
+                  <div className="field-stack" style={{ gap: 6 }}>
+                    <div className="row-between">
+                      <span className="card-muted">{downloadProgress.message}</span>
+                      <span className="mono" style={{ fontSize: 12 }}>
+                        {formatBytesMB(downloadProgress.downloaded_bytes)}
+                        {downloadProgress.total_bytes
+                          ? ` / ${formatBytesMB(downloadProgress.total_bytes)} (${downloadProgress.percent.toFixed(1)}%)`
+                          : ""}
+                      </span>
+                    </div>
+                    <div className="progress-track" role="progressbar" aria-valuenow={Math.round(downloadProgress.percent)} aria-valuemin={0} aria-valuemax={100}>
+                      <div
+                        className="progress-fill"
+                        style={{ width: `${Math.min(100, Math.max(0, downloadProgress.percent))}%` }}
+                      />
+                    </div>
+                  </div>
+                )}
+
+                {downloadError && <div className="notice notice-error">{downloadError}</div>}
+                {serviceNotice && <div className="notice notice-ok">{serviceNotice}</div>}
+                {serviceError && <div className="notice notice-error">{serviceError}</div>}
+              </div>
+            )}
 
             <div className="field">
               <label htmlFor="ob-llm-url">Địa chỉ llama-server cục bộ (loopback)</label>
@@ -299,16 +577,13 @@ export function OnboardingView({
                 {checking ? "Đang kiểm tra..." : "Kiểm tra AI"}
               </button>
             </div>
-
-            <div className="notice">
-              Khi đóng gói Tauri v2 ở Giai đoạn 4, ứng dụng sẽ tự động khởi chạy{" "}
-              <code className="mono">llama-server</code> cục bộ theo đường dẫn GGUF bạn đã chọn (và
-              tự giải phóng VRAM sau 5 phút nhàn rỗi).
-            </div>
           </div>
         )}
 
-        <div className="row-between" style={{ paddingTop: 8, borderTop: "1px solid var(--border-hairline)" }}>
+        <div
+          className="row-between"
+          style={{ paddingTop: 8, borderTop: "1px solid var(--border-hairline)" }}
+        >
           <button
             type="button"
             className="btn"

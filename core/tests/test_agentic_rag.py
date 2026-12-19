@@ -35,7 +35,11 @@ from scholardesk.llm_runtime import LlamaServerClient
 from scholardesk.local_api import create_local_api_server
 from scholardesk.qa_engine import GroundedQAEngine, GroundingGate
 from scholardesk.rag_schemas import DocumentChunk, RetrievalHit
-from scholardesk.reranker import LeanGroundingVerifier, LexicalOverlapReranker
+from scholardesk.reranker import (
+    DEFAULT_LIVE_GROUNDING_THRESHOLD_X1000,
+    LeanGroundingVerifier,
+    LexicalOverlapReranker,
+)
 from scholardesk.retrieval import DeterministicHashEmbedder, HybridRetriever
 
 
@@ -504,3 +508,174 @@ def test_local_api_post_ask_returns_agent_trace_over_http(tmp_path: Path) -> Non
             server.shutdown()
             server.server_close()
             thread.join(timeout=3.0)
+
+
+# ---------------------------------------------------------------------------
+# 7. Threshold Alignment, Pre-Synthesis Short-Circuit & Retrieval Reuse/Cache
+# ---------------------------------------------------------------------------
+
+
+def test_threshold_alignment_triggers_corrective_retry_when_round1_below_grounding_threshold() -> None:
+    """Hits scoring 0.596 against min_threshold_x1000=650 MUST trigger rewrite instead of false pass."""
+    weak_hit = _make_hit(
+        "vn_dp_weak",
+        rel_path="algorithms/quy-hoach-dong.doc",
+        filename="quy-hoach-dong.doc",
+        rrf_score=0.032,
+        rerank_score=0.596,
+    )
+    strong_hit = _make_hit(
+        "vn_dp_strong",
+        rel_path="algorithms/quy-hoach-dong.doc",
+        filename="quy-hoach-dong.doc",
+        rrf_score=0.033,
+        rerank_score=0.84,
+    )
+
+    def _search(query: str, subject: str, top_k: int, call_num: int) -> list[RetrievalHit]:
+        return [weak_hit] if call_num == 1 else [strong_hit]
+
+    retriever = _ScriptedRetriever(_search)
+    rewrite_json = json.dumps({"sub_queries": ["dynamic programming quy hoach dong optimal substructure"]})
+
+    with _running_mock_llm([rewrite_json]) as llm:
+        client = LlamaServerClient(base_url=llm.base_url)
+        orchestrator = BoundedAgenticRetriever(
+            retriever=retriever,
+            client=client,
+            min_threshold_x1000=650,
+        )
+        result = orchestrator.retrieve("Quy hoạch động là gì?", subject="algorithms", top_k=5)
+
+        assert result.agent_trace.iterations == 2
+        assert result.agent_trace.rewritten is True
+        assert result.hits[0].chunk_id == "vn_dp_strong"
+        assert [s.step_type for s in result.agent_trace.steps] == [
+            "route",
+            "retrieve",
+            "evaluate",
+            "rewrite",
+            "retrieve",
+            "evaluate",
+        ]
+
+
+def test_score_below_threshold_short_circuits_before_llm_synthesis() -> None:
+    """When retrieved hits remain below Lean threshold, 0 synthesis LLM calls are made."""
+    weak_hit = _make_hit(
+        "weak_only_1",
+        rel_path="algorithms/quy-hoach-dong.doc",
+        filename="quy-hoach-dong.doc",
+        rrf_score=0.031,
+        rerank_score=0.35,
+    )
+    retriever = _ScriptedRetriever(lambda q, s, k, n: [weak_hit])
+    lean_verifier = LeanGroundingVerifier(min_threshold_x1000=DEFAULT_LIVE_GROUNDING_THRESHOLD_X1000)
+    gate = GroundingGate(external_verifier=lean_verifier)
+
+    # First call (if agentic=True) is only the rewrite call; synthesis MUST NEVER be invoked!
+    rewrite_json = json.dumps({"sub_queries": ["broadened dynamic programming query"]})
+    with _running_mock_llm([rewrite_json]) as llm:
+        # 1) Non-agentic path: strictly 0 LLM calls total
+        engine_direct = GroundedQAEngine(
+            retriever=retriever,
+            llm_url=llm.base_url,
+            gate=gate,
+            max_cycles=3,
+        )
+        res_direct = engine_direct.ask("Quy hoạch động là gì?", subject="algorithms", agentic=False)
+        assert res_direct.answer.status == "REFUSED"
+        assert res_direct.trace.cycles_used == 0
+        assert "llm_complete" not in res_direct.trace.events
+        assert res_direct.answer.refusal_reason is not None
+        assert "SCORE_BELOW_THRESHOLD" in res_direct.answer.refusal_reason
+        assert len(llm.payloads) == 0
+
+        # 2) Agentic path: 1 rewrite LLM call allowed, 0 synthesis LLM calls, transparent verify step
+        res_agentic = engine_direct.ask("Quy hoạch động là gì?", subject="algorithms", agentic=True)
+        assert res_agentic.answer.status == "REFUSED"
+        assert res_agentic.trace.cycles_used == 0
+        assert "llm_complete" not in res_agentic.trace.events
+        assert res_agentic.answer.refusal_reason is not None
+        assert "SCORE_BELOW_THRESHOLD" in res_agentic.answer.refusal_reason
+        assert len(llm.payloads) == 1  # Only rewrite call; 0 synthesis calls
+        assert res_agentic.agent_trace is not None
+        assert res_agentic.agent_trace.rewritten is True
+        assert res_agentic.agent_trace.steps[-1].step_type == "verify"
+
+
+def test_calibrated_live_threshold_accepts_bilingual_hits_around_0_55() -> None:
+    """Calibrated live threshold (450/1000) allows valid Vietnamese/bilingual ~0.55-0.60 hits."""
+    assert DEFAULT_LIVE_GROUNDING_THRESHOLD_X1000 == 450
+    vn_hit = _make_hit(
+        "vn_dp_valid",
+        rel_path="algorithms/quy-hoach-dong.doc",
+        filename="quy-hoach-dong.doc",
+        rrf_score=0.032,
+        rerank_score=0.556,
+    )
+    verifier = LeanGroundingVerifier(min_threshold_x1000=DEFAULT_LIVE_GROUNDING_THRESHOLD_X1000)
+    gate = GroundingGate(external_verifier=verifier)
+    ok, _top, reason = gate.check_retrieval([vn_hit])
+    assert ok is True
+    assert reason is None
+
+
+def test_hybrid_retriever_query_embedding_lru_cache_and_persistent_table_reuse(tmp_path: Path) -> None:
+    """Verify query embedding LRU cache hits, persistent table handle reuse, and warm_up()."""
+
+    class _CountingEmbedder(DeterministicHashEmbedder):
+        def __init__(self) -> None:
+            super().__init__()
+            self.query_calls = 0
+
+        def embed_query(self, text: str) -> list[float]:
+            self.query_calls += 1
+            return super().embed_query(text)
+
+    embedder = _CountingEmbedder()
+    retriever = HybridRetriever(
+        lancedb_dir=tmp_path / "lancedb",
+        embedder=embedder,
+        embedding_cache_size=32,
+    )
+    chunk = DocumentChunk(
+        chunk_id="dddddddddddddddd_p1_c0",
+        file_sha256="d" * 64,
+        rel_path="algorithms/quy-hoach-dong.doc",
+        filename="quy-hoach-dong.doc",
+        subject="algorithms",
+        doc_type="lecture",
+        page_number=1,
+        page_start=1,
+        page_end=1,
+        chunk_index=0,
+        char_offset=0,
+        text="Quy hoạch động (Dynamic Programming) chia bài toán thành các bài toán con gối nhau.",
+    )
+    retriever.index_chunks([chunk])
+
+    warmup_report = retriever.warm_up(reranker=LexicalOverlapReranker())
+    assert warmup_report["table_loaded"] is True
+    assert warmup_report["bm25_warmed"] is True
+    assert warmup_report["embedder_warmed"] is True
+    assert warmup_report["reranker_warmed"] is True
+
+    table_before = retriever._open_table_if_exists()
+    calls_before = embedder.query_calls
+
+    hits1 = retriever.search("Quy hoạch động là gì?", subject="algorithms", top_k=5)
+    hits2 = retriever.search("  Quy   hoạch động là gì?  ", subject="algorithms", top_k=5)
+    table_after = retriever._open_table_if_exists()
+
+    assert len(hits1) == 1
+    assert len(hits2) == 1
+    assert hits1[0].chunk_id == hits2[0].chunk_id
+    # Persistent LanceDB table handle reused (exact same object identity)
+    assert table_before is table_after
+    # Repeated normalized query hit the in-memory LRU cache (only 1 embed_query call)
+    assert embedder.query_calls - calls_before == 1
+    cache_info = retriever.embedding_cache_info()
+    assert cache_info["hits"] >= 1
+    assert cache_info["misses"] >= 1
+    assert cache_info["size"] >= 1

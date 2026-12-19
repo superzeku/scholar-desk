@@ -13,10 +13,12 @@ import hashlib
 import json
 import math
 import re
+import threading
 import urllib.error
 import urllib.request
-from collections import Counter
+from collections import Counter, OrderedDict
 from collections.abc import Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
@@ -40,6 +42,9 @@ DEFAULT_EMBEDDING_DIM = 1024
 DEFAULT_RRF_K = 60
 DEFAULT_TABLE_NAME = "document_chunks"
 DEFAULT_CANDIDATE_K = 25
+DEFAULT_EMBEDDING_CACHE_SIZE = 256
+DEFAULT_BM25_CACHE_SIZE = 32
+DEFAULT_BRANCH_TIMEOUT_SECONDS = 15.0
 ALL_VAULT_SUBJECT = "all"
 
 _TOKEN_RE = re.compile(r"\w+", flags=re.UNICODE)
@@ -375,9 +380,15 @@ class HybridRetriever:
         embedder: Embedder | None = None,
         table_name: str = DEFAULT_TABLE_NAME,
         rrf_k: int = DEFAULT_RRF_K,
+        embedding_cache_size: int = DEFAULT_EMBEDDING_CACHE_SIZE,
+        bm25_cache_size: int = DEFAULT_BM25_CACHE_SIZE,
     ) -> None:
         if rrf_k < 1:
             raise ValueError(f"rrf_k must be >= 1; got {rrf_k}.")
+        if embedding_cache_size < 0:
+            raise ValueError(f"embedding_cache_size must be >= 0; got {embedding_cache_size}.")
+        if bm25_cache_size < 0:
+            raise ValueError(f"bm25_cache_size must be >= 0; got {bm25_cache_size}.")
         if lancedb_dir is None:
             if db_path is None:
                 raise ValueError("Either lancedb_dir or db_path must be provided.")
@@ -397,6 +408,24 @@ class HybridRetriever:
         self.embedder: Embedder = embedder if embedder is not None else DeterministicHashEmbedder()
         self.table_name: str = table_name
         self.rrf_k: int = rrf_k
+
+        # Persistent LanceDB connection/table handles & bounded caches for low-latency warm queries.
+        self._lock = threading.RLock()
+        self._db: lancedb.DBConnection | None = None
+        self._table: lancedb.table.Table | None = None
+        self._embedding_cache_size = int(embedding_cache_size)
+        self._embedding_cache: OrderedDict[str, list[float]] = OrderedDict()
+        self._embedding_cache_hits = 0
+        self._embedding_cache_misses = 0
+        self._bm25_cache_size = int(bm25_cache_size)
+        self._bm25_cache: OrderedDict[
+            tuple[str | None, int | None],
+            tuple[OkapiBM25Index, dict[str, dict[str, Any]]],
+        ] = OrderedDict()
+        self._branch_executor = ThreadPoolExecutor(
+            max_workers=2,
+            thread_name_prefix="sdesk-retrieval",
+        )
 
     def _arrow_schema(self) -> pa.Schema:
         return pa.schema(
@@ -418,8 +447,11 @@ class HybridRetriever:
         )
 
     def _connect(self) -> lancedb.DBConnection:
-        self.lancedb_dir.mkdir(parents=True, exist_ok=True)
-        return lancedb.connect(str(self.lancedb_dir))
+        with self._lock:
+            if self._db is None:
+                self.lancedb_dir.mkdir(parents=True, exist_ok=True)
+                self._db = lancedb.connect(str(self.lancedb_dir))
+            return self._db
 
     def _table_exists(self, db: lancedb.DBConnection) -> bool:
         if hasattr(db, "list_tables"):
@@ -428,19 +460,159 @@ class HybridRetriever:
             return self.table_name in names
         return self.table_name in db.table_names()
 
+    def _invalidate_caches(self, *, drop_table_handle: bool = False) -> None:
+        with self._lock:
+            self._bm25_cache.clear()
+            if drop_table_handle:
+                self._table = None
+
     def _open_table_if_exists(self) -> lancedb.table.Table | None:
-        if not self.lancedb_dir.exists():
-            return None
-        db = lancedb.connect(str(self.lancedb_dir))
-        if not self._table_exists(db):
-            return None
-        return db.open_table(self.table_name)
+        with self._lock:
+            if self._table is not None:
+                return self._table
+            if not self.lancedb_dir.exists():
+                return None
+            if self._db is None:
+                self._db = lancedb.connect(str(self.lancedb_dir))
+            if not self._table_exists(self._db):
+                return None
+            self._table = self._db.open_table(self.table_name)
+            return self._table
 
     def _get_or_create_table(self) -> lancedb.table.Table:
-        db = self._connect()
-        if self._table_exists(db):
-            return db.open_table(self.table_name)
-        return db.create_table(self.table_name, schema=self._arrow_schema())
+        with self._lock:
+            if self._table is not None:
+                return self._table
+            db = self._connect()
+            if self._table_exists(db):
+                self._table = db.open_table(self.table_name)
+            else:
+                self._table = db.create_table(self.table_name, schema=self._arrow_schema())
+            return self._table
+
+    def _table_version(self, table: lancedb.table.Table) -> int | None:
+        try:
+            ver = getattr(table, "version", None)
+            if callable(ver):
+                ver = ver()
+            return int(ver) if ver is not None else None
+        except Exception:
+            return None
+
+    def _embed_query_cached(self, query: str) -> list[float]:
+        """Return query embedding using a bounded thread-safe in-memory LRU cache."""
+        cache_key = " ".join(query.strip().split())
+        if self._embedding_cache_size <= 0:
+            return self.embedder.embed_query(query)
+
+        with self._lock:
+            cached = self._embedding_cache.get(cache_key)
+            if cached is not None:
+                self._embedding_cache.move_to_end(cache_key)
+                self._embedding_cache_hits += 1
+                return list(cached)
+
+        vector = self.embedder.embed_query(query)
+        with self._lock:
+            self._embedding_cache_misses += 1
+            self._embedding_cache[cache_key] = list(vector)
+            self._embedding_cache.move_to_end(cache_key)
+            while len(self._embedding_cache) > self._embedding_cache_size:
+                self._embedding_cache.popitem(last=False)
+        return vector
+
+    def embedding_cache_info(self) -> dict[str, int]:
+        """Return bounded query-embedding LRU cache statistics for diagnostics & tests."""
+        with self._lock:
+            return {
+                "hits": self._embedding_cache_hits,
+                "maxsize": self._embedding_cache_size,
+                "misses": self._embedding_cache_misses,
+                "size": len(self._embedding_cache),
+            }
+
+    def warm_up(self, *, reranker: _RerankerProtocol | None = None) -> dict[str, bool]:
+        """Pre-load persistent LanceDB table handle, BM25 snapshot, embedder, and reranker."""
+        table_loaded = False
+        bm25_warmed = False
+        embedder_warmed = False
+        reranker_warmed = False
+
+        try:
+            table = self._open_table_if_exists()
+            if table is not None:
+                table_loaded = True
+                scoped_count = int(table.count_rows())
+                if scoped_count > 0:
+                    columns = [
+                        "chunk_id",
+                        "file_sha256",
+                        "rel_path",
+                        "filename",
+                        "subject",
+                        "doc_type",
+                        "page_number",
+                        "page_start",
+                        "page_end",
+                        "text",
+                    ]
+                    self._get_or_build_bm25(table, None, columns, scoped_count)
+                    bm25_warmed = True
+        except Exception:
+            pass
+
+        try:
+            _ = self.embedder.embed_query("warmup")
+            embedder_warmed = True
+        except Exception:
+            pass
+
+        if reranker is not None:
+            try:
+                _ = reranker.rerank("warmup", [], top_k=1)
+                reranker_warmed = True
+            except Exception:
+                pass
+
+        return {
+            "bm25_warmed": bm25_warmed,
+            "embedder_warmed": embedder_warmed,
+            "reranker_warmed": reranker_warmed,
+            "table_loaded": table_loaded,
+        }
+
+    def _get_or_build_bm25(
+        self,
+        table: lancedb.table.Table,
+        predicate: str | None,
+        columns: Sequence[str],
+        scoped_count: int,
+    ) -> tuple[OkapiBM25Index, dict[str, dict[str, Any]]]:
+        version = self._table_version(table)
+        cache_key = (predicate, version)
+
+        if self._bm25_cache_size > 0 and version is not None:
+            with self._lock:
+                cached = self._bm25_cache.get(cache_key)
+                if cached is not None:
+                    self._bm25_cache.move_to_end(cache_key)
+                    return cached
+
+        bm25_query = table.search()
+        if predicate is not None:
+            bm25_query = bm25_query.where(predicate)
+        scoped_rows: list[dict[str, Any]] = bm25_query.select(list(columns)).limit(scoped_count).to_list()
+        rows_by_id: dict[str, dict[str, Any]] = {str(row["chunk_id"]): row for row in scoped_rows}
+        bm25_index = OkapiBM25Index([(str(row["chunk_id"]), str(row["text"])) for row in scoped_rows])
+
+        if self._bm25_cache_size > 0 and version is not None:
+            with self._lock:
+                self._bm25_cache[cache_key] = (bm25_index, rows_by_id)
+                self._bm25_cache.move_to_end(cache_key)
+                while len(self._bm25_cache) > self._bm25_cache_size:
+                    self._bm25_cache.popitem(last=False)
+
+        return bm25_index, rows_by_id
 
     def delete_by_sha256(self, file_sha256: str) -> None:
         """Delete stale vector rows for a superseded file_sha256 using LanceDB table.delete()."""
@@ -450,6 +622,7 @@ class HybridRetriever:
         if table is None:
             return
         table.delete(f"file_sha256 = '{_escape_sql_literal(file_sha256)}'")
+        self._invalidate_caches()
 
     def index_chunks(
         self,
@@ -503,6 +676,7 @@ class HybridRetriever:
             )
 
         table.add(records)
+        self._invalidate_caches()
         return len(records)
 
     def count_chunks(self, *, subject: str | None = None) -> int:
@@ -658,35 +832,45 @@ class HybridRetriever:
             "text",
         ]
 
-        # 1. Fetch scoped chunks (subject-isolated or explicit All-Vault) for pure-Python Okapi BM25.
-        bm25_query = table.search()
-        if predicate is not None:
-            bm25_query = bm25_query.where(predicate)
-        scoped_rows: list[dict[str, Any]] = bm25_query.select(columns).limit(scoped_count).to_list()
-        rows_by_id: dict[str, dict[str, Any]] = {str(row["chunk_id"]): row for row in scoped_rows}
-
-        bm25_index = OkapiBM25Index([(str(row["chunk_id"]), str(row["text"])) for row in scoped_rows])
-        bm25_ranked = bm25_index.search(query)
-        bm25_scores: dict[str, float] = dict(bm25_ranked)
-        bm25_ids: list[str] = [doc_id for doc_id, _ in bm25_ranked]
-
-        # 2. Dense vector search in LanceDB (strictly pre-filtered when predicate is present).
-        query_vector = self.embedder.embed_query(query)
         effective_candidate_k = min(max(candidate_k, top_k), scoped_count)
-        dense_query = table.search(query_vector).metric("cosine")
-        if predicate is not None:
-            dense_query = dense_query.where(predicate, prefilter=True)
-        dense_rows: list[dict[str, Any]] = (
-            dense_query.select([*columns, "_distance"]).limit(effective_candidate_k).to_list()
+
+        def _run_bm25_branch() -> tuple[dict[str, float], list[str], dict[str, dict[str, Any]]]:
+            bm25_index, cached_rows = self._get_or_build_bm25(table, predicate, columns, scoped_count)
+            bm25_ranked = bm25_index.search(query)
+            return dict(bm25_ranked), [doc_id for doc_id, _ in bm25_ranked], cached_rows
+
+        def _run_dense_branch() -> tuple[list[str], dict[str, float], dict[str, dict[str, Any]]]:
+            query_vector = self._embed_query_cached(query)
+            dense_query = table.search(query_vector).metric("cosine")
+            if predicate is not None:
+                dense_query = dense_query.where(predicate, prefilter=True)
+            dense_rows: list[dict[str, Any]] = (
+                dense_query.select([*columns, "_distance"]).limit(effective_candidate_k).to_list()
+            )
+            dense_ids_local: list[str] = []
+            vector_scores_local: dict[str, float] = {}
+            dense_rows_by_id: dict[str, dict[str, Any]] = {}
+            for row in dense_rows:
+                cid = str(row["chunk_id"])
+                distance = float(row.get("_distance", 1.0))
+                sim = 1.0 - distance if math.isfinite(distance) else 0.0
+                dense_ids_local.append(cid)
+                vector_scores_local[cid] = sim
+                dense_rows_by_id[cid] = row
+            return dense_ids_local, vector_scores_local, dense_rows_by_id
+
+        # Run independent BM25 and Dense Vector retrieval branches concurrently with clean timeouts.
+        bm25_future = self._branch_executor.submit(_run_bm25_branch)
+        dense_future = self._branch_executor.submit(_run_dense_branch)
+        bm25_scores, bm25_ids, bm25_rows_by_id = bm25_future.result(
+            timeout=DEFAULT_BRANCH_TIMEOUT_SECONDS
         )
-        dense_ids: list[str] = []
-        vector_scores: dict[str, float] = {}
-        for row in dense_rows:
-            cid = str(row["chunk_id"])
-            distance = float(row.get("_distance", 1.0))
-            sim = 1.0 - distance if math.isfinite(distance) else 0.0
-            dense_ids.append(cid)
-            vector_scores[cid] = sim
+        dense_ids, vector_scores, dense_rows_by_id = dense_future.result(
+            timeout=DEFAULT_BRANCH_TIMEOUT_SECONDS
+        )
+
+        rows_by_id: dict[str, dict[str, Any]] = dict(bm25_rows_by_id)
+        for cid, row in dense_rows_by_id.items():
             if cid not in rows_by_id:
                 rows_by_id[cid] = row
 

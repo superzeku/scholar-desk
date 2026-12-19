@@ -31,7 +31,7 @@ from scholardesk.llm_runtime import (
     validate_loopback_url,
 )
 from scholardesk.local_api import DEFAULT_API_HOST, DEFAULT_API_PORT, create_local_api_server
-from scholardesk.reranker import DEFAULT_GROUNDING_THRESHOLD_X1000
+from scholardesk.reranker import DEFAULT_LIVE_GROUNDING_THRESHOLD_X1000
 from scholardesk.retrieval import DeterministicHashEmbedder, Embedder, LlamaServerEmbedder
 
 _DEFAULT_VAULT_ENV = "SCHOLARDESK_VAULT"
@@ -86,8 +86,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--threshold",
         type=int,
-        default=DEFAULT_GROUNDING_THRESHOLD_X1000,
-        help=f"Lean GroundingKernel min_threshold_x1000 (default: {DEFAULT_GROUNDING_THRESHOLD_X1000}).",
+        default=DEFAULT_LIVE_GROUNDING_THRESHOLD_X1000,
+        help=(
+            "Lean GroundingKernel min_threshold_x1000 "
+            f"(default: {DEFAULT_LIVE_GROUNDING_THRESHOLD_X1000})."
+        ),
     )
     return parser
 
@@ -152,6 +155,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             llm_url=validated_llm_url,
             embedder=embedder,
             min_threshold_x1000=args.threshold,
+            warmup=True,
         )
     except LoopbackOnlyError as exc:
         print(f"[BLOCKED] {exc.code}: {exc}", file=sys.stderr, flush=True)

@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import socket
 import sqlite3
+import threading
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -40,7 +41,7 @@ from scholardesk.llm_runtime import (
 from scholardesk.qa_engine import DEFAULT_TOP_K, GroundedQAEngine, GroundingGate
 from scholardesk.rag_schemas import RetrievalHit
 from scholardesk.reranker import (
-    DEFAULT_GROUNDING_THRESHOLD_X1000,
+    DEFAULT_LIVE_GROUNDING_THRESHOLD_X1000,
     LeanGroundingVerifier,
     LexicalOverlapReranker,
     Reranker,
@@ -345,10 +346,32 @@ class LocalAPIServer(ThreadingHTTPServer):
         self.llm_url = llm_url
         self.retriever = retriever
         self.reranker = reranker
+        self.reranking_retriever = _RerankingRetrieverAdapter(retriever, reranker)
         self.file_ops = file_ops
         self.min_threshold_x1000 = min_threshold_x1000
         self.kernel_path = kernel_path
+        self._warmup_thread: threading.Thread | None = None
         super().__init__(server_address, handler_class)
+
+    def start_warmup_async(self) -> threading.Thread:
+        """Launch a non-blocking daemon thread pre-loading LanceDB, BM25, embedder, and reranker."""
+        if self._warmup_thread is not None and self._warmup_thread.is_alive():
+            return self._warmup_thread
+
+        def _run_warmup() -> None:
+            try:
+                self.retriever.warm_up(reranker=self.reranker)
+            except Exception:
+                pass
+
+        thread = threading.Thread(
+            target=_run_warmup,
+            name="sdesk-startup-warmup",
+            daemon=True,
+        )
+        self._warmup_thread = thread
+        thread.start()
+        return thread
 
     @property
     def base_url(self) -> str:
@@ -986,9 +1009,8 @@ class _LocalAPIHandler(BaseHTTPRequestHandler):
             min_threshold_x1000=threshold_x1000,
         )
         gate = GroundingGate(external_verifier=lean_verifier)
-        adapter = _RerankingRetrieverAdapter(self.server.retriever, self.server.reranker)
         qa_engine = GroundedQAEngine(
-            retriever=adapter,
+            retriever=self.server.reranking_retriever,
             llm_url=target_llm_url,
             gate=gate,
             top_k=req.top_k,
@@ -1359,8 +1381,9 @@ def create_local_api_server(
     llm_url: str = DEFAULT_LLM_URL,
     embedder: Embedder | None = None,
     reranker: Reranker | None = None,
-    min_threshold_x1000: int = DEFAULT_GROUNDING_THRESHOLD_X1000,
+    min_threshold_x1000: int = DEFAULT_LIVE_GROUNDING_THRESHOLD_X1000,
     kernel_path: Path | str | None = None,
+    warmup: bool = False,
 ) -> LocalAPIServer:
     """Create a loopback-only `LocalAPIServer` after Ring-1 host and URL validation."""
     validated_host = validate_loopback_host(host)
@@ -1387,7 +1410,7 @@ def create_local_api_server(
     )
     file_ops = FileOpsEngine(vault_root=resolved_vault, db_path=resolved_db)
 
-    return LocalAPIServer(
+    server = LocalAPIServer(
         (validated_host, port),
         _LocalAPIHandler,
         vault_root=resolved_vault,
@@ -1400,3 +1423,6 @@ def create_local_api_server(
         min_threshold_x1000=min_threshold_x1000,
         kernel_path=resolved_kernel,
     )
+    if warmup:
+        server.start_warmup_async()
+    return server

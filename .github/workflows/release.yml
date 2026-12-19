@@ -1,0 +1,140 @@
+name: ScholarDesk Windows Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows-installer:
+    name: Build & Publish Windows NSIS Installer
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+          cache-dependency-path: "pyproject.toml"
+
+      - name: Set up Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: "npm"
+          cache-dependency-path: "desktop-ui/package-lock.json"
+
+      - name: Set up Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo build artifacts
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            desktop-ui/src-tauri/target/
+          key: ${{ runner.os }}-release-cargo-${{ hashFiles('desktop-ui/src-tauri/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-release-cargo-
+
+      - name: Cache Lean 4 elan and .lake
+        uses: actions/cache@v4
+        with:
+          path: |
+            formal-spec/.lake
+            ~/.elan
+          key: ${{ runner.os }}-release-lean-${{ hashFiles('formal-spec/lean-toolchain', 'formal-spec/lakefile.toml', 'formal-spec/*.lean') }}
+          restore-keys: |
+            ${{ runner.os }}-release-lean-
+
+      - name: Install elan matching lean-toolchain
+        shell: pwsh
+        run: |
+          $elanBin = Join-Path $env:USERPROFILE ".elan\bin"
+          $toolchain = if (Test-Path "formal-spec/lean-toolchain") { (Get-Content "formal-spec/lean-toolchain" -Raw).Trim() } else { "leanprover/lean4:v4.37.1" }
+          if (-not (Test-Path (Join-Path $elanBin "elan.exe"))) {
+            $scriptPath = Join-Path $env:TEMP "elan-init.ps1"
+            Invoke-WebRequest -Uri "https://raw.githubusercontent.com/leanprover/elan/master/elan-init.ps1" -OutFile $scriptPath
+            & $scriptPath -y --default-toolchain $toolchain
+          } else {
+            & (Join-Path $elanBin "elan.exe") default $toolchain
+          }
+          Add-Content -Path $env:GITHUB_PATH -Value $elanBin
+
+      - name: Install Python core, dev, and PyInstaller dependencies
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[dev]" pyinstaller
+
+      - name: Install frontend dependencies
+        shell: pwsh
+        working-directory: desktop-ui
+        run: npm ci
+
+      - name: Run full verification gates (arch_guard, ruff, pytest, lake build)
+        shell: pwsh
+        run: .\scripts\verify.ps1
+
+      - name: Verify frontend build and Rust cargo check
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path "dist\backend-bundle" -Force | Out-Null
+          Push-Location desktop-ui
+          try {
+            npx tsc --noEmit
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            npm run build
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } finally {
+            Pop-Location
+          }
+          Push-Location desktop-ui\src-tauri
+          try {
+            cargo check
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } finally {
+            Pop-Location
+          }
+
+      - name: Package standalone Python + Lean 4 backend bundle
+        shell: pwsh
+        run: .\scripts\build_backend.ps1
+
+      - name: Build Tauri v2 Windows NSIS installer
+        shell: pwsh
+        run: .\scripts\build_desktop.ps1
+
+      - name: Upload NSIS installer artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ScholarDesk-Windows-x64-Installer
+          path: desktop-ui/src-tauri/target/release/bundle/nsis/ScholarDesk_*_x64-setup.exe
+          if-no-files-found: error
+
+      - name: Publish NSIS installer to GitHub Release (on version tags)
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          $installer = Get-ChildItem -Path "desktop-ui\src-tauri\target\release\bundle\nsis\ScholarDesk_*_x64-setup.exe" | Select-Object -First 1
+          if (-not $installer) {
+            throw "NSIS installer not found for release upload."
+          }
+          gh release view $tag *> $null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $tag $installer.FullName --clobber
+          } else {
+            gh release create $tag $installer.FullName --title "ScholarDesk $tag" --generate-notes
+          }

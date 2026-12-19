@@ -145,7 +145,13 @@ export interface QATrace {
   gate_verdict: GroundingStatus;
 }
 
-export type AgentStepType = "route" | "decompose" | "retrieve" | "evaluate" | "rewrite";
+export type AgentStepType =
+  | "route"
+  | "decompose"
+  | "retrieve"
+  | "evaluate"
+  | "rewrite"
+  | "verify";
 export type AgentMode = "fast" | "agentic";
 
 export interface AgentStepTrace {

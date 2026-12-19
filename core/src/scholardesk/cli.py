@@ -44,7 +44,10 @@ from scholardesk.llm_runtime import (
 from scholardesk.local_api import DEFAULT_API_HOST, DEFAULT_API_PORT, create_local_api_server
 from scholardesk.qa_engine import DEFAULT_TOP_K, GroundedQAEngine
 from scholardesk.rag_schemas import Citation
-from scholardesk.reranker import DEFAULT_GROUNDING_THRESHOLD_X1000
+from scholardesk.reranker import (
+    DEFAULT_GROUNDING_THRESHOLD_X1000,
+    DEFAULT_LIVE_GROUNDING_THRESHOLD_X1000,
+)
 from scholardesk.retrieval import (
     DeterministicHashEmbedder,
     Embedder,
@@ -1289,6 +1292,7 @@ def _cmd_serve(args: argparse.Namespace) -> int:
             llm_url=validated_llm_url,
             embedder=embedder,
             min_threshold_x1000=args.threshold,
+            warmup=True,
         )
     except LoopbackOnlyError as exc:
         print(f"[BLOCKED] {exc.code}: {exc}", file=sys.stderr)
@@ -1649,8 +1653,11 @@ def build_parser() -> argparse.ArgumentParser:
     serve_p.add_argument(
         "--threshold",
         type=int,
-        default=DEFAULT_GROUNDING_THRESHOLD_X1000,
-        help=f"Lean GroundingKernel min_threshold_x1000 (default: {DEFAULT_GROUNDING_THRESHOLD_X1000}).",
+        default=DEFAULT_LIVE_GROUNDING_THRESHOLD_X1000,
+        help=(
+            "Lean GroundingKernel min_threshold_x1000 "
+            f"(default: {DEFAULT_LIVE_GROUNDING_THRESHOLD_X1000})."
+        ),
     )
     serve_p.set_defaults(handler=_cmd_serve)
 

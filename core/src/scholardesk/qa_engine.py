@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import math
 import re
+import time
 from collections.abc import Callable, Sequence
 from typing import Protocol
 
@@ -31,7 +32,8 @@ from scholardesk.qa_system_prompt import (
     QA_SYSTEM_PROMPT,
     build_qa_user_prompt,
 )
-from scholardesk.rag_schemas import AgentTrace, Citation, GroundedAnswer, QATrace, RetrievalHit
+from scholardesk.rag_schemas import AgentStepTrace, AgentTrace, Citation, GroundedAnswer, QATrace, RetrievalHit
+from scholardesk.reranker import score_to_x1000
 from scholardesk.retrieval import SubjectFilterRequiredError
 from scholardesk.schemas import StrictSchema
 
@@ -210,10 +212,17 @@ class GroundingGate:
         self.min_score_threshold = float(min_score_threshold)
         self.external_verifier = external_verifier
 
+    def effective_min_threshold_x1000(self) -> int | None:
+        """Return integer min_threshold_x1000 from attached external verifier (e.g. LeanGroundingVerifier)."""
+        raw = getattr(self.external_verifier, "min_threshold_x1000", None)
+        if isinstance(raw, int) and not isinstance(raw, bool) and 0 <= raw <= 1000:
+            return raw
+        return None
+
     def check_retrieval(
         self, hits: Sequence[RetrievalHit]
     ) -> tuple[bool, float, str | None]:
-        """Pre-LLM retrieval threshold check (0 LLM calls when evidence is missing/weak)."""
+        """Pre-LLM retrieval threshold check (0 LLM synthesis calls when evidence cannot pass gate)."""
         if not hits:
             return False, 0.0, f"{REFUSAL_INSUFFICIENT_EVIDENCE}: zero matching chunks retrieved"
 
@@ -227,6 +236,25 @@ class GroundingGate:
                     f"is below threshold {self.min_score_threshold:.4f}"
                 ),
             )
+
+        # Fail-closed pre-synthesis gate matching Lean 4 GroundingKernel's exact integer score_x1000 check.
+        # Prevents wasting local llama-server inference cycles on hits guaranteed to fail SCORE_BELOW_THRESHOLD.
+        min_threshold_x1000 = self.effective_min_threshold_x1000()
+        if min_threshold_x1000 is not None:
+            top_score_x1000 = max(
+                score_to_x1000(hit.rerank_score if hit.rerank_score is not None else hit.rrf_score)
+                for hit in hits
+            )
+            if top_score_x1000 < min_threshold_x1000:
+                return (
+                    False,
+                    top_score,
+                    (
+                        f"SCORE_BELOW_THRESHOLD: top retrieval score {top_score_x1000}/1000 "
+                        f"is below grounding threshold {min_threshold_x1000}/1000"
+                    ),
+                )
+
         return True, top_score, None
 
     def verify_answer(
@@ -380,6 +408,7 @@ class GroundedQAEngine:
                 retriever=self.retriever,
                 client=self.client,
                 min_rrf_score=self.gate.min_score_threshold,
+                min_threshold_x1000=self.gate.effective_min_threshold_x1000(),
             )
             agentic_result = orchestrator.retrieve(
                 question,
@@ -394,10 +423,30 @@ class GroundedQAEngine:
         events.append("hybrid_search")
         retrieved_chunk_ids = [hit.chunk_id for hit in hits]
 
-        # 2. Pre-LLM Deterministic Short-Circuit (0 synthesis LLM calls if retrieval is empty/weak).
+        # 2. Pre-LLM Deterministic Short-Circuit (0 synthesis LLM calls if retrieval fails gate).
+        t_gate = time.perf_counter()
         retrieval_ok, top_score, retrieval_reason = self.gate.check_retrieval(hits)
         if not retrieval_ok:
             events.append("grounding_gate")
+            if agent_trace is not None:
+                gate_ms = max(0, int(round((time.perf_counter() - t_gate) * 1000.0)))
+                agent_trace = agent_trace.model_copy(
+                    update={
+                        "steps": [
+                            *agent_trace.steps,
+                            AgentStepTrace(
+                                step_type="verify",
+                                queries=[],
+                                chunks_found=len(hits),
+                                note=(
+                                    f"Chặn trước tổng hợp LLM (0 lượt gọi LLM): "
+                                    f"{retrieval_reason or REFUSAL_INSUFFICIENT_EVIDENCE}"
+                                ),
+                                elapsed_ms=gate_ms,
+                            ),
+                        ]
+                    }
+                )
             refusal = _build_refusal_answer(
                 subject=cleaned_subject,
                 reason=retrieval_reason or REFUSAL_INSUFFICIENT_EVIDENCE,
@@ -419,6 +468,7 @@ class GroundedQAEngine:
             )
 
         # 3. Bounded Loop (max 3 cycles) with GBNF + Pydantic v2 + deterministic citation verifier.
+        t_synth_verify = time.perf_counter()
         cycles_used = 0
         for cycle in range(1, self.max_cycles + 1):
             cycles_used = cycle
@@ -441,6 +491,22 @@ class GroundedQAEngine:
                 err_msg = f"local llama-server offline or unreachable ({exc})"
                 validation_errors.append(err_msg)
                 events.append("grounding_gate")
+                if agent_trace is not None:
+                    verify_ms = max(0, int(round((time.perf_counter() - t_synth_verify) * 1000.0)))
+                    agent_trace = agent_trace.model_copy(
+                        update={
+                            "steps": [
+                                *agent_trace.steps,
+                                AgentStepTrace(
+                                    step_type="verify",
+                                    queries=[],
+                                    chunks_found=len(hits),
+                                    note=f"LLM ngoại tuyến ({cycles_used} lượt) -> REFUSED.",
+                                    elapsed_ms=verify_ms,
+                                ),
+                            ]
+                        }
+                    )
                 refusal = _build_refusal_answer(subject=cleaned_subject, reason=err_msg)
                 trace = QATrace(
                     events=events,
@@ -465,6 +531,25 @@ class GroundedQAEngine:
             )
             if verified_answer is not None:
                 events.append("grounding_gate")
+                if agent_trace is not None:
+                    verify_ms = max(0, int(round((time.perf_counter() - t_synth_verify) * 1000.0)))
+                    agent_trace = agent_trace.model_copy(
+                        update={
+                            "steps": [
+                                *agent_trace.steps,
+                                AgentStepTrace(
+                                    step_type="verify",
+                                    queries=[],
+                                    chunks_found=len(hits),
+                                    note=(
+                                        f"Tổng hợp + kiểm chứng Lean 4 -> {verified_answer.status} "
+                                        f"({cycles_used} lượt gọi LLM)."
+                                    ),
+                                    elapsed_ms=verify_ms,
+                                ),
+                            ]
+                        }
+                    )
                 trace = QATrace(
                     events=events,
                     subject=cleaned_subject,
@@ -491,6 +576,22 @@ class GroundedQAEngine:
             if validation_errors
             else "citation verification failed after maximum retry cycles"
         )
+        if agent_trace is not None:
+            verify_ms = max(0, int(round((time.perf_counter() - t_synth_verify) * 1000.0)))
+            agent_trace = agent_trace.model_copy(
+                update={
+                    "steps": [
+                        *agent_trace.steps,
+                        AgentStepTrace(
+                            step_type="verify",
+                            queries=[],
+                            chunks_found=len(hits),
+                            note=f"Hết vòng kiểm chứng ({cycles_used} lượt) -> REFUSED: {final_reason}",
+                            elapsed_ms=verify_ms,
+                        ),
+                    ]
+                }
+            )
         refusal = _build_refusal_answer(subject=cleaned_subject, reason=final_reason)
         trace = QATrace(
             events=events,

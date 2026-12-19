@@ -1,0 +1,208 @@
+name: ScholarDesk CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+concurrency:
+  group: scholardesk-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  python-and-arch-gate:
+    name: Python, Arch Guard & Pytest Gate
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+          cache-dependency-path: "pyproject.toml"
+
+      - name: Install ScholarDesk core and dev dependencies
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[dev]"
+
+      - name: Cache Lean 4 formal-spec build artifacts
+        uses: actions/cache@v4
+        with:
+          path: |
+            formal-spec/.lake
+            ~/.elan
+          key: ${{ runner.os }}-lean-${{ hashFiles('formal-spec/lean-toolchain', 'formal-spec/lakefile.toml', 'formal-spec/*.lean') }}
+          restore-keys: |
+            ${{ runner.os }}-lean-
+
+      - name: Install elan and build Lean 4 kernels for pytest
+        shell: pwsh
+        run: |
+          $elanBin = Join-Path $env:USERPROFILE ".elan\bin"
+          if (-not (Test-Path (Join-Path $elanBin "elan.exe"))) {
+            $installer = Join-Path $env:TEMP "elan-init.exe"
+            Invoke-WebRequest -Uri "https://raw.githubusercontent.com/leanprover/elan/master/elan-init.ps1" -OutFile (Join-Path $env:TEMP "elan-init.ps1")
+            $toolchain = if (Test-Path "formal-spec/lean-toolchain") { (Get-Content "formal-spec/lean-toolchain" -Raw).Trim() } else { "leanprover/lean4:v4.37.1" }
+            & (Join-Path $env:TEMP "elan-init.ps1") -y --default-toolchain $toolchain
+          }
+          Add-Content -Path $env:GITHUB_PATH -Value $elanBin
+          $env:PATH = "$elanBin;$env:PATH"
+          Push-Location formal-spec
+          try {
+            lake build
+          } finally {
+            Pop-Location
+          }
+
+      - name: Run Ring-3 Static Architecture Guard
+        shell: pwsh
+        run: python scripts/arch_guard.py
+
+      - name: Run Ruff Lint Check
+        shell: pwsh
+        run: python -m ruff check core mcp-servers scripts
+
+      - name: Run Pytest Suite
+        shell: pwsh
+        run: python -m pytest core/tests
+
+  lean-formal-gate:
+    name: Lean 4 Formal Safety Kernel Gate
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Cache Lean 4 elan and .lake
+        uses: actions/cache@v4
+        with:
+          path: |
+            formal-spec/.lake
+            ~/.elan
+          key: ${{ runner.os }}-lean-formal-${{ hashFiles('formal-spec/lean-toolchain', 'formal-spec/lakefile.toml', 'formal-spec/*.lean') }}
+          restore-keys: |
+            ${{ runner.os }}-lean-formal-
+
+      - name: Install elan matching lean-toolchain
+        shell: pwsh
+        run: |
+          $elanBin = Join-Path $env:USERPROFILE ".elan\bin"
+          $toolchain = if (Test-Path "formal-spec/lean-toolchain") { (Get-Content "formal-spec/lean-toolchain" -Raw).Trim() } else { "leanprover/lean4:v4.37.1" }
+          if (-not (Test-Path (Join-Path $elanBin "elan.exe"))) {
+            $scriptPath = Join-Path $env:TEMP "elan-init.ps1"
+            Invoke-WebRequest -Uri "https://raw.githubusercontent.com/leanprover/elan/master/elan-init.ps1" -OutFile $scriptPath
+            & $scriptPath -y --default-toolchain $toolchain
+          } else {
+            & (Join-Path $elanBin "elan.exe") default $toolchain
+          }
+          Add-Content -Path $env:GITHUB_PATH -Value $elanBin
+
+      - name: Build Pure Lean 4 Core kernels
+        shell: pwsh
+        working-directory: formal-spec
+        run: lake build
+
+  frontend-offline-gate:
+    name: Frontend Build & 100% Offline Gate
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: "npm"
+          cache-dependency-path: "desktop-ui/package-lock.json"
+
+      - name: Install frontend dependencies
+        working-directory: desktop-ui
+        run: npm ci
+
+      - name: TypeScript typecheck and Vite production build
+        working-directory: desktop-ui
+        run: |
+          npx tsc --noEmit
+          npm run build
+
+      - name: Static 100% Offline and Zero-XSS Scan
+        run: |
+          python3 - <<'PY'
+          import pathlib
+          import re
+          import sys
+
+          files = [pathlib.Path("desktop-ui/index.html")] + sorted(
+              p for p in pathlib.Path("desktop-ui/src").rglob("*") if p.is_file()
+          )
+          url_re = re.compile(r"https?://(?!127\.0\.0\.1|localhost|\[::1\])[^\s\"'<>`]+", re.IGNORECASE)
+          block_comment_re = re.compile(r"/\*.*?\*/", re.DOTALL)
+          line_comment_re = re.compile(r"//.*?$", re.MULTILINE)
+          violations = []
+
+          for path in files:
+              raw = path.read_text(encoding="utf-8", errors="ignore")
+              for m in url_re.finditer(raw):
+                  violations.append(f"{path}: external URL forbidden in offline WebView: {m.group(0)}")
+              stripped = line_comment_re.sub("", block_comment_re.sub("", raw))
+              if "dangerouslySetInnerHTML" in stripped:
+                  violations.append(f"{path}: runtime dangerouslySetInnerHTML is forbidden")
+
+          if violations:
+              print("[FAIL] Frontend offline/XSS gate violations:")
+              for v in violations:
+                  print(f"  - {v}")
+              sys.exit(1)
+
+          print("[PASS] Frontend offline/XSS gate: 0 external URLs, 0 runtime dangerouslySetInnerHTML.")
+          PY
+
+  rust-tauri-check:
+    name: Rust Tauri v2 Cargo Check
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Tauri Linux system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            libssl-dev \
+            patchelf
+
+      - name: Set up Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry and build target
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            desktop-ui/src-tauri/target/
+          key: ${{ runner.os }}-cargo-${{ hashFiles('desktop-ui/src-tauri/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+
+      - name: Ensure Tauri resource placeholders exist for cargo check
+        run: mkdir -p desktop-ui/dist dist/backend-bundle
+
+      - name: Run cargo check
+        working-directory: desktop-ui/src-tauri
+        run: cargo check

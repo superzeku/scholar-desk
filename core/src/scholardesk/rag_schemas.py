@@ -24,7 +24,7 @@ IngestionFileStatus = Literal[
 GroundingStatus = Literal["GROUNDED", "REFUSED"]
 StudyMessageRole = Literal["user", "assistant", "tool", "compaction_summary"]
 GateVerdict = Literal["GROUNDED", "REFUSED", "NA"]
-AgentStepType = Literal["route", "decompose", "retrieve", "evaluate", "rewrite"]
+AgentStepType = Literal["route", "decompose", "retrieve", "evaluate", "rewrite", "verify"]
 AgentMode = Literal["fast", "agentic"]
 
 

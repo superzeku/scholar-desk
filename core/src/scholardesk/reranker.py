@@ -33,6 +33,9 @@ from scholardesk.retrieval import DEFAULT_EMBEDDING_DIM, _l2_normalize, tokenize
 from scholardesk.safety_gate import resolve_kernel_binary
 
 DEFAULT_GROUNDING_THRESHOLD_X1000 = 650
+# Calibrated live API/CLI default for Vietnamese/bilingual academic documents where valid
+# top-5 LexicalOverlapReranker hits typically score ~0.50-0.60 while weak/off-topic hits fall < 0.45.
+DEFAULT_LIVE_GROUNDING_THRESHOLD_X1000 = 450
 DEFAULT_GROUNDING_TIMEOUT_SECONDS = 5.0
 DEFAULT_RERANK_TOP_K = 5
 

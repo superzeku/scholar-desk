@@ -21,6 +21,7 @@ import math
 import re
 import time
 from collections.abc import Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Protocol
 
@@ -28,13 +29,15 @@ from pydantic import Field, ValidationError
 
 from scholardesk.llm_runtime import LlamaRuntimeError, LlamaServerClient
 from scholardesk.rag_schemas import AgentMode, AgentStepTrace, AgentTrace, RetrievalHit
+from scholardesk.reranker import DEFAULT_LIVE_GROUNDING_THRESHOLD_X1000, score_to_x1000
 from scholardesk.schemas import StrictSchema
 
 MAX_SUB_QUERIES = 3
 MAX_RETRIEVAL_ROUNDS = 2
 DEFAULT_PLANNER_MAX_TOKENS = 192
 DEFAULT_MIN_RRF_SCORE = 0.01
-DEFAULT_MIN_RERANK_SCORE = 0.25
+DEFAULT_MIN_RERANK_SCORE = DEFAULT_LIVE_GROUNDING_THRESHOLD_X1000 / 1000.0
+DEFAULT_SUBQUERY_TIMEOUT_SECONDS = 15.0
 
 # Static KV-cache-safe prompts (zero dynamic timestamps or per-session variables).
 QUERY_PLAN_SYSTEM_PROMPT: str = (
@@ -289,25 +292,47 @@ def evaluate_evidence(
     *,
     min_rrf_score: float = DEFAULT_MIN_RRF_SCORE,
     min_rerank_score: float = DEFAULT_MIN_RERANK_SCORE,
+    min_threshold_x1000: int | None = None,
 ) -> tuple[bool, float, str]:
-    """Evaluate whether retrieved chunks provide sufficient evidence before synthesis."""
+    """Evaluate whether retrieved chunks meet the exact grounding score threshold before synthesis."""
     if not hits:
         return False, 0.0, "Không tìm thấy đoạn tài liệu phù hợp (0 đoạn)."
 
     top_rrf = max(hit.rrf_score for hit in hits)
-    rerank_scores = [
-        hit.rerank_score
-        for hit in hits
-        if hit.rerank_score is not None and math.isfinite(hit.rerank_score)
-    ]
-    top_rerank = max(rerank_scores) if rerank_scores else None
-
     if top_rrf < min_rrf_score:
         return (
             False,
             top_rrf,
             f"Điểm RRF cao nhất ({top_rrf:.4f}) dưới ngưỡng ({min_rrf_score:.4f}).",
         )
+
+    # Align strictly with Lean 4 GroundingKernel integer score_x1000 scale when configured.
+    if min_threshold_x1000 is not None:
+        top_score_x1000 = max(
+            score_to_x1000(hit.rerank_score if hit.rerank_score is not None else hit.rrf_score)
+            for hit in hits
+        )
+        if top_score_x1000 < min_threshold_x1000:
+            return (
+                False,
+                top_score_x1000 / 1000.0,
+                (
+                    f"Điểm cao nhất ({top_score_x1000}/1000) dưới ngưỡng kiểm chứng "
+                    f"({min_threshold_x1000}/1000)."
+                ),
+            )
+        return (
+            True,
+            top_score_x1000 / 1000.0,
+            f"Đủ bằng chứng ({len(hits)} đoạn, điểm cao nhất {top_score_x1000}/1000 >= {min_threshold_x1000}/1000).",
+        )
+
+    rerank_scores = [
+        hit.rerank_score
+        for hit in hits
+        if hit.rerank_score is not None and math.isfinite(hit.rerank_score)
+    ]
+    top_rerank = max(rerank_scores) if rerank_scores else None
     if top_rerank is not None and top_rerank < min_rerank_score:
         return (
             False,
@@ -329,13 +354,42 @@ class BoundedAgenticRetriever:
         client: LlamaServerClient | None = None,
         min_rrf_score: float = DEFAULT_MIN_RRF_SCORE,
         min_rerank_score: float = DEFAULT_MIN_RERANK_SCORE,
+        min_threshold_x1000: int | None = None,
         planner_max_tokens: int = DEFAULT_PLANNER_MAX_TOKENS,
     ) -> None:
         self.retriever = retriever
         self.client = client
         self.min_rrf_score = float(min_rrf_score)
         self.min_rerank_score = float(min_rerank_score)
+        self.min_threshold_x1000 = min_threshold_x1000
         self.planner_max_tokens = max(64, int(planner_max_tokens))
+
+    def _run_subqueries(
+        self,
+        queries: Sequence[str],
+        *,
+        subject: str,
+        top_k: int,
+    ) -> tuple[list[list[RetrievalHit]], int]:
+        """Run 1..MAX_SUB_QUERIES searches (concurrently when >1) preserving deterministic order."""
+        capped = list(queries[:MAX_SUB_QUERIES])
+        if not capped:
+            return [], 0
+        if len(capped) == 1:
+            return [list(self.retriever.search(capped[0], subject=subject, top_k=top_k))], 1
+
+        results: list[list[RetrievalHit]] = [[] for _ in capped]
+        with ThreadPoolExecutor(
+            max_workers=min(len(capped), MAX_SUB_QUERIES),
+            thread_name_prefix="sdesk-subquery",
+        ) as pool:
+            futures = [
+                pool.submit(self.retriever.search, sub_q, subject=subject, top_k=top_k)
+                for sub_q in capped
+            ]
+            for idx, fut in enumerate(futures):
+                results[idx] = list(fut.result(timeout=DEFAULT_SUBQUERY_TIMEOUT_SECONDS))
+        return results, len(capped)
 
     def _plan_sub_queries(
         self,
@@ -452,11 +506,12 @@ class BoundedAgenticRetriever:
 
         # Step 3: Retrieval Round 1 (strictly scoped to `subject`).
         t_ret1 = time.perf_counter()
-        round1_hit_lists: list[list[RetrievalHit]] = []
-        for sub_q in round1_queries[:MAX_SUB_QUERIES]:
-            sub_hits = self.retriever.search(sub_q, subject=subject, top_k=top_k)
-            search_calls += 1
-            round1_hit_lists.append(list(sub_hits))
+        round1_hit_lists, calls1 = self._run_subqueries(
+            round1_queries,
+            subject=subject,
+            top_k=top_k,
+        )
+        search_calls += calls1
 
         merged_hits = deduplicate_hits(round1_hit_lists, top_k=top_k)
         iterations = 1
@@ -470,12 +525,13 @@ class BoundedAgenticRetriever:
             )
         )
 
-        # Step 4: Evaluate Evidence Sufficiency.
+        # Step 4: Evaluate Evidence Sufficiency (exact GroundingKernel score_x1000 alignment).
         t_eval1 = time.perf_counter()
         sufficient, _score, eval_note = evaluate_evidence(
             merged_hits,
             min_rrf_score=self.min_rrf_score,
             min_rerank_score=self.min_rerank_score,
+            min_threshold_x1000=self.min_threshold_x1000,
         )
         steps.append(
             AgentStepTrace(
@@ -509,11 +565,13 @@ class BoundedAgenticRetriever:
             )
 
             t_ret2 = time.perf_counter()
-            round2_hit_lists: list[Sequence[RetrievalHit]] = [merged_hits]
-            for sub_q in retry_queries[:MAX_SUB_QUERIES]:
-                sub_hits = self.retriever.search(sub_q, subject=subject, top_k=top_k)
-                search_calls += 1
-                round2_hit_lists.append(list(sub_hits))
+            round2_sub_hits, calls2 = self._run_subqueries(
+                retry_queries,
+                subject=subject,
+                top_k=top_k,
+            )
+            search_calls += calls2
+            round2_hit_lists: list[Sequence[RetrievalHit]] = [merged_hits, *round2_sub_hits]
 
             merged_hits = deduplicate_hits(round2_hit_lists, top_k=top_k)
             iterations = 2
@@ -532,6 +590,7 @@ class BoundedAgenticRetriever:
                 merged_hits,
                 min_rrf_score=self.min_rrf_score,
                 min_rerank_score=self.min_rerank_score,
+                min_threshold_x1000=self.min_threshold_x1000,
             )
             steps.append(
                 AgentStepTrace(

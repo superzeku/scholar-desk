@@ -38,9 +38,10 @@ fn apply_hidden_window(cmd: &mut Command) {
     }
 }
 
-/// Fast hidden-console GPU probe via `nvidia-smi` (<= 2s hard timeout).
-pub fn detect_nvidia_gpu() -> GpuInfo {
-    let mut cmd = Command::new("nvidia-smi");
+const NVIDIA_SMI_PROBE_TIMEOUT_SECS: u64 = 5;
+
+fn probe_nvidia_smi_binary(exe: &str) -> Option<GpuInfo> {
+    let mut cmd = Command::new(exe);
     cmd.args(["--query-gpu=name", "--format=csv,noheader"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -49,23 +50,18 @@ pub fn detect_nvidia_gpu() -> GpuInfo {
 
     let mut child = match cmd.spawn() {
         Ok(c) => c,
-        Err(_) => {
-            return GpuInfo {
-                detected: false,
-                name: None,
-            }
-        }
+        Err(_) => return None,
     };
 
-    let deadline = Instant::now() + Duration::from_secs(2);
+    let deadline = Instant::now() + Duration::from_secs(NVIDIA_SMI_PROBE_TIMEOUT_SECS);
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {
                 if !status.success() {
-                    return GpuInfo {
+                    return Some(GpuInfo {
                         detected: false,
                         name: None,
-                    };
+                    });
                 }
                 let output = child.wait_with_output().ok();
                 let gpu_name = output.and_then(|out| {
@@ -75,31 +71,58 @@ pub fn detect_nvidia_gpu() -> GpuInfo {
                         .find(|line| !line.is_empty())
                         .map(ToOwned::to_owned)
                 });
-                return GpuInfo {
+                return Some(GpuInfo {
                     detected: gpu_name.is_some(),
                     name: gpu_name,
-                };
+                });
             }
             Ok(None) => {
                 if Instant::now() >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
-                    return GpuInfo {
+                    return Some(GpuInfo {
                         detected: false,
                         name: None,
-                    };
+                    });
                 }
                 thread::sleep(Duration::from_millis(50));
             }
             Err(_) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return GpuInfo {
+                return Some(GpuInfo {
                     detected: false,
                     name: None,
-                };
+                });
             }
         }
+    }
+}
+
+/// Hidden-console GPU probe via `nvidia-smi` (PATH first, then standard Windows NVSMI paths,
+/// with a 5s timeout for cold NVIDIA Optimus laptop GPU wake-up).
+pub fn detect_nvidia_gpu() -> GpuInfo {
+    let candidates: &[&str] = if cfg!(target_os = "windows") {
+        &[
+            "nvidia-smi",
+            r"C:\Windows\System32\nvidia-smi.exe",
+            r"C:\Program Files\NVIDIA Corporation\NVSMI\nvidia-smi.exe",
+        ]
+    } else {
+        &["nvidia-smi"]
+    };
+
+    for candidate in candidates {
+        if let Some(info) = probe_nvidia_smi_binary(candidate) {
+            if info.detected {
+                return info;
+            }
+        }
+    }
+
+    GpuInfo {
+        detected: false,
+        name: None,
     }
 }
 
@@ -234,6 +257,9 @@ impl ProcessManager {
 
     pub fn start_or_restart(&mut self) -> Result<RuntimeStatus, String> {
         self.stop_all();
+        // Always re-probe GPU state on restart (never permanently cache gpu_detected = false
+        // after a cold Optimus wake-up or driver reload).
+        self.gpu = detect_nvidia_gpu();
 
         // Ensure configured Vault directory and SQLite DB parent directory exist
         let vault_path = PathBuf::from(&self.config.vault_path);

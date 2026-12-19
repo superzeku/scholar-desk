@@ -27,6 +27,7 @@ const AGENT_STEP_LABELS_VI: Record<AgentStepType, string> = {
   retrieve: "Truy xuất",
   evaluate: "Đánh giá bằng chứng",
   rewrite: "Viết lại truy vấn",
+  verify: "Kiểm chứng",
 };
 
 function formatPageRange(start: number, end: number): string {

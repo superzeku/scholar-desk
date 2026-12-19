@@ -19,3 +19,7 @@ git commit -m "chore: bootstrap ScholarDesk specs, 4-ring harness, and verify ga
 graphify-out/
 
 graphify-out/
+
+desktop-ui/node_modules/
+desktop-ui/dist/
+desktop-ui/*.tsbuildinfo

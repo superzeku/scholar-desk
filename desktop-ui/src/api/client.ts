@@ -1,0 +1,408 @@
+/**
+ * Local-LLM-aware loopback-only HTTP client for `sdesk serve`.
+ *
+ * Security & Runtime Contract:
+ * - Strictly targets loopback (`127.0.0.1`, `localhost`, `[::1]`) or relative `/api` Vite dev proxy.
+ * - Fast-fail timeout (3000ms) for `/health` and quick read queries.
+ * - Long timeout (120000ms) for `/ask` and LLM-assisted triage operations.
+ * - Supports `AbortController` cancellation for local `llama-server` (`-np 1`).
+ * - Zero fake/mock runtime data; missing backend endpoints are exposed as typed stubs.
+ */
+
+import type {
+  ApiErrorPayload,
+  AskRequest,
+  AskResponse,
+  EvalsListResponse,
+  HealthResponse,
+  LatestEvalResponse,
+  PendingBackendRouteStatus,
+  SearchRequest,
+  SearchResponse,
+  SessionDetailResponse,
+  SessionsListResponse,
+  TriageExecuteRequest,
+  TriageExecuteResponse,
+  TriagePreviewRequest,
+  TriageTopicPreviewResponse,
+} from "./types";
+
+export const DEFAULT_API_BASE = (import.meta.env.VITE_API_BASE ?? "http://127.0.0.1:8765").replace(
+  /\/+$/,
+  ""
+);
+
+export const HEALTH_TIMEOUT_MS = 3_000;
+export const FAST_READ_TIMEOUT_MS = 10_000;
+export const LLM_TIMEOUT_MS = 120_000;
+
+export class ApiClientError extends Error {
+  readonly code: string;
+  readonly status: number | null;
+  readonly userMessageVi: string;
+  readonly isAborted: boolean;
+  readonly isOffline: boolean;
+  readonly isTimeout: boolean;
+
+  constructor(params: {
+    code: string;
+    message: string;
+    userMessageVi: string;
+    status?: number | null;
+    isAborted?: boolean;
+    isOffline?: boolean;
+    isTimeout?: boolean;
+  }) {
+    super(params.message);
+    this.name = "ApiClientError";
+    this.code = params.code;
+    this.status = params.status ?? null;
+    this.userMessageVi = params.userMessageVi;
+    this.isAborted = params.isAborted ?? false;
+    this.isOffline = params.isOffline ?? false;
+    this.isTimeout = params.isTimeout ?? false;
+  }
+}
+
+export function assertLoopbackApiBase(rawBase: string): string {
+  const trimmed = rawBase.trim().replace(/\/+$/, "");
+  if (!trimmed) {
+    return DEFAULT_API_BASE;
+  }
+  // Allow relative `/api` proxy path during local Vite development.
+  if (trimmed.startsWith("/")) {
+    return trimmed;
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new ApiClientError({
+      code: "INVALID_API_BASE",
+      message: `Invalid API base URL: ${rawBase}`,
+      userMessageVi: "Địa chỉ máy chủ cục bộ không hợp lệ. Chỉ chấp nhận 127.0.0.1 hoặc localhost.",
+    });
+  }
+  const hostname = parsed.hostname.toLowerCase();
+  const isLoopback = hostname === "127.0.0.1" || hostname === "localhost" || hostname === "::1";
+  if ((parsed.protocol !== "http:" && parsed.protocol !== "https:") || !isLoopback) {
+    throw new ApiClientError({
+      code: "LOOPBACK_ONLY",
+      message: `Blocked non-loopback URL: ${rawBase}`,
+      userMessageVi:
+        "ScholarDesk chỉ hoạt động 100% ngoại tuyến trên máy cục bộ (127.0.0.1 hoặc localhost).",
+    });
+  }
+  return trimmed;
+}
+
+function mapServerErrorToVietnamese(code: string, fallback: string, status: number): string {
+  switch (code) {
+    case "SUBJECT_FILTER_REQUIRED":
+      return "Vui lòng nhập chủ đề hoặc mã môn học trước khi tìm kiếm / hỏi đáp.";
+    case "DB_NOT_INITIALIZED":
+      return "Cơ sở dữ liệu SQLite chưa được khởi tạo. Hãy chạy lệnh `sdesk init` trước.";
+    case "LOCAL_EMBEDDER_UNAVAILABLE":
+      return "Dịch vụ tạo vector (embedder) cục bộ chưa sẵn sàng. Hãy kiểm tra lại máy chủ cục bộ.";
+    case "APPROVAL_TOKEN_INVALID":
+      return "Mã xác nhận Ring-4 chưa hợp lệ hoặc chưa được máy chủ cấp phát. Thao tác bị chặn an toàn.";
+    case "VAULT_JAIL_VIOLATION":
+      return "Đường dẫn nằm ngoài thư mục Vault được phép. Hệ thống đã chặn để bảo vệ dữ liệu.";
+    case "SUBJECT_MISMATCH":
+      return "Phiên học hiện tại đang gắn với một chủ đề khác. Hãy tạo phiên mới cho chủ đề này.";
+    case "SESSION_NOT_FOUND":
+      return "Không tìm thấy phiên học được yêu cầu trong cơ sở dữ liệu.";
+    case "FILE_NOT_FOUND":
+    case "DIR_NOT_FOUND":
+      return "Không tìm thấy tệp hoặc thư mục trong Vault.";
+    case "MOVE_BLOCKED":
+      return `Thao tác di chuyển bị chặn bởi lớp bảo vệ: ${fallback}`;
+    default:
+      if (status >= 500) {
+        return `Máy chủ cục bộ gặp sự cố (HTTP ${status}): ${fallback}`;
+      }
+      return fallback || `Yêu cầu không hợp lệ (HTTP ${status}).`;
+  }
+}
+
+interface RequestOptions {
+  apiBase?: string;
+  method: "GET" | "POST";
+  path: string;
+  body?: unknown;
+  timeoutMs: number;
+  signal?: AbortSignal;
+}
+
+async function requestJson<T>(opts: RequestOptions): Promise<T> {
+  const base = assertLoopbackApiBase(opts.apiBase ?? DEFAULT_API_BASE);
+  const url = `${base}${opts.path.startsWith("/") ? opts.path : `/${opts.path}`}`;
+
+  const controller = new AbortController();
+  let timedOut = false;
+  const timer = window.setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, opts.timeoutMs);
+
+  const onExternalAbort = () => controller.abort();
+  if (opts.signal) {
+    if (opts.signal.aborted) {
+      window.clearTimeout(timer);
+      throw new ApiClientError({
+        code: "USER_ABORTED",
+        message: "Request cancelled by user.",
+        userMessageVi: "Bạn đã dừng yêu cầu đang chạy.",
+        isAborted: true,
+      });
+    }
+    opts.signal.addEventListener("abort", onExternalAbort, { once: true });
+  }
+
+  try {
+    const response = await fetch(url, {
+      method: opts.method,
+      headers: opts.body !== undefined ? { "Content-Type": "application/json" } : undefined,
+      body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
+      signal: controller.signal,
+    });
+
+    const text = await response.text();
+    let parsed: unknown = null;
+    if (text) {
+      try {
+        parsed = JSON.parse(text);
+      } catch {
+        throw new ApiClientError({
+          code: "INVALID_RESPONSE_JSON",
+          status: response.status,
+          message: `Non-JSON response from ${url} (HTTP ${response.status})`,
+          userMessageVi: `Máy chủ trả về dữ liệu không phải JSON (HTTP ${response.status}).`,
+        });
+      }
+    }
+
+    if (!response.ok) {
+      const errObj = (parsed ?? {}) as Partial<ApiErrorPayload>;
+      const code = typeof errObj.code === "string" ? errObj.code : `HTTP_${response.status}`;
+      const detail = typeof errObj.error === "string" ? errObj.error : response.statusText;
+      throw new ApiClientError({
+        code,
+        status: response.status,
+        message: `${code}: ${detail}`,
+        userMessageVi: mapServerErrorToVietnamese(code, detail, response.status),
+      });
+    }
+
+    return parsed as T;
+  } catch (err: unknown) {
+    if (err instanceof ApiClientError) {
+      throw err;
+    }
+    if (err instanceof DOMException && err.name === "AbortError") {
+      if (timedOut) {
+        throw new ApiClientError({
+          code: "REQUEST_TIMEOUT",
+          message: `Request timed out after ${opts.timeoutMs}ms`,
+          userMessageVi:
+            opts.timeoutMs >= LLM_TIMEOUT_MS
+              ? "Yêu cầu quá thời gian chờ (120 giây). Hãy kiểm tra xem `llama-server` cục bộ có đang bận hoặc chưa khởi chạy không."
+              : "Không nhận được phản hồi kịp thời từ máy chủ cục bộ `sdesk serve`.",
+          isTimeout: true,
+        });
+      }
+      throw new ApiClientError({
+        code: "USER_ABORTED",
+        message: "Request cancelled by user.",
+        userMessageVi: "Bạn đã dừng yêu cầu đang chạy.",
+        isAborted: true,
+      });
+    }
+
+    throw new ApiClientError({
+      code: "BACKEND_UNREACHABLE",
+      message: err instanceof Error ? err.message : "Network error",
+      userMessageVi:
+        "Không thể kết nối tới máy chủ cục bộ `sdesk serve` (127.0.0.1:8765). Hãy đảm bảo backend đang chạy (hoặc bật proxy `/api` khi dev nếu trình duyệt chặn CORS).",
+      isOffline: true,
+    });
+  } finally {
+    window.clearTimeout(timer);
+    if (opts.signal) {
+      opts.signal.removeEventListener("abort", onExternalAbort);
+    }
+  }
+}
+
+/* ---------- Verified Real Endpoints in `local_api.py` ---------- */
+
+export function getHealth(apiBase?: string, signal?: AbortSignal): Promise<HealthResponse> {
+  return requestJson<HealthResponse>({
+    apiBase,
+    method: "GET",
+    path: "/health",
+    timeoutMs: HEALTH_TIMEOUT_MS,
+    signal,
+  });
+}
+
+export function postSearch(
+  payload: SearchRequest,
+  apiBase?: string,
+  signal?: AbortSignal
+): Promise<SearchResponse> {
+  return requestJson<SearchResponse>({
+    apiBase,
+    method: "POST",
+    path: "/search",
+    body: payload,
+    timeoutMs: FAST_READ_TIMEOUT_MS,
+    signal,
+  });
+}
+
+export function postAsk(
+  payload: AskRequest,
+  apiBase?: string,
+  signal?: AbortSignal
+): Promise<AskResponse> {
+  return requestJson<AskResponse>({
+    apiBase,
+    method: "POST",
+    path: "/ask",
+    body: payload,
+    timeoutMs: LLM_TIMEOUT_MS,
+    signal,
+  });
+}
+
+export function getSessions(
+  params?: { limit?: number; subject?: string },
+  apiBase?: string,
+  signal?: AbortSignal
+): Promise<SessionsListResponse> {
+  const qs = new URLSearchParams();
+  if (params?.limit !== undefined) {
+    qs.set("limit", String(params.limit));
+  }
+  if (params?.subject && params.subject.trim()) {
+    qs.set("subject", params.subject.trim());
+  }
+  const suffix = qs.toString() ? `?${qs.toString()}` : "";
+  return requestJson<SessionsListResponse>({
+    apiBase,
+    method: "GET",
+    path: `/sessions${suffix}`,
+    timeoutMs: FAST_READ_TIMEOUT_MS,
+    signal,
+  });
+}
+
+export function getSessionDetail(
+  sessionId: string,
+  apiBase?: string,
+  signal?: AbortSignal
+): Promise<SessionDetailResponse> {
+  return requestJson<SessionDetailResponse>({
+    apiBase,
+    method: "GET",
+    path: `/sessions/${encodeURIComponent(sessionId)}`,
+    timeoutMs: FAST_READ_TIMEOUT_MS,
+    signal,
+  });
+}
+
+export function getEvals(
+  limit = 10,
+  apiBase?: string,
+  signal?: AbortSignal
+): Promise<EvalsListResponse> {
+  return requestJson<EvalsListResponse>({
+    apiBase,
+    method: "GET",
+    path: `/evals?limit=${encodeURIComponent(String(limit))}`,
+    timeoutMs: FAST_READ_TIMEOUT_MS,
+    signal,
+  });
+}
+
+export function getLatestEval(
+  apiBase?: string,
+  signal?: AbortSignal
+): Promise<LatestEvalResponse> {
+  return requestJson<LatestEvalResponse>({
+    apiBase,
+    method: "GET",
+    path: "/evals/latest",
+    timeoutMs: FAST_READ_TIMEOUT_MS,
+    signal,
+  });
+}
+
+export function postTriageTopicPreview(
+  payload: Omit<TriagePreviewRequest, "mode">,
+  apiBase?: string,
+  signal?: AbortSignal
+): Promise<TriageTopicPreviewResponse> {
+  return requestJson<TriageTopicPreviewResponse>({
+    apiBase,
+    method: "POST",
+    path: "/triage/preview",
+    body: { ...payload, mode: "topic" },
+    timeoutMs: payload.use_llm ? LLM_TIMEOUT_MS : FAST_READ_TIMEOUT_MS,
+    signal,
+  });
+}
+
+export function postTriageExecute(
+  payload: TriageExecuteRequest,
+  apiBase?: string,
+  signal?: AbortSignal
+): Promise<TriageExecuteResponse> {
+  return requestJson<TriageExecuteResponse>({
+    apiBase,
+    method: "POST",
+    path: "/triage/execute",
+    body: payload,
+    timeoutMs: FAST_READ_TIMEOUT_MS,
+    signal,
+  });
+}
+
+/* ---------- Clean Typed Adapter Stubs (Awaiting Stage 3/4 Backend Routes) ---------- */
+
+export function getApprovalTokenIssueStub(): PendingBackendRouteStatus {
+  return {
+    available: false,
+    missingRoute: "POST /triage/approve (cấp mã xác nhận đơn dụng Ring-4)",
+    reasonVi:
+      "Backend hiện chỉ kiểm tra `approval_token` trong `/triage/execute` nhưng chưa mở route cấp token sau khi người dùng xác nhận trên giao diện.",
+  };
+}
+
+export function getUndoRouteStub(): PendingBackendRouteStatus {
+  return {
+    available: false,
+    missingRoute: "POST /triage/undo & GET /file-ops/history",
+    reasonVi:
+      "Chức năng Hoàn tác (rollback) đã có ở CLI `sdesk undo`, đang chờ mở endpoint HTTP trong `sdesk serve` ở Giai đoạn 3.",
+  };
+}
+
+export function getReindexRouteStub(): PendingBackendRouteStatus {
+  return {
+    available: false,
+    missingRoute: "POST /index",
+    reasonVi:
+      "Chức năng Lập chỉ mục lại tài liệu đã có ở CLI `sdesk index`, đang chờ mở endpoint HTTP trong `sdesk serve` ở Giai đoạn 3.",
+  };
+}
+
+export function getLocalLlmHealthStub(): PendingBackendRouteStatus {
+  return {
+    available: false,
+    missingRoute: "GET /health (bổ sung llm_ready, llm_url, paths) hoặc Tauri Sidecar Giai đoạn 4",
+    reasonVi:
+      "Route `/health` hiện trả về trạng thái SQLite, LanceDB và Vault; kiểm tra trực tiếp `llama-server` và tự động tải mô hình Qwen GGUF sẽ được nối ở Giai đoạn 3/4.",
+  };
+}

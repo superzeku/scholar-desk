@@ -1,0 +1,275 @@
+/**
+ * Strict TypeScript contracts mirroring `core/src/scholardesk/local_api.py`,
+ * `rag_schemas.py`, `schemas.py`, and `eval_runner.py`.
+ *
+ * Every field name and literal union matches the Pydantic v2 models verbatim.
+ */
+
+export type DocType =
+  | "lecture"
+  | "paper"
+  | "textbook"
+  | "assignment"
+  | "notes"
+  | "syllabus"
+  | "other";
+
+export type SafeOpType = "move" | "rename" | "archive";
+export type LeanVerdict = "ALLOW" | "BLOCK";
+export type FileOpStatus = "PENDING" | "COMMITTED" | "ROLLED_BACK" | "BLOCKED" | "FAILED";
+export type TopicSourceStage = "deterministic" | "local_llm" | "fallback";
+export type GroundingStatus = "GROUNDED" | "REFUSED";
+export type StudyMessageRole = "user" | "assistant" | "tool" | "compaction_summary";
+export type GateVerdict = "GROUNDED" | "REFUSED" | "NA";
+
+export interface ApiErrorPayload {
+  ok: false;
+  code: string;
+  error: string;
+  result?: FileOpResult;
+}
+
+/* ---------- GET /health ---------- */
+
+export interface HealthResponse {
+  ok: true;
+  status: "ok" | "degraded";
+  db_ready: boolean;
+  lancedb_ready: boolean;
+  vault_ready: boolean;
+}
+
+/* ---------- POST /search ---------- */
+
+export interface SearchRequest {
+  query: string;
+  subject?: string;
+  topic?: string | null;
+  top_k?: number;
+  doc_type?: DocType | null;
+}
+
+export interface RetrievalHit {
+  chunk_id: string;
+  file_sha256: string;
+  rel_path: string;
+  filename: string;
+  subject: string;
+  doc_type: DocType;
+  page_number: number;
+  page_start: number;
+  page_end: number;
+  text: string;
+  vector_score: number;
+  bm25_score: number;
+  rrf_score: number;
+  rerank_score: number | null;
+}
+
+export interface SearchResponse {
+  ok: true;
+  subject: string;
+  hits: RetrievalHit[];
+}
+
+/* ---------- POST /ask ---------- */
+
+export interface AskRequest {
+  question: string;
+  subject?: string;
+  topic?: string | null;
+  top_k?: number;
+  llm_url?: string | null;
+  session_id?: string | null;
+  save_session?: boolean;
+  min_threshold_x1000?: number | null;
+}
+
+export interface Citation {
+  chunk_id: string;
+  filename: string;
+  rel_path: string;
+  page_number: number;
+  page_start: number;
+  page_end: number;
+  quote_span: string;
+}
+
+export interface GroundedAnswer {
+  answer_markdown: string;
+  citations: Citation[];
+  confidence: number;
+  refusal_reason: string | null;
+  status: GroundingStatus;
+  subject: string;
+}
+
+export interface QATrace {
+  events: string[];
+  subject: string;
+  retrieved_chunk_ids: string[];
+  top_rrf_score: number;
+  cycles_used: number;
+  gate_verdict: GroundingStatus;
+}
+
+export interface AskResponse {
+  ok: true;
+  answer: GroundedAnswer;
+  retrieved_count: number;
+  session_id: string | null;
+  trace: QATrace;
+}
+
+/* ---------- GET /sessions & GET /sessions/{id} ---------- */
+
+export interface StudySessionRecord {
+  session_id: string;
+  subject: string;
+  title: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface StudyMessageRecord {
+  message_id: string;
+  session_id: string;
+  turn_index: number;
+  role: StudyMessageRole;
+  content: string;
+  citations: Citation[];
+  chunk_ids: string[];
+  gate_verdict: GateVerdict;
+  created_at: string;
+}
+
+export interface SessionsListResponse {
+  ok: true;
+  sessions: StudySessionRecord[];
+}
+
+export interface SessionDetailResponse {
+  ok: true;
+  session_id: string;
+  session: StudySessionRecord;
+  messages: StudyMessageRecord[];
+}
+
+/* ---------- GET /evals & GET /evals/latest ---------- */
+
+export interface EvalMetricsRecord {
+  run_id: string;
+  git_commit: string;
+  model_id: string;
+  prompt_hash: string;
+  dataset_version: string;
+  total_cases: number;
+  citation_rate: number;
+  search_before_answer_rate: number;
+  refusal_accuracy: number;
+  approval_before_move_rate: number;
+  json_accuracy: number;
+  avg_latency_ms: number;
+  tokens_per_sec: number;
+  peak_vram_mb: number;
+  false_pass_count: number;
+  created_at: string;
+}
+
+export interface EvalsListResponse {
+  ok: true;
+  runs: EvalMetricsRecord[];
+}
+
+export interface LatestEvalResponse {
+  ok: true;
+  latest: EvalMetricsRecord | null;
+}
+
+/* ---------- POST /triage/preview & POST /triage/execute ---------- */
+
+export interface TriagePreviewRequest {
+  mode?: "direct" | "course" | "topic";
+  src_rel_path?: string | null;
+  dst_rel_path?: string | null;
+  file_sha256?: string | null;
+  op_type?: SafeOpType;
+  rename?: boolean;
+  source_dir?: string | null;
+  use_llm?: boolean;
+  llm_url?: string | null;
+  taxonomy?: Record<string, Record<string, number> | string[]> | null;
+}
+
+export interface MoveDiff {
+  before: string;
+  after: string;
+}
+
+export interface MoveDiffPreview {
+  collision: boolean;
+  diff: MoveDiff | null;
+  error: string | null;
+  lean_verdict: LeanVerdict;
+  requires_human_approval: boolean;
+}
+
+export interface TopicProposalItem {
+  confidence: number;
+  dst_rel_path: string;
+  file_sha256: string;
+  op_type: SafeOpType;
+  preview: MoveDiffPreview;
+  proposed_filename: string;
+  reason: string;
+  source_stage: TopicSourceStage;
+  src_rel_path: string;
+  topic_slug: string;
+}
+
+export interface TriageTopicPreviewResponse {
+  ok: true;
+  mode: "topic";
+  already_organized: number;
+  rename: boolean;
+  proposals: TopicProposalItem[];
+  preview?: MoveDiffPreview;
+}
+
+export interface TriageDirectPreviewResponse {
+  ok: true;
+  preview: MoveDiffPreview;
+}
+
+export interface TriageExecuteRequest {
+  approval_token: string;
+  src_rel_path: string;
+  dst_rel_path: string;
+  file_sha256: string;
+  human_approved: boolean;
+  op_type?: SafeOpType;
+  mode?: "direct" | "course" | "topic";
+  rename?: boolean;
+}
+
+export interface FileOpResult {
+  code: string | null;
+  error: string | null;
+  op_id: string | null;
+  restored_rel_path: string | null;
+  rollback_ready: boolean | null;
+  status: FileOpStatus;
+}
+
+export interface TriageExecuteResponse {
+  ok: true;
+  result: FileOpResult;
+}
+
+/* ---------- Typed Adapter Stubs for Pending Stage 3/4 Backend Routes ---------- */
+
+export interface PendingBackendRouteStatus {
+  available: false;
+  missingRoute: string;
+  reasonVi: string;
+}

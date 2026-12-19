@@ -14,7 +14,6 @@ import json
 import math
 import re
 import subprocess
-import sys
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, Protocol
@@ -31,6 +30,7 @@ from scholardesk.rag_schemas import (
     RetrievalHit,
 )
 from scholardesk.retrieval import DEFAULT_EMBEDDING_DIM, _l2_normalize, tokenize_text
+from scholardesk.safety_gate import resolve_kernel_binary
 
 DEFAULT_GROUNDING_THRESHOLD_X1000 = 650
 DEFAULT_GROUNDING_TIMEOUT_SECONDS = 5.0
@@ -70,9 +70,7 @@ class Reranker(Protocol):
 
 def default_grounding_kernel_path() -> Path:
     """Return the expected compiled Lean 4 GroundingKernel executable path."""
-    repo_root = Path(__file__).resolve().parents[3]
-    binary_name = "grounding_kernel.exe" if sys.platform == "win32" else "grounding_kernel"
-    return repo_root / "formal-spec" / ".lake" / "build" / "bin" / binary_name
+    return resolve_kernel_binary("grounding_kernel")
 
 
 def score_to_x1000(score: float) -> int:

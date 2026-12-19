@@ -9,6 +9,7 @@ Binding contracts:
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -21,11 +22,42 @@ from scholardesk.vault import VaultJail, VaultJailViolation
 DEFAULT_KERNEL_TIMEOUT_SECONDS = 5.0
 
 
+KERNEL_BIN_DIR_ENV = "SCHOLARDESK_BIN_DIR"
+
+
+def resolve_kernel_binary(binary_stem: str) -> Path:
+    """Resolve a compiled Lean 4 kernel binary across env, frozen bundle, and dev paths.
+
+    Resolution order:
+    1. ``SCHOLARDESK_BIN_DIR`` environment variable (if set and non-empty).
+    2. Sibling ``bin/`` directory when running as a frozen PyInstaller bundle
+       (``<exe_dir>/bin/<binary>``, falling back to ``<exe_dir.parent>/bin/<binary>``
+       for ``backend-bundle/sdesk-server/sdesk-server.exe`` + ``backend-bundle/bin/``).
+    3. Repository dev path: ``formal-spec/.lake/build/bin/<binary>``.
+    """
+    binary_name = f"{binary_stem}.exe" if sys.platform == "win32" else binary_stem
+
+    env_dir = os.environ.get(KERNEL_BIN_DIR_ENV, "").strip()
+    if env_dir:
+        return Path(env_dir).expanduser().resolve() / binary_name
+
+    if getattr(sys, "frozen", False):
+        exe_dir = Path(sys.executable).resolve().parent
+        direct_bin = exe_dir / "bin" / binary_name
+        if direct_bin.is_file():
+            return direct_bin
+        sibling_bundle_bin = exe_dir.parent / "bin" / binary_name
+        if sibling_bundle_bin.is_file():
+            return sibling_bundle_bin
+        return direct_bin
+
+    repo_root = Path(__file__).resolve().parents[3]
+    return repo_root / "formal-spec" / ".lake" / "build" / "bin" / binary_name
+
+
 def default_kernel_path() -> Path:
     """Return the expected compiled Lean 4 FileSafetyKernel executable path."""
-    repo_root = Path(__file__).resolve().parents[3]
-    binary_name = "file_safety_kernel.exe" if sys.platform == "win32" else "file_safety_kernel"
-    return repo_root / "formal-spec" / ".lake" / "build" / "bin" / binary_name
+    return resolve_kernel_binary("file_safety_kernel")
 
 
 class BlockMutation(RuntimeError):

@@ -23,3 +23,8 @@ graphify-out/
 desktop-ui/node_modules/
 desktop-ui/dist/
 desktop-ui/*.tsbuildinfo
+
+# PyInstaller & Stage 3 backend bundle artifacts (never commit .exe/.dll)
+dist/
+build/
+packaging/build/

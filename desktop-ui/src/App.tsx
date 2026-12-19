@@ -121,7 +121,7 @@ export function App() {
   return (
     <div className="app-shell">
       <aside className="sidebar" aria-label="Điều hướng chính">
-        <div>
+        <div className="sidebar-top">
           <div className="brand">
             <div className="brand-title">
               <span className="brand-mark">S</span>

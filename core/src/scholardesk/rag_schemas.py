@@ -24,6 +24,8 @@ IngestionFileStatus = Literal[
 GroundingStatus = Literal["GROUNDED", "REFUSED"]
 StudyMessageRole = Literal["user", "assistant", "tool", "compaction_summary"]
 GateVerdict = Literal["GROUNDED", "REFUSED", "NA"]
+AgentStepType = Literal["route", "decompose", "retrieve", "evaluate", "rewrite"]
+AgentMode = Literal["fast", "agentic"]
 
 
 class DocumentChunk(StrictSchema):
@@ -153,6 +155,25 @@ class GroundedAnswer(StrictSchema):
             if self.refusal_reason is not None:
                 raise ValueError("refusal_reason must be None when status is 'GROUNDED'.")
         return self
+
+
+class AgentStepTrace(StrictSchema):
+    """Single bounded step executed by the Agentic RAG retrieval orchestrator."""
+
+    step_type: AgentStepType
+    queries: list[str] = Field(default_factory=list)
+    chunks_found: int = Field(default=0, ge=0)
+    note: str = ""
+    elapsed_ms: int = Field(default=0, ge=0)
+
+
+class AgentTrace(StrictSchema):
+    """Structured execution trace for Stage 5 Bounded Agentic RAG."""
+
+    mode: AgentMode
+    iterations: int = Field(ge=1, le=2)
+    rewritten: bool = False
+    steps: list[AgentStepTrace] = Field(default_factory=list)
 
 
 class QATrace(StrictSchema):

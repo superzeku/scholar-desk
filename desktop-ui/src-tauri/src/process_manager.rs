@@ -291,7 +291,10 @@ impl ProcessManager {
                 ]);
 
                 if self.gpu.detected {
-                    cmd.args(["-ngl", "99", "-np", "1", "-c", "8192", "-fa", "-ctk", "q8_0", "-ctv", "q8_0"]);
+                    cmd.args([
+                        "-ngl", "99", "-np", "1", "-c", "8192", "-fa", "on", "-ctk", "q8_0",
+                        "-ctv", "q8_0",
+                    ]);
                 } else {
                     cmd.args(["-ngl", "0", "-np", "1", "-c", "4096"]);
                 }

@@ -253,6 +253,64 @@ export function getHealth(apiBase?: string, signal?: AbortSignal): Promise<Healt
   });
 }
 
+function sleepMs(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve) => {
+    if (signal?.aborted) {
+      resolve();
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      window.clearTimeout(timer);
+      resolve();
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+/**
+ * Poll `GET /health` with short backoff up to `maxWaitMs` (default 8s) so
+ * freshly restarted `sdesk-server.exe` / `llama-server.exe` processes can finish booting
+ * without flashing a false-positive connection error.
+ */
+export async function pollHealthUntilReady(
+  apiBase?: string,
+  options?: { maxWaitMs?: number; signal?: AbortSignal }
+): Promise<HealthResponse> {
+  const maxWaitMs = options?.maxWaitMs ?? 8_000;
+  const signal = options?.signal;
+  const deadline = Date.now() + maxWaitMs;
+  const backoffStepsMs = [400, 600, 800, 1_000, 1_200];
+  let attempt = 0;
+  let lastError: unknown = null;
+
+  while (true) {
+    if (signal?.aborted) {
+      throw new ApiClientError({
+        code: "REQUEST_ABORTED",
+        message: "Health polling aborted",
+        userMessageVi: "Đã hủy kiểm tra dịch vụ nền.",
+        isAborted: true,
+      });
+    }
+    try {
+      return await getHealth(apiBase, signal);
+    } catch (err: unknown) {
+      lastError = err;
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) {
+        throw lastError;
+      }
+      const delay = backoffStepsMs[Math.min(attempt, backoffStepsMs.length - 1)] ?? 1_200;
+      attempt += 1;
+      await sleepMs(Math.min(delay, remaining), signal);
+    }
+  }
+}
+
 export function postSearch(
   payload: SearchRequest,
   apiBase?: string,

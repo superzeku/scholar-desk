@@ -93,6 +93,7 @@ class AskRequest(StrictSchema):
     session_id: str | None = None
     save_session: bool = False
     min_threshold_x1000: int | None = Field(default=None, ge=0, le=1000)
+    agentic: bool = True
 
 
 class IndexRequest(StrictSchema):
@@ -999,6 +1000,7 @@ class _LocalAPIHandler(BaseHTTPRequestHandler):
                 subject=cleaned_subject,
                 top_k=req.top_k,
                 history=history,
+                agentic=req.agentic,
             )
         except SubjectFilterRequiredError as exc:
             self._send_error_json(400, exc.code, str(exc))
@@ -1027,6 +1029,11 @@ class _LocalAPIHandler(BaseHTTPRequestHandler):
         self._send_json(
             200,
             {
+                "agent_trace": (
+                    qa_result.agent_trace.model_dump()
+                    if qa_result.agent_trace is not None
+                    else None
+                ),
                 "answer": qa_result.answer.model_dump(),
                 "ok": True,
                 "retrieved_count": len(qa_result.retrieved_hits),

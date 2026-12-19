@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
-import { ApiClientError, getHealth } from "../api/client";
+import { ApiClientError, getHealth, pollHealthUntilReady } from "../api/client";
 import {
   cancelModelDownload,
   downloadQwenModel,
@@ -148,17 +148,31 @@ export function OnboardingView({
     }
     const target = overrideSettings ?? draft;
     setRestarting(true);
+    setHealthError(null);
     setServiceError(null);
-    setServiceNotice(null);
+    setServiceNotice("Đang khởi động dịch vụ nền...");
     try {
       onUpdateSettings(target);
       const status = await startOrRestartServices(toTauriConfig(target));
       setRuntimeStatus(status);
-      setServiceNotice("Đã khởi động lại dịch vụ nền thành công.");
-      window.setTimeout(() => {
-        void runHealthCheck(status.api_base_url || target.apiBase);
-      }, 800);
+      const targetApiBase = status.api_base_url || target.apiBase;
+      try {
+        const res = await pollHealthUntilReady(targetApiBase, { maxWaitMs: 8_000 });
+        setHealth(res);
+        setHealthError(null);
+        await refreshRuntimeStatus();
+        setServiceNotice("Đã khởi động lại dịch vụ nền thành công.");
+      } catch (pollErr: unknown) {
+        setHealth(null);
+        setServiceNotice(null);
+        if (pollErr instanceof ApiClientError) {
+          setHealthError(pollErr.userMessageVi);
+        } else {
+          setHealthError("Dịch vụ nền vẫn chưa phản hồi sau khi khởi động lại. Hãy nhấn Kiểm tra lại.");
+        }
+      }
     } catch (err: unknown) {
+      setServiceNotice(null);
       setServiceError(
         err instanceof Error ? err.message : "Không thể khởi động lại dịch vụ nền."
       );
@@ -357,9 +371,11 @@ export function OnboardingView({
               </div>
             </div>
 
-            {serviceNotice && <div className="notice notice-ok">{serviceNotice}</div>}
+            {serviceNotice && (
+              <div className={restarting ? "notice" : "notice notice-ok"}>{serviceNotice}</div>
+            )}
             {serviceError && <div className="notice notice-error">{serviceError}</div>}
-            {healthError && <div className="notice notice-error">{healthError}</div>}
+            {!restarting && healthError && <div className="notice notice-error">{healthError}</div>}
 
             {health && (
               <>
@@ -538,7 +554,9 @@ export function OnboardingView({
                 )}
 
                 {downloadError && <div className="notice notice-error">{downloadError}</div>}
-                {serviceNotice && <div className="notice notice-ok">{serviceNotice}</div>}
+                {serviceNotice && (
+                  <div className={restarting ? "notice" : "notice notice-ok"}>{serviceNotice}</div>
+                )}
                 {serviceError && <div className="notice notice-error">{serviceError}</div>}
               </div>
             )}

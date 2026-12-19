@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { ApiClientError, getTopics, postAsk } from "../api/client";
-import type { AskResponse } from "../api/types";
+import type { AgentStepType, AskResponse } from "../api/types";
 import { GroundingBadge } from "../components/Badge";
 import { StopCircleIcon } from "../components/Icons";
 import { SafeMarkdown } from "../components/SafeMarkdown";
@@ -20,6 +20,14 @@ interface AskViewProps {
 }
 
 const ALL_TOPICS_VALUE = "all";
+
+const AGENT_STEP_LABELS_VI: Record<AgentStepType, string> = {
+  route: "Phân luồng",
+  decompose: "Phân tách truy vấn",
+  retrieve: "Truy xuất",
+  evaluate: "Đánh giá bằng chứng",
+  rewrite: "Viết lại truy vấn",
+};
 
 function formatPageRange(start: number, end: number): string {
   return start === end ? `Trang ${start}` : `Trang ${start}–${end}`;
@@ -292,6 +300,49 @@ export function AskView({ apiBase, llmUrl }: AskViewProps) {
             </div>
 
             {turn.error && <div className="notice notice-error">{turn.error}</div>}
+
+            {turn.response?.agent_trace && (
+              <details className="agent-trace">
+                <summary className="agent-trace-summary">
+                  <span>
+                    Quá trình truy xuất ·{" "}
+                    {turn.response.agent_trace.mode === "agentic" ? "Agentic" : "Nhanh"} ·{" "}
+                    {turn.response.agent_trace.steps.length} bước
+                    {turn.response.agent_trace.rewritten ? " · Đã thử lại" : ""}
+                  </span>
+                  <span className="mono card-muted">
+                    {turn.response.agent_trace.iterations} vòng
+                  </span>
+                </summary>
+                <div className="agent-trace-steps">
+                  {turn.response.agent_trace.steps.map((step, idx) => (
+                    <div key={`${turn.id}-step-${idx}`} className="agent-trace-step">
+                      <div className="agent-trace-step-head">
+                        <span className="agent-trace-step-label">
+                          {idx + 1}. {AGENT_STEP_LABELS_VI[step.step_type]}
+                        </span>
+                        <span className="agent-trace-step-meta mono">
+                          {step.step_type === "retrieve" || step.step_type === "evaluate"
+                            ? `${step.chunks_found} đoạn · `
+                            : ""}
+                          {step.elapsed_ms} ms
+                        </span>
+                      </div>
+                      {step.note && <div className="agent-trace-note">{step.note}</div>}
+                      {step.queries.length > 0 && (
+                        <div className="agent-trace-queries">
+                          {step.queries.map((q, qIdx) => (
+                            <code key={`${turn.id}-q-${idx}-${qIdx}`} className="agent-trace-query">
+                              {q}
+                            </code>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              </details>
+            )}
 
             {answer && (
               <>

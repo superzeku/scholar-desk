@@ -114,6 +114,7 @@ export interface AskRequest {
   session_id?: string | null;
   save_session?: boolean;
   min_threshold_x1000?: number | null;
+  agentic?: boolean;
 }
 
 export interface Citation {
@@ -144,12 +145,31 @@ export interface QATrace {
   gate_verdict: GroundingStatus;
 }
 
+export type AgentStepType = "route" | "decompose" | "retrieve" | "evaluate" | "rewrite";
+export type AgentMode = "fast" | "agentic";
+
+export interface AgentStepTrace {
+  step_type: AgentStepType;
+  queries: string[];
+  chunks_found: number;
+  note: string;
+  elapsed_ms: number;
+}
+
+export interface AgentTrace {
+  mode: AgentMode;
+  iterations: number;
+  rewritten: boolean;
+  steps: AgentStepTrace[];
+}
+
 export interface AskResponse {
   ok: true;
   answer: GroundedAnswer;
   retrieved_count: number;
   session_id: string | null;
   trace: QATrace;
+  agent_trace?: AgentTrace | null;
 }
 
 /* ---------- GET /sessions & GET /sessions/{id} ---------- */

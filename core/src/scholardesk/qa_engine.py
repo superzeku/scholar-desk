@@ -17,6 +17,7 @@ from typing import Protocol
 
 from pydantic import Field, ValidationError
 
+from scholardesk.agentic_rag import BoundedAgenticRetriever
 from scholardesk.llm_runtime import (
     DEFAULT_HOST,
     DEFAULT_PORT,
@@ -30,7 +31,7 @@ from scholardesk.qa_system_prompt import (
     QA_SYSTEM_PROMPT,
     build_qa_user_prompt,
 )
-from scholardesk.rag_schemas import Citation, GroundedAnswer, QATrace, RetrievalHit
+from scholardesk.rag_schemas import AgentTrace, Citation, GroundedAnswer, QATrace, RetrievalHit
 from scholardesk.retrieval import SubjectFilterRequiredError
 from scholardesk.schemas import StrictSchema
 
@@ -66,6 +67,7 @@ class QAResult(StrictSchema):
     trace: QATrace
     retrieved_hits: list[RetrievalHit] = Field(default_factory=list)
     validation_errors: list[str] = Field(default_factory=list)
+    agent_trace: AgentTrace | None = None
 
 
 def _validate_non_empty_subject(subject: str) -> str:
@@ -356,6 +358,7 @@ class GroundedQAEngine:
         subject: str,
         top_k: int | None = None,
         history: Sequence[tuple[str, str]] | None = None,
+        agentic: bool = False,
     ) -> QAResult:
         """Execute search-before-answer grounded Q&A; fail closed to REFUSED on any gate failure."""
         # Ring-1 Containment re-check before any retrieval or network I/O.
@@ -369,13 +372,29 @@ class GroundedQAEngine:
 
         events: list[str] = []
         validation_errors: list[str] = []
+        agent_trace: AgentTrace | None = None
 
-        # 1. Mandatory Search-Before-Answer (structurally precedes any LLM call).
-        hits = self.retriever.search(question, subject=cleaned_subject, top_k=effective_top_k)
+        # 1. Mandatory Search-Before-Answer (structurally precedes any synthesis LLM call).
+        if agentic:
+            orchestrator = BoundedAgenticRetriever(
+                retriever=self.retriever,
+                client=self.client,
+                min_rrf_score=self.gate.min_score_threshold,
+            )
+            agentic_result = orchestrator.retrieve(
+                question,
+                subject=cleaned_subject,
+                top_k=effective_top_k,
+            )
+            hits = agentic_result.hits
+            agent_trace = agentic_result.agent_trace
+        else:
+            hits = self.retriever.search(question, subject=cleaned_subject, top_k=effective_top_k)
+
         events.append("hybrid_search")
         retrieved_chunk_ids = [hit.chunk_id for hit in hits]
 
-        # 2. Pre-LLM Deterministic Short-Circuit (0 LLM calls if retrieval is empty/weak).
+        # 2. Pre-LLM Deterministic Short-Circuit (0 synthesis LLM calls if retrieval is empty/weak).
         retrieval_ok, top_score, retrieval_reason = self.gate.check_retrieval(hits)
         if not retrieval_ok:
             events.append("grounding_gate")
@@ -396,6 +415,7 @@ class GroundedQAEngine:
                 trace=trace,
                 retrieved_hits=list(hits),
                 validation_errors=validation_errors,
+                agent_trace=agent_trace,
             )
 
         # 3. Bounded Loop (max 3 cycles) with GBNF + Pydantic v2 + deterministic citation verifier.
@@ -435,6 +455,7 @@ class GroundedQAEngine:
                     trace=trace,
                     retrieved_hits=list(hits),
                     validation_errors=validation_errors,
+                    agent_trace=agent_trace,
                 )
 
             verified_answer, error = self.gate.verify_answer(
@@ -457,6 +478,7 @@ class GroundedQAEngine:
                     trace=trace,
                     retrieved_hits=list(hits),
                     validation_errors=validation_errors,
+                    agent_trace=agent_trace,
                 )
 
             if error is not None:
@@ -483,4 +505,5 @@ class GroundedQAEngine:
             trace=trace,
             retrieved_hits=list(hits),
             validation_errors=validation_errors,
+            agent_trace=agent_trace,
         )

@@ -6,6 +6,7 @@ import {
   getLatestEval,
   getSessionDetail,
   getSessions,
+  pollHealthUntilReady,
   postIndex,
   postTriageUndo,
 } from "../api/client";
@@ -215,17 +216,31 @@ export function SystemView({
     }
     const target = override ?? draft;
     setRestarting(true);
+    setHealthError(null);
     setIndexError(null);
-    setIndexNotice(null);
+    setIndexNotice("Đang khởi động dịch vụ nền...");
     try {
       onUpdateSettings(target);
       const status = await startOrRestartServices(toTauriConfig(target));
       setRuntimeStatus(status);
-      setIndexNotice("Đã khởi động lại dịch vụ nền (sdesk-server & llama-server).");
-      window.setTimeout(() => {
-        void refreshSystem();
-      }, 900);
+      const targetApiBase = status.api_base_url || target.apiBase;
+      try {
+        const h = await pollHealthUntilReady(targetApiBase, { maxWaitMs: 8_000 });
+        setHealth(h);
+        setHealthError(null);
+        await refreshSystem();
+        setIndexNotice("Đã khởi động lại dịch vụ nền (sdesk-server & llama-server).");
+      } catch (pollErr: unknown) {
+        setHealth(null);
+        setIndexNotice(null);
+        if (pollErr instanceof ApiClientError) {
+          setHealthError(pollErr.userMessageVi);
+        } else {
+          setHealthError("Dịch vụ nền vẫn chưa phản hồi sau khi khởi động lại. Hãy nhấn Làm mới.");
+        }
+      }
     } catch (err: unknown) {
+      setIndexNotice(null);
       setIndexError(
         err instanceof Error ? err.message : "Không thể khởi động lại dịch vụ nền."
       );
@@ -349,9 +364,11 @@ export function SystemView({
           </div>
         </div>
 
-        {healthError && <div className="notice notice-error">{healthError}</div>}
+        {!restarting && healthError && <div className="notice notice-error">{healthError}</div>}
         {indexError && <div className="notice notice-error">{indexError}</div>}
-        {indexNotice && <div className="notice notice-ok">{indexNotice}</div>}
+        {indexNotice && (
+          <div className={restarting ? "notice" : "notice notice-ok"}>{indexNotice}</div>
+        )}
 
         <div className="kv-grid">
           <div className="kv-item">

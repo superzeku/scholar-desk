@@ -62,13 +62,20 @@ jobs:
           $elanBin = Join-Path $env:USERPROFILE ".elan\bin"
           $toolchain = if (Test-Path "formal-spec/lean-toolchain") { (Get-Content "formal-spec/lean-toolchain" -Raw).Trim() } else { "leanprover/lean4:v4.37.1" }
           if (-not (Test-Path (Join-Path $elanBin "elan.exe"))) {
-            $scriptPath = Join-Path $env:TEMP "elan-init.ps1"
-            Invoke-WebRequest -Uri "https://raw.githubusercontent.com/leanprover/elan/master/elan-init.ps1" -OutFile $scriptPath
-            & $scriptPath -y --default-toolchain $toolchain
+            $zipPath = Join-Path $env:TEMP "elan-init.zip"
+            $extractDir = Join-Path $env:TEMP "elan-init"
+            Invoke-WebRequest -Uri "https://github.com/leanprover/elan/releases/latest/download/elan-x86_64-pc-windows-msvc.zip" -OutFile $zipPath
+            Expand-Archive -Path $zipPath -DestinationPath $extractDir -Force
+            & "$env:TEMP\elan-init\elan-init.exe" -y --default-toolchain $toolchain
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           } else {
             & (Join-Path $elanBin "elan.exe") default $toolchain
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
           Add-Content -Path $env:GITHUB_PATH -Value $elanBin
+          $env:PATH = "$elanBin;$env:PATH"
+          lake --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Install Python core, dev, and PyInstaller dependencies
         shell: pwsh

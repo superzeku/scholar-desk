@@ -99,6 +99,9 @@ class MutationGate:
             return _block("KERNEL_BINARY_NOT_FOUND")
 
         raw_stdin = json.dumps(validated.model_dump(), sort_keys=True)
+        run_kwargs: dict[str, object] = {}
+        if sys.platform == "win32":
+            run_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         try:
             proc = subprocess.run(
                 [str(self.kernel_path)],
@@ -107,6 +110,7 @@ class MutationGate:
                 capture_output=True,
                 timeout=self.timeout_seconds,
                 check=False,
+                **run_kwargs,  # type: ignore[arg-type]
             )
         except subprocess.TimeoutExpired:
             return _block("KERNEL_TIMEOUT")

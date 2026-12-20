@@ -3,6 +3,7 @@ import {
   ApiClientError,
   getFileOpsHistory,
   getHealth,
+  getIndexStatus,
   getLatestEval,
   getSessionDetail,
   getSessions,
@@ -41,12 +42,14 @@ interface SystemViewProps {
   settings: LocalSettings;
   onUpdateSettings: (next: LocalSettings) => void;
   onReopenOnboarding: () => void;
+  onVaultChanged?: () => void;
 }
 
 export function SystemView({
   settings,
   onUpdateSettings,
   onReopenOnboarding,
+  onVaultChanged,
 }: SystemViewProps) {
   const tauriMode = isTauriRuntime();
   const [draft, setDraft] = useState<LocalSettings>(settings);
@@ -142,14 +145,35 @@ export function SystemView({
       return;
     }
     setIndexing(true);
-    setIndexNotice(null);
+    setIndexNotice("Đang khởi chạy lập chỉ mục Vault ở chế độ nền...");
     setIndexError(null);
     try {
-      const res = await postIndex({}, settings.apiBase);
-      setIndexNotice(
-        `Đã lập chỉ mục xong: ${res.indexed_count} mới, ${res.reindexed_count} cập nhật, ${res.skipped_count} không đổi (${res.total_chunks} đoạn trong LanceDB).`
-      );
-      await refreshSystem();
+      await postIndex({ async_mode: true }, settings.apiBase);
+      while (true) {
+        const st = await getIndexStatus(settings.apiBase);
+        if (!st.running && st.status !== "running") {
+          const elapsedPart = ` · ${(st.elapsed_ms / 1000).toFixed(2)}s`;
+          if (st.status === "error") {
+            setIndexNotice(null);
+            setIndexError(st.error ? `Lập chỉ mục thất bại: ${st.error}` : "Không thể lập chỉ mục lại Vault.");
+          } else if (st.status === "cancelled") {
+            setIndexNotice(
+              `Đã dừng lập chỉ mục (${st.processed_files}/${st.total_files} tệp · tổng ${st.total_chunks} đoạn${elapsedPart}).`
+            );
+          } else {
+            setIndexNotice(
+              `Đã lập chỉ mục xong: ${st.indexed_files} mới, ${st.reindexed_files} cập nhật, ${st.skipped_files} không đổi (${st.total_chunks} đoạn trong LanceDB${elapsedPart}).`
+            );
+          }
+          onVaultChanged?.();
+          await refreshSystem();
+          break;
+        }
+        setIndexNotice(
+          `Đang lập chỉ mục: ${st.processed_files} / ${st.total_files} tệp · ${st.files_per_sec.toFixed(1)} tệp/giây...`
+        );
+        await new Promise((resolve) => window.setTimeout(resolve, 1200));
+      }
     } catch (err: unknown) {
       if (err instanceof ApiClientError) {
         setIndexError(err.userMessageVi);
@@ -206,6 +230,8 @@ export function SystemView({
     vault_path: s.vaultPath,
     db_path: s.dbPath,
     model_path: s.modelPath,
+    inbox_path: s.inboxPath,
+    allow_web_fetch: s.allowWebFetch,
     api_port: extractLoopbackPort(s.apiBase, 8765),
     llm_port: extractLoopbackPort(s.llmUrl, 8080),
   });
@@ -228,6 +254,7 @@ export function SystemView({
         const h = await pollHealthUntilReady(targetApiBase, { maxWaitMs: 8_000 });
         setHealth(h);
         setHealthError(null);
+        onVaultChanged?.();
         await refreshSystem();
         setIndexNotice("Đã khởi động lại dịch vụ nền (sdesk-server & llama-server).");
       } catch (pollErr: unknown) {
@@ -306,9 +333,18 @@ export function SystemView({
 
   const handleSaveSettings = (e: React.FormEvent) => {
     e.preventDefault();
+    const needsRestart =
+      tauriMode &&
+      (draft.allowWebFetch !== settings.allowWebFetch ||
+        draft.vaultPath !== settings.vaultPath ||
+        draft.dbPath !== settings.dbPath ||
+        draft.inboxPath !== settings.inboxPath);
     onUpdateSettings(draft);
     setSavedNotice(true);
     window.setTimeout(() => setSavedNotice(false), 2500);
+    if (needsRestart) {
+      void handleRestartServices(draft);
+    }
   };
 
   return (
@@ -441,6 +477,19 @@ export function SystemView({
             <div>
               <strong>LLM Endpoint:</strong> {health.llm_url}
             </div>
+            {health.inbox_dir && (
+              <div>
+                <strong>Inbox đang dùng:</strong> {health.inbox_dir}
+              </div>
+            )}
+            <div>
+              <strong>Chỉ mục Vault:</strong> {health.document_count ?? 0} tài liệu ·{" "}
+              {health.chunk_count ?? 0} đoạn (chunks)
+            </div>
+            <div>
+              <strong>Tra cứu Web 1 chiều:</strong>{" "}
+              {health.web_fetch_enabled ? "Đang bật (tối đa 5 lượt/phiên · GET-only)" : "Đã tắt (100% Ngoại tuyến)"}
+            </div>
           </div>
         )}
       </div>
@@ -569,7 +618,22 @@ export function SystemView({
 
             {downloadProgress && (
               <div className="field-stack" style={{ gap: 6 }}>
-                <div className="row-between">
+                <div className="notice" style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+          <label className="checkbox-label" style={{ color: "var(--text-primary)", fontWeight: 600 }}>
+            <input
+              type="checkbox"
+              checked={draft.allowWebFetch}
+              onChange={(e) => setDraft({ ...draft, allowWebFetch: e.target.checked })}
+            />
+            Bật Tra cứu Web 1 chiều cho chế độ Mở rộng (Tùy chọn)
+          </label>
+          <span className="card-muted">
+            Mặc định tắt · Chỉ gửi tối đa 8 từ khóa học thuật qua HTTP GET sau khi bạn xác nhận;
+            không bao giờ đẩy file/nội dung Vault ra ngoài
+          </span>
+        </div>
+
+        <div className="row-between">
                   <span className="card-muted">{downloadProgress.message}</span>
                   <span className="mono" style={{ fontSize: 12 }}>
                     {formatBytesMB(downloadProgress.downloaded_bytes)}
@@ -596,6 +660,21 @@ export function SystemView({
             {downloadError && <div className="notice notice-error">{downloadError}</div>}
           </div>
         )}
+
+        <div className="notice" style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+          <label className="checkbox-label" style={{ color: "var(--text-primary)", fontWeight: 600 }}>
+            <input
+              type="checkbox"
+              checked={draft.allowWebFetch}
+              onChange={(e) => setDraft({ ...draft, allowWebFetch: e.target.checked })}
+            />
+            Bật Tra cứu Web 1 chiều cho chế độ Mở rộng (Tùy chọn)
+          </label>
+          <span className="card-muted">
+            Mặc định tắt · Chỉ gửi tối đa 8 từ khóa học thuật qua HTTP GET sau khi bạn xác nhận;
+            không bao giờ đẩy file/nội dung Vault ra ngoài
+          </span>
+        </div>
 
         <div className="row-between">
           {savedNotice ? (
@@ -739,7 +818,22 @@ export function SystemView({
                     borderTop: "1px solid var(--border-hairline)",
                   }}
                 >
-                  <div className="row-between">
+                  <div className="notice" style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+          <label className="checkbox-label" style={{ color: "var(--text-primary)", fontWeight: 600 }}>
+            <input
+              type="checkbox"
+              checked={draft.allowWebFetch}
+              onChange={(e) => setDraft({ ...draft, allowWebFetch: e.target.checked })}
+            />
+            Bật Tra cứu Web 1 chiều cho chế độ Mở rộng (Tùy chọn)
+          </label>
+          <span className="card-muted">
+            Mặc định tắt · Chỉ gửi tối đa 8 từ khóa học thuật qua HTTP GET sau khi bạn xác nhận;
+            không bao giờ đẩy file/nội dung Vault ra ngoài
+          </span>
+        </div>
+
+        <div className="row-between">
                     <strong className="mono">{msg.role}</strong>
                     {msg.gate_verdict !== "NA" && <GroundingBadge status={msg.gate_verdict} />}
                   </div>

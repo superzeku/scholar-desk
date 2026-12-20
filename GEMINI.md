@@ -40,3 +40,7 @@ Every agent feature MUST be designed, implemented, and verified in strict layer 
 
 A task is **NOT DONE** until `.\scripts\verify.ps1` exits with **Exit Code 0**.
 If `.\scripts\verify.ps1` fails, STOP, diagnose the failing gate, and fix the root cause before reporting completion.
+
+## 6. Research Before Implementing (Unfamiliar Features)
+- Với những tính năng chưa quen thuộc, đừng vội viết code từ đầu.
+- Trước khi triển khai, hãy tìm kiếm các dự án mã nguồn mở uy tín trên GitHub, so sánh các cách tiếp cận/kiến trúc khác nhau (ưu nhược điểm, trade-offs, edge cases) rồi mới chốt thiết kế và bắt đầu viết code.

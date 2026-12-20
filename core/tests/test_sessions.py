@@ -345,3 +345,34 @@ def test_ring1_sqlite_check_and_unique_constraints(tmp_path: Path) -> None:
             )
     finally:
         rw_conn.close()
+
+
+def test_delete_session_cascades_messages_and_preserves_other_sessions(tmp_path: Path) -> None:
+    db_path = init_db(tmp_path / "scholardesk.db")
+    store = StudySessionStore(db_path)
+
+    s1 = store.create_session(subject="CS201", title="To Be Deleted")
+    s2 = store.create_session(subject="CS201", title="Kept Session")
+    store.append_user_message(s1.session_id, "Question 1")
+    store.append_assistant_answer(s1.session_id, _sample_grounded_answer(subject="CS201"))
+    store.append_user_message(s2.session_id, "Question 2")
+
+    assert store.delete_session(s1.session_id) is True
+    assert store.delete_session(s1.session_id) is False
+    assert store.delete_session("sess_unknown") is False
+    assert store.get_session(s1.session_id) is None
+
+    ro_conn = connect_ro(db_path)
+    try:
+        remaining_s1_msgs = int(
+            ro_conn.execute(
+                "SELECT COUNT(*) FROM study_messages WHERE session_id = ?",
+                (s1.session_id,),
+            ).fetchone()[0]
+        )
+        assert remaining_s1_msgs == 0
+    finally:
+        ro_conn.close()
+
+    assert store.get_session(s2.session_id) is not None
+    assert len(store.get_messages(s2.session_id)) == 1

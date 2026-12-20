@@ -28,7 +28,15 @@ from typing import Protocol
 from pydantic import Field, ValidationError
 
 from scholardesk.llm_runtime import LlamaRuntimeError, LlamaServerClient
-from scholardesk.rag_schemas import AgentMode, AgentStepTrace, AgentTrace, RetrievalHit
+from scholardesk.rag_schemas import (
+    MAX_HISTORY_ANSWER_CHARS,
+    MAX_HISTORY_QUESTION_CHARS,
+    MAX_HISTORY_TURNS,
+    AgentMode,
+    AgentStepTrace,
+    AgentTrace,
+    RetrievalHit,
+)
 from scholardesk.reranker import DEFAULT_LIVE_GROUNDING_THRESHOLD_X1000, score_to_x1000
 from scholardesk.schemas import StrictSchema
 
@@ -86,6 +94,22 @@ _CLAUSE_SPLIT_RE = re.compile(
     r"(?:\?\s+|\s*;\s*|\s+\b(?:vs\.?|versus|và|and)\b\s+)",
     flags=re.IGNORECASE,
 )
+
+_FOLLOWUP_REF_RE = re.compile(
+    r"(?:\bnó\b|\bcái\s+đó\b|\bđiều\s+đó\b|\bđiều\s+này\b|\bphần\s+trên\b|"
+    r"\bvừa\s+nêu\b|\bở\s+trên\b|\bnhư\s+trên\b|\btiếp\s+theo\b|\bthế\s+còn\b|"
+    r"\bcòn\b|\bvậy\s+thì\b|\bchi\s+tiết\s+hơn\b|\bgiải\s+thích\s+thêm\b|"
+    r"\bthuật\s+toán\s+(?:này|đó)\b|\bphương\s+pháp\s+(?:này|đó)\b|\bkhái\s+niệm\s+(?:này|đó)\b|"
+    r"\bit\b|\bits\b|\bthey\b|\bthem\b|\btheir\b|\bthis\b|\bthat\b|\bthese\b|\bthose\b|"
+    r"\babove\b|\bprevious\b|\bformer\b|\blatter\b|\bwhat\s+about\b|\bhow\s+about\b|"
+    r"\bmore\s+about\b|\belaborate\b|\bexplain\s+more\b)",
+    flags=re.IGNORECASE,
+)
+
+_INLINE_CITATION_RE = re.compile(r"\[[^\]]+?[-–]\s*Pages?\s+\d+(?:\s*(?:\.\.|-)\s*\d+)?\]", flags=re.IGNORECASE)
+
+_PLANNER_HISTORY_MSG_MAX_CHARS = 240
+_FOLLOWUP_CONTEXT_MAX_KEYWORDS = 6
 
 _STOPWORDS: frozenset[str] = frozenset(
     {
@@ -165,6 +189,104 @@ def _elapsed_ms(started_at: float) -> int:
     return max(0, int(round((time.perf_counter() - started_at) * 1000.0)))
 
 
+def bound_conversation_history(
+    history: Sequence[tuple[str, str]] | None,
+    *,
+    max_turns: int = MAX_HISTORY_TURNS,
+) -> list[tuple[str, str]]:
+    """Hard-cap multi-turn history to the last `max_turns` Q&A exchanges and bounded char lengths."""
+    if not history or max_turns < 1:
+        return []
+
+    cleaned: list[tuple[str, str]] = []
+    for role, content in history:
+        if not isinstance(role, str) or not isinstance(content, str):
+            continue
+        clean_role = role.strip() or "user"
+        clean_content = " ".join(content.replace("\x00", "").strip().split())
+        if not clean_content:
+            continue
+        limit = (
+            MAX_HISTORY_QUESTION_CHARS
+            if clean_role.lower() == "user"
+            else MAX_HISTORY_ANSWER_CHARS
+        )
+        if len(clean_content) > limit:
+            clean_content = clean_content[:limit].rstrip()
+        cleaned.append((clean_role, clean_content))
+
+    max_messages = max_turns * 2
+    return cleaned[-max_messages:]
+
+
+def is_followup_question(question: str) -> bool:
+    """Detect whether a question likely references prior conversation context."""
+    text = " ".join(question.strip().split())
+    if not text:
+        return False
+    if _FOLLOWUP_REF_RE.search(text):
+        return True
+    return len(text.split()) <= 8
+
+
+def _extract_history_keywords(
+    history: Sequence[tuple[str, str]],
+    *,
+    exclude_text: str = "",
+    max_keywords: int = _FOLLOWUP_CONTEXT_MAX_KEYWORDS,
+) -> list[str]:
+    """Extract high-signal topic keywords from recent history turns (newest first)."""
+    existing_tokens = {
+        tok.casefold()
+        for tok in re.findall(r"[0-9A-Za-zÀ-ỹ_+-]+", exclude_text)
+    }
+    keywords: list[str] = []
+    seen: set[str] = set()
+
+    # Prioritize recent user questions, then recent assistant answers.
+    ordered_messages = [
+        *[msg for role, msg in reversed(history) if role.lower() == "user"],
+        *[msg for role, msg in reversed(history) if role.lower() != "user"],
+    ]
+    for msg in ordered_messages:
+        stripped = _INLINE_CITATION_RE.sub(" ", msg)
+        for tok in re.findall(r"[0-9A-Za-zÀ-ỹ_+-]+", stripped):
+            lower = tok.casefold()
+            if len(tok) < 2 or lower in _STOPWORDS or lower in existing_tokens or lower in seen:
+                continue
+            seen.add(lower)
+            keywords.append(tok)
+            if len(keywords) >= max_keywords:
+                return keywords
+    return keywords
+
+
+def contextualize_followup_query(
+    question: str,
+    history: Sequence[tuple[str, str]] | None,
+) -> str:
+    """Enrich a follow-up retrieval query with recent topic keywords from bounded history."""
+    clean_q = " ".join(question.strip().split())
+    bounded = bound_conversation_history(history)
+    if not clean_q or not bounded or not is_followup_question(clean_q):
+        return clean_q
+    keywords = _extract_history_keywords(bounded, exclude_text=clean_q)
+    if not keywords:
+        return clean_q
+    return f"{clean_q} {' '.join(keywords)}"
+
+
+def _format_history_for_planner(history: Sequence[tuple[str, str]]) -> str:
+    """Render concise bounded recent turns for planner/rewriter LLM prompts."""
+    if not history:
+        return ""
+    lines: list[str] = []
+    for role, content in history:
+        snippet = content[:_PLANNER_HISTORY_MSG_MAX_CHARS].rstrip()
+        lines.append(f"{role}: {snippet}")
+    return "\n".join(lines)
+
+
 def _effective_score(hit: RetrievalHit) -> float:
     if hit.rerank_score is not None and math.isfinite(hit.rerank_score):
         return float(hit.rerank_score)
@@ -217,9 +339,13 @@ def classify_query_route(question: str) -> tuple[AgentMode, str]:
     return "fast", "Câu hỏi đơn khái niệm -> truy xuất nhanh 1 vòng."
 
 
-def _heuristic_decompose(question: str) -> list[str]:
+def _heuristic_decompose(
+    question: str,
+    history: Sequence[tuple[str, str]] | None = None,
+) -> list[str]:
     """Deterministic fallback decomposition when local LLM is unavailable or outputs bad JSON."""
-    text = " ".join(question.strip().split())
+    contextualized = contextualize_followup_query(question, history)
+    text = " ".join(contextualized.strip().split())
     if not text:
         return []
     parts = [p.strip(" ?;:,.") for p in _CLAUSE_SPLIT_RE.split(text) if p.strip(" ?;:,.")]
@@ -229,11 +355,19 @@ def _heuristic_decompose(question: str) -> list[str]:
     return [text]
 
 
-def _heuristic_rewrite(question: str, previous_queries: Sequence[str]) -> list[str]:
+def _heuristic_rewrite(
+    question: str,
+    previous_queries: Sequence[str],
+    history: Sequence[tuple[str, str]] | None = None,
+) -> list[str]:
     """Deterministic fallback query broadening when local LLM is offline or emits invalid JSON."""
     text = " ".join(question.strip().split())
     tokens = re.findall(r"[0-9A-Za-zÀ-ỹ_+-]+", text)
     keywords = [tok for tok in tokens if tok.casefold() not in _STOPWORDS and len(tok) >= 2]
+    bounded = bound_conversation_history(history)
+    if bounded:
+        hist_keywords = _extract_history_keywords(bounded, exclude_text=text)
+        keywords = [*hist_keywords, *keywords]
     prev_keys = {q.strip().casefold() for q in previous_queries}
 
     candidates: list[str] = []
@@ -396,16 +530,25 @@ class BoundedAgenticRetriever:
         question: str,
         *,
         subject: str,
+        history: Sequence[tuple[str, str]] | None = None,
     ) -> tuple[list[str], str]:
         """Use local LLM to decompose complex question into 2-3 sub-queries with safe fallback."""
+        bounded_history = bound_conversation_history(history)
         if self.client is None:
-            fallback = _heuristic_decompose(question)
+            fallback = _heuristic_decompose(question, history=bounded_history)
             return fallback, "Chế độ ngoại tuyến -> tách truy vấn bằng quy tắc xác định."
 
+        history_block = _format_history_for_planner(bounded_history)
+        history_section = (
+            f"Recent conversation context (resolve pronouns/references from this):\n{history_block}\n"
+            if history_block
+            else ""
+        )
         user_prompt = (
             f"Subject scope: {subject}\n"
+            f"{history_section}"
             f"Question: {question}\n"
-            f"Produce 2 to {MAX_SUB_QUERIES} concise search queries "
+            f"Produce 2 to {MAX_SUB_QUERIES} concise standalone search queries "
             "(include Vietnamese/English academic terms if useful)."
         )
         try:
@@ -416,12 +559,12 @@ class BoundedAgenticRetriever:
                 max_tokens=self.planner_max_tokens,
             )
         except LlamaRuntimeError:
-            fallback = _heuristic_decompose(question)
+            fallback = _heuristic_decompose(question, history=bounded_history)
             return fallback, "LLM lập kế hoạch không khả dụng -> quay về truy vấn dự phòng."
 
         parsed = _parse_query_list_json(raw)
         if parsed is None:
-            fallback = _heuristic_decompose(question)
+            fallback = _heuristic_decompose(question, history=bounded_history)
             return fallback, "JSON lập kế hoạch không hợp lệ -> quay về truy vấn dự phòng."
 
         return parsed[:MAX_SUB_QUERIES], f"Đã tách thành {len(parsed[:MAX_SUB_QUERIES])} truy vấn con."
@@ -432,18 +575,27 @@ class BoundedAgenticRetriever:
         *,
         subject: str,
         previous_queries: Sequence[str],
+        history: Sequence[tuple[str, str]] | None = None,
     ) -> tuple[list[str], str]:
         """Generate 1 broadened/bilingual retry query set with deterministic fallback."""
+        bounded_history = bound_conversation_history(history)
         if self.client is None:
-            fallback = _heuristic_rewrite(question, previous_queries)
+            fallback = _heuristic_rewrite(question, previous_queries, history=bounded_history)
             return fallback, "Mở rộng từ khóa bằng quy tắc xác định."
 
         prev_block = "; ".join(previous_queries)
+        history_block = _format_history_for_planner(bounded_history)
+        history_section = (
+            f"Recent conversation context (resolve pronouns/references from this):\n{history_block}\n"
+            if history_block
+            else ""
+        )
         user_prompt = (
             f"Subject scope: {subject}\n"
+            f"{history_section}"
             f"Original question: {question}\n"
             f"Previous queries with weak/no hits: {prev_block}\n"
-            f"Produce 1 to {MAX_SUB_QUERIES} broadened or bilingual academic search queries."
+            f"Produce 1 to {MAX_SUB_QUERIES} broadened or bilingual standalone academic search queries."
         )
         try:
             raw = self.client.complete_json(
@@ -453,12 +605,12 @@ class BoundedAgenticRetriever:
                 max_tokens=self.planner_max_tokens,
             )
         except LlamaRuntimeError:
-            fallback = _heuristic_rewrite(question, previous_queries)
+            fallback = _heuristic_rewrite(question, previous_queries, history=bounded_history)
             return fallback, "LLM viết lại không khả dụng -> mở rộng từ khóa dự phòng."
 
         parsed = _parse_query_list_json(raw)
         if parsed is None:
-            fallback = _heuristic_rewrite(question, previous_queries)
+            fallback = _heuristic_rewrite(question, previous_queries, history=bounded_history)
             return fallback, "JSON viết lại không hợp lệ -> mở rộng từ khóa dự phòng."
 
         return parsed[:MAX_SUB_QUERIES], f"Đã viết lại {len(parsed[:MAX_SUB_QUERIES])} truy vấn mở rộng."
@@ -469,18 +621,23 @@ class BoundedAgenticRetriever:
         *,
         subject: str,
         top_k: int = 5,
+        history: Sequence[tuple[str, str]] | None = None,
     ) -> AgenticRetrievalResult:
         """Execute bounded fast-path or agentic retrieval with at most 1 corrective retry."""
         steps: list[AgentStepTrace] = []
         search_calls = 0
+        bounded_history = bound_conversation_history(history)
 
         # Step 1: Deterministic Fast-Path vs Agentic Routing (0 LLM calls).
         t0 = time.perf_counter()
         mode, route_note = classify_query_route(question)
+        contextualized_q = contextualize_followup_query(question, bounded_history)
+        if bounded_history and contextualized_q != " ".join(question.strip().split()):
+            route_note = f"{route_note} (Đã ghép ngữ cảnh từ lịch sử hội thoại gần nhất.)"
         steps.append(
             AgentStepTrace(
                 step_type="route",
-                queries=[question.strip()] if question.strip() else [],
+                queries=[contextualized_q] if contextualized_q else [],
                 chunks_found=0,
                 note=route_note,
                 elapsed_ms=_elapsed_ms(t0),
@@ -490,8 +647,12 @@ class BoundedAgenticRetriever:
         # Step 2: Optional Query Decomposition (only for "agentic" mode).
         if mode == "agentic":
             t_plan = time.perf_counter()
-            round1_queries, plan_note = self._plan_sub_queries(question, subject=subject)
-            round1_queries = _normalize_queries(round1_queries, fallback=question)
+            round1_queries, plan_note = self._plan_sub_queries(
+                question,
+                subject=subject,
+                history=bounded_history,
+            )
+            round1_queries = _normalize_queries(round1_queries, fallback=contextualized_q or question)
             steps.append(
                 AgentStepTrace(
                     step_type="decompose",
@@ -502,7 +663,7 @@ class BoundedAgenticRetriever:
                 )
             )
         else:
-            round1_queries = _normalize_queries([question], fallback=question)
+            round1_queries = _normalize_queries([contextualized_q], fallback=question)
 
         # Step 3: Retrieval Round 1 (strictly scoped to `subject`).
         t_ret1 = time.perf_counter()
@@ -551,8 +712,9 @@ class BoundedAgenticRetriever:
                 question,
                 subject=subject,
                 previous_queries=round1_queries,
+                history=bounded_history,
             )
-            retry_queries = _normalize_queries(retry_queries, fallback=question)
+            retry_queries = _normalize_queries(retry_queries, fallback=contextualized_q or question)
             rewritten = True
             steps.append(
                 AgentStepTrace(

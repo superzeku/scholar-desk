@@ -106,10 +106,12 @@ def _row_to_message(row: sqlite3.Row) -> StudyMessageRecord:
 
 
 class StudySessionStore:
-    """Append-only SQLite WAL store for single-subject study sessions and citation logs.
+    """SQLite WAL store for single-subject study sessions and citation logs.
 
     Read paths strictly open SQLite with `connect_ro` (`mode=ro`).
-    Write paths strictly open SQLite with `connect_rw` (`mode=rwc`) and never delete rows.
+    Write paths strictly open SQLite with `connect_rw` (`mode=rwc`).
+    Deleting a study session only removes SQLite session metadata/messages (ON DELETE CASCADE)
+    and never touches Vault files or `documents` / `file_ops_log`.
     """
 
     def __init__(self, db_path: Path | str) -> None:
@@ -422,6 +424,29 @@ class StudySessionStore:
             self._touch_session(conn, cleaned_id)
             conn.commit()
             return user_msg, assistant_msg
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+    def delete_session(self, session_id: str) -> bool:
+        """Delete a study session and its cascaded study_messages rows from SQLite WAL.
+
+        Returns True if the session existed and was deleted, or False if not found.
+        Never touches the filesystem, `documents`, or `file_ops_log`.
+        """
+        cleaned_id = _validate_non_empty(session_id, field_name="session_id")
+        conn = connect_rw(self.db_path)
+        try:
+            conn.execute("BEGIN IMMEDIATE;")
+            cursor = conn.execute(
+                "DELETE FROM study_sessions WHERE session_id = ?",
+                (cleaned_id,),
+            )
+            deleted = cursor.rowcount > 0
+            conn.commit()
+            return deleted
         except Exception:
             conn.rollback()
             raise

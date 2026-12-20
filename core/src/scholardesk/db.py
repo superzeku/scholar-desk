@@ -27,6 +27,7 @@ CREATE TABLE IF NOT EXISTS documents (
     ),
     page_count        INTEGER NOT NULL DEFAULT 0 CHECK (page_count >= 0),
     file_size_bytes   INTEGER NOT NULL CHECK (file_size_bytes >= 0),
+    mtime_ns          INTEGER NOT NULL DEFAULT 0 CHECK (mtime_ns >= 0),
     is_archived       INTEGER NOT NULL DEFAULT 0 CHECK (is_archived IN (0, 1)),
     indexed_at        TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
     updated_at        TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
@@ -111,7 +112,17 @@ CREATE INDEX IF NOT EXISTS idx_eval_metrics_created ON eval_metrics (created_at 
 """
 
 
-def connect_rw(db_path: Path | str) -> sqlite3.Connection:
+def ensure_documents_stat_columns(conn: sqlite3.Connection) -> None:
+    """Backward-compatible migration adding `mtime_ns` to pre-existing `documents` tables."""
+    cols = {
+        str(row[1]).lower()
+        for row in conn.execute("PRAGMA table_info(documents);").fetchall()
+    }
+    if cols and "mtime_ns" not in cols:
+        conn.execute("ALTER TABLE documents ADD COLUMN mtime_ns INTEGER NOT NULL DEFAULT 0;")
+
+
+def connect_rw(db_path: Path | str, *, bulk: bool = False) -> sqlite3.Connection:
     """Open SQLite in isolated read-write-create mode (mode=rwc) with foreign keys enabled."""
     resolved = Path(db_path).resolve()
     resolved.parent.mkdir(parents=True, exist_ok=True)
@@ -119,6 +130,11 @@ def connect_rw(db_path: Path | str) -> sqlite3.Connection:
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON;")
     conn.execute("PRAGMA busy_timeout = 5000;")
+    if bulk:
+        conn.execute("PRAGMA journal_mode = WAL;")
+        conn.execute("PRAGMA synchronous = NORMAL;")
+        conn.execute("PRAGMA temp_store = MEMORY;")
+        conn.execute("PRAGMA cache_size = -64000;")
     return conn
 
 
@@ -141,6 +157,7 @@ def init_db(db_path: Path | str) -> Path:
         conn.execute("PRAGMA synchronous = NORMAL;")
         conn.execute("PRAGMA foreign_keys = ON;")
         conn.executescript(SCHEMA_DDL)
+        ensure_documents_stat_columns(conn)
         conn.commit()
     finally:
         conn.close()

@@ -43,7 +43,7 @@ from scholardesk.llm_runtime import (
 )
 from scholardesk.local_api import DEFAULT_API_HOST, DEFAULT_API_PORT, create_local_api_server
 from scholardesk.qa_engine import DEFAULT_TOP_K, GroundedQAEngine
-from scholardesk.rag_schemas import Citation
+from scholardesk.rag_schemas import Citation, DocumentChunk
 from scholardesk.reranker import (
     DEFAULT_GROUNDING_THRESHOLD_X1000,
     DEFAULT_LIVE_GROUNDING_THRESHOLD_X1000,
@@ -912,18 +912,42 @@ def _cmd_index(args: argparse.Namespace) -> int:
                     previous_sha256=res.previous_sha256,
                 )
         else:
-            summary = ingestor.ingest_vault(subject=args.course, force=args.force)
+            pending_chunks: list[DocumentChunk] = []
+            pending_prev_shas: list[str] = []
+
+            def _flush_cli_batch(chunks_batch: list[DocumentChunk], prev_shas: list[str]) -> int:
+                nonlocal chunks_written
+                pending_chunks.extend(chunks_batch)
+                pending_prev_shas.extend(prev_shas)
+                for ch in chunks_batch:
+                    subjects.add(ch.subject)
+                if len(pending_chunks) >= 500 or len(pending_prev_shas) >= 64:
+                    written = retriever.index_chunks(
+                        pending_chunks,
+                        previous_sha256s=pending_prev_shas,
+                    )
+                    chunks_written += written
+                    pending_chunks.clear()
+                    pending_prev_shas.clear()
+                    return written
+                return 0
+
+            summary = ingestor.ingest_vault(
+                subject=args.course,
+                force=args.force,
+                on_batch_chunks=_flush_cli_batch,
+            )
+            if pending_chunks or pending_prev_shas:
+                chunks_written += retriever.index_chunks(
+                    pending_chunks,
+                    previous_sha256s=pending_prev_shas,
+                )
             indexed_count = summary.indexed_count
             reindexed_count = summary.reindexed_count
             skipped_count = summary.skipped_count
             empty_count = summary.empty_count
             for file_res in summary.files:
                 subjects.add(file_res.subject)
-                if file_res.chunks or file_res.previous_sha256 is not None:
-                    chunks_written += retriever.index_chunks(
-                        file_res.chunks,
-                        previous_sha256=file_res.previous_sha256,
-                    )
     except VaultJailViolation as exc:
         print(f"[BLOCKED] {exc.code}: {exc}", file=sys.stderr)
         return 1

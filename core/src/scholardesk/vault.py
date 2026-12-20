@@ -10,14 +10,332 @@ Binding contracts:
 from __future__ import annotations
 
 import hashlib
+import logging
+import os
+from dataclasses import dataclass
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
 import pymupdf
+
+logger = logging.getLogger(__name__)
 
 DEFAULT_PREVIEW_CHARS = 2000
 MIN_PREVIEW_CHARS = 100
 MAX_PREVIEW_CHARS = 4000
 _HASH_CHUNK_BYTES = 65536
+
+# Walk-time pruned non-study/environment/build directories (matched case-insensitively on Windows).
+PRUNED_DIR_NAMES: frozenset[str] = frozenset(
+    {
+        "node_modules",
+        ".git",
+        ".venv",
+        "venv",
+        "env",
+        "__pycache__",
+        "site-packages",
+        "target",
+        "dist",
+        "build",
+        ".next",
+        ".nuxt",
+        ".cache",
+        ".pytest_cache",
+        ".mypy_cache",
+        ".ruff_cache",
+        ".idea",
+        ".vscode",
+        "bin",
+        "obj",
+        "coverage",
+        ".gradle",
+    }
+)
+
+IGNORED_SYSTEM_FILENAMES: frozenset[str] = frozenset(
+    {
+        ".ds_store",
+        "thumbs.db",
+        "desktop.ini",
+    }
+)
+
+IGNORED_TEMP_SUFFIXES: tuple[str, ...] = (".tmp", ".part", ".crdownload")
+
+# Supported academic & code file extensions for Inbox discovery & Dry-Run triage (aligned with Rust).
+SUPPORTED_STUDY_EXTENSIONS: frozenset[str] = frozenset(
+    {
+        ".pdf",
+        ".doc",
+        ".docx",
+        ".ppt",
+        ".pptx",
+        ".txt",
+        ".md",
+        ".csv",
+        ".xlsx",
+        ".ipynb",
+        ".py",
+        ".c",
+        ".cpp",
+        ".java",
+        ".rs",
+        ".ts",
+        ".js",
+        ".html",
+        ".json",
+    }
+)
+
+# Common binary/media/archive/compiled extensions rejected purely by filename without opening file handles.
+UNSUPPORTED_BINARY_EXTENSIONS: frozenset[str] = frozenset(
+    {
+        ".exe",
+        ".dll",
+        ".so",
+        ".dylib",
+        ".msi",
+        ".bin",
+        ".o",
+        ".obj",
+        ".a",
+        ".lib",
+        ".pdb",
+        ".pyc",
+        ".pyo",
+        ".pyd",
+        ".class",
+        ".jar",
+        ".war",
+        ".zip",
+        ".tar",
+        ".gz",
+        ".tgz",
+        ".bz2",
+        ".xz",
+        ".7z",
+        ".rar",
+        ".iso",
+        ".dmg",
+        ".png",
+        ".jpg",
+        ".jpeg",
+        ".gif",
+        ".bmp",
+        ".webp",
+        ".ico",
+        ".svg",
+        ".tiff",
+        ".psd",
+        ".mp3",
+        ".wav",
+        ".flac",
+        ".aac",
+        ".ogg",
+        ".mp4",
+        ".mkv",
+        ".avi",
+        ".mov",
+        ".wmv",
+        ".webm",
+        ".woff",
+        ".woff2",
+        ".ttf",
+        ".otf",
+        ".eot",
+        ".sqlite",
+        ".sqlite3",
+        ".db",
+        ".db-wal",
+        ".db-shm",
+        ".gguf",
+        ".onnx",
+        ".pt",
+        ".pth",
+        ".safetensors",
+        ".pkl",
+        ".parquet",
+        ".lance",
+        ".lock",
+    }
+)
+
+
+@dataclass(frozen=True)
+class ScannedFileEntry:
+    """Single file discovered during fast `os.scandir` walk with cached `WIN32_FIND_DATA` stat fields."""
+
+    rel_path: str
+    abs_path: Path
+    size_bytes: int
+    mtime_ns: int
+
+
+@dataclass(frozen=True)
+class DirectoryScanResult:
+    """Aggregate result of a pruned `os.scandir` directory walk."""
+
+    files: list[ScannedFileEntry]
+    pruned_dirs_count: int
+    ignored_unsupported_count: int
+
+
+def is_pruned_dir_name(name: str) -> bool:
+    """Return True if a directory name should be pruned BEFORE descending or statting children."""
+    if not name:
+        return True
+    lower = name.lower()
+    if lower in PRUNED_DIR_NAMES:
+        return True
+    if name.startswith("."):
+        return True
+    return False
+
+
+def is_ignored_filename(name: str) -> bool:
+    """Return True for Office temp locks (`~$*`), hidden files, OS metadata, and partial downloads."""
+    trimmed = name.strip()
+    if not trimmed:
+        return True
+    if trimmed.startswith(".") or trimmed.startswith("~$"):
+        return True
+    lower = trimmed.lower()
+    if lower in IGNORED_SYSTEM_FILENAMES:
+        return True
+    if lower.endswith(IGNORED_TEMP_SUFFIXES):
+        return True
+    return False
+
+
+def _file_extension_lower(name: str) -> str:
+    _, dot, ext = name.rpartition(".")
+    if not dot or not ext:
+        return ""
+    return f".{ext.lower()}"
+
+
+def scan_directory_fast(
+    scan_root: Path,
+    *,
+    allowed_extensions: frozenset[str] | None = None,
+    exclude_top_dirs: frozenset[str] = frozenset(),
+    rel_prefix: str = "",
+    max_depth: int | None = None,
+) -> DirectoryScanResult:
+    """Walk `scan_root` via iterative `os.scandir` with in-place directory pruning and zero-open filtering.
+
+    Ring-1 safety:
+    - Never follows symlinks (`follow_symlinks=False`), preventing symlink escape outside `scan_root`.
+    - Never opens or modifies any file handle during scanning.
+    - On Windows, `DirEntry.stat(follow_symlinks=False)` reuses `WIN32_FIND_DATA` with zero extra syscalls.
+    """
+    resolved_root = Path(scan_root).resolve(strict=False)
+    if not resolved_root.is_dir():
+        return DirectoryScanResult(files=[], pruned_dirs_count=0, ignored_unsupported_count=0)
+
+    exclude_top_lower = frozenset(d.lower() for d in exclude_top_dirs)
+    normalized_prefix = rel_prefix.strip("/")
+    discovered: list[ScannedFileEntry] = []
+    pruned_dirs_count = 0
+    ignored_unsupported_count = 0
+
+    # Iterative stack: (current_abs_dir, current_rel_posix, depth)
+    stack: list[tuple[Path, str, int]] = [(resolved_root, normalized_prefix, 0)]
+
+    while stack:
+        current_dir, current_rel, depth = stack.pop()
+        try:
+            scanner = os.scandir(current_dir)
+        except OSError as exc:
+            logger.debug("Skipping unreadable directory '%s' during scan: %s", current_dir, exc)
+            continue
+
+        subdirs: list[tuple[Path, str, int]] = []
+        with scanner:
+            for entry in scanner:
+                name = entry.name
+                try:
+                    if entry.is_symlink():
+                        ignored_unsupported_count += 1
+                        continue
+                    is_dir = entry.is_dir(follow_symlinks=False)
+                except OSError:
+                    ignored_unsupported_count += 1
+                    continue
+
+                if is_dir:
+                    if is_pruned_dir_name(name):
+                        pruned_dirs_count += 1
+                        continue
+                    if depth == 0 and exclude_top_lower and name.lower() in exclude_top_lower:
+                        pruned_dirs_count += 1
+                        continue
+                    if max_depth is not None and depth >= max_depth:
+                        continue
+                    child_rel = f"{current_rel}/{name}" if current_rel else name
+                    subdirs.append((Path(entry.path), child_rel, depth + 1))
+                    continue
+
+                try:
+                    if not entry.is_file(follow_symlinks=False):
+                        continue
+                except OSError:
+                    ignored_unsupported_count += 1
+                    continue
+
+                if is_ignored_filename(name):
+                    ignored_unsupported_count += 1
+                    continue
+
+                ext = _file_extension_lower(name)
+                if allowed_extensions is not None:
+                    if ext not in allowed_extensions:
+                        ignored_unsupported_count += 1
+                        continue
+                elif ext in UNSUPPORTED_BINARY_EXTENSIONS:
+                    ignored_unsupported_count += 1
+                    continue
+
+                try:
+                    st = entry.stat(follow_symlinks=False)
+                except OSError:
+                    ignored_unsupported_count += 1
+                    continue
+
+                file_rel = f"{current_rel}/{name}" if current_rel else name
+                discovered.append(
+                    ScannedFileEntry(
+                        rel_path=file_rel,
+                        abs_path=Path(entry.path),
+                        size_bytes=int(st.st_size),
+                        mtime_ns=int(st.st_mtime_ns),
+                    )
+                )
+
+        if subdirs:
+            # Push in reverse sorted order for deterministic traversal order.
+            subdirs.sort(key=lambda item: item[1], reverse=True)
+            stack.extend(subdirs)
+
+    discovered.sort(key=lambda item: item.rel_path)
+    return DirectoryScanResult(
+        files=discovered,
+        pruned_dirs_count=pruned_dirs_count,
+        ignored_unsupported_count=ignored_unsupported_count,
+    )
+
+
+def _suppress_mupdf_diagnostics() -> None:
+    """Suppress noisy C-level MuPDF stderr warnings/errors without swallowing Python exceptions."""
+    tools = getattr(pymupdf, "TOOLS", None)
+    if tools is None:
+        return
+    display_errors = getattr(tools, "mupdf_display_errors", None)
+    if callable(display_errors):
+        display_errors(False)
+    display_warnings = getattr(tools, "mupdf_display_warnings", None)
+    if callable(display_warnings):
+        display_warnings(False)
 
 
 class VaultJailViolation(ValueError):
@@ -130,19 +448,28 @@ def read_file_preview(
         )
 
     if path.suffix.lower() == ".pdf":
+        _suppress_mupdf_diagnostics()
         chunks: list[str] = []
         collected = 0
-        with pymupdf.open(str(path)) as doc:
-            page_count = len(doc)
-            for page in doc:
-                text = str(page.get_text("text"))
-                if text:
-                    chunks.append(text)
-                    collected += len(text)
-                    if collected >= max_preview_chars:
-                        break
-        return "".join(chunks)[:max_preview_chars], page_count
+        try:
+            with pymupdf.open(str(path)) as doc:
+                page_count = len(doc)
+                for page in doc:
+                    text = str(page.get_text("text"))
+                    if text:
+                        chunks.append(text)
+                        collected += len(text)
+                        if collected >= max_preview_chars:
+                            break
+            return "".join(chunks)[:max_preview_chars], page_count
+        except (pymupdf.FileDataError, RuntimeError, ValueError, OSError, UnicodeDecodeError) as exc:
+            logger.warning("Skipping unreadable PDF preview for '%s': %s", path.name, exc)
+            return "", 0
 
-    with path.open("r", encoding="utf-8", errors="replace") as handle:
-        preview_text = handle.read(max_preview_chars)
-    return preview_text, None
+    try:
+        with path.open("r", encoding="utf-8", errors="replace") as handle:
+            preview_text = handle.read(max_preview_chars)
+        return preview_text, None
+    except (OSError, UnicodeDecodeError, ValueError) as exc:
+        logger.warning("Skipping unreadable text preview for '%s': %s", path.name, exc)
+        return "", None

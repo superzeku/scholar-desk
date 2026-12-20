@@ -311,8 +311,13 @@ def test_ring1_search_and_ask_reject_blank_subject_extra_fields_and_bad_json(
         assert body["ok"] is False
         assert body["code"] == "PAYLOAD_TOO_LARGE"
 
-        # DELETE method is completely forbidden (unrepresentable HardDelete)
-        status, body = _http_json(f"{base_url}/sessions/abc", method="DELETE")
+        # DELETE method is completely forbidden for non-session / file endpoints (unrepresentable HardDelete)
+        status, body = _http_json(f"{base_url}/triage/execute", method="DELETE")
+        assert status == 405
+        assert body["ok"] is False
+        assert body["code"] == "METHOD_NOT_ALLOWED"
+
+        status, body = _http_json(f"{base_url}/files/CS201_Lecture01.txt", method="DELETE")
         assert status == 405
         assert body["ok"] is False
         assert body["code"] == "METHOD_NOT_ALLOWED"
@@ -822,8 +827,8 @@ def test_local_api_enriched_health_topics_index_approve_execute_undo_history(
         assert health["db_path"] == str(db_path.resolve())
         assert health["lancedb_dir"] == str(lancedb_dir.resolve())
 
-        # 2. POST /index + GET /topics
-        status, idx_res = _http_json(f"{base_url}/index", method="POST", payload={})
+        # 2. POST /index (explicit sync mode) + GET /topics
+        status, idx_res = _http_json(f"{base_url}/index", method="POST", payload={"async_mode": False})
         assert status == 200
         assert idx_res["ok"] is True
         assert idx_res["indexed_count"] >= 1
@@ -898,3 +903,435 @@ def test_local_api_enriched_health_topics_index_approve_execute_undo_history(
         assert undo_res["result"]["status"] == "ROLLED_BACK"
         assert inbox_file.is_file()
         assert not (vault_root / dst_rel).exists()
+
+
+def test_local_api_ask_bounded_history_followup_cap_and_lean_fail_closed(tmp_path: Path) -> None:
+    vault_root, db_path, lancedb_dir, chunk = _setup_workspace(tmp_path)
+    captured_requests: list[dict[str, Any]] = []
+
+    grounded_payload = {
+        "answer_markdown": (
+            "Dijkstra's algorithm relaxes edges in O((V + E) log V) time with a min-priority queue "
+            "[CS201_Lecture01.txt - Page 1]."
+        ),
+        "citations": [
+            {
+                "chunk_id": chunk.chunk_id,
+                "filename": chunk.filename,
+                "rel_path": chunk.rel_path,
+                "page_number": 1,
+                "page_start": 1,
+                "page_end": 1,
+                "quote_span": "in O((V + E) log V) time when all edge weights are non-negative",
+            }
+        ],
+        "confidence": 0.92,
+        "refusal_reason": None,
+        "status": "GROUNDED",
+        "subject": "CS201",
+    }
+
+    hallucinated_payload = {
+        "answer_markdown": (
+            "According to the earlier chat it runs in O(1) time [CS201_Lecture01.txt - Page 1]."
+        ),
+        "citations": [
+            {
+                "chunk_id": "forged_chunk_99999999_p1_c0",
+                "filename": chunk.filename,
+                "rel_path": chunk.rel_path,
+                "page_number": 1,
+                "page_start": 1,
+                "page_end": 1,
+                "quote_span": "forged quote not in retrieved chunks",
+            }
+        ],
+        "confidence": 0.99,
+        "refusal_reason": None,
+        "status": "GROUNDED",
+        "subject": "CS201",
+    }
+
+    active_response: dict[str, Any] = {"payload": grounded_payload}
+
+    class _CapturingLlamaHandler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:  # noqa: N802
+            length = int(self.headers.get("Content-Length", "0"))
+            req_body = json.loads(self.rfile.read(length).decode("utf-8"))
+            captured_requests.append(req_body)
+            content_str = json.dumps(active_response["payload"], sort_keys=True)
+            body = {
+                "choices": [
+                    {"index": 0, "message": {"role": "assistant", "content": content_str}}
+                ]
+            }
+            raw = json.dumps(body).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def log_message(self, format: str, *args: object) -> None:
+            return None
+
+    llama_server = ThreadingHTTPServer(("127.0.0.1", 0), _CapturingLlamaHandler)
+    llama_server.daemon_threads = True
+    llama_thread = threading.Thread(target=llama_server.serve_forever, daemon=True)
+    llama_thread.start()
+    llama_host, llama_port = llama_server.server_address
+    mock_llm_url = f"http://{llama_host}:{llama_port}"
+
+    try:
+        with _running_local_api(
+            vault_root=vault_root,
+            db_path=db_path,
+            lancedb_dir=lancedb_dir,
+            llm_url=mock_llm_url,
+            min_threshold_x1000=300,
+        ) as (_srv, base_url):
+            # 1. Strict Pydantic cap: > 3 turns rejected with 400
+            status, too_many = _http_json(
+                f"{base_url}/ask",
+                method="POST",
+                payload={
+                    "question": "What is its time complexity?",
+                    "subject": "CS201",
+                    "history": [
+                        {"question": f"Q{i}", "answer": f"A{i}"} for i in range(4)
+                    ],
+                },
+            )
+            assert status == 400
+            assert too_many["ok"] is False
+            assert too_many["code"] == "INVALID_REQUEST"
+
+            # 2. Strict Pydantic char-length cap on ConversationTurn rejected with 400
+            status, too_long = _http_json(
+                f"{base_url}/ask",
+                method="POST",
+                payload={
+                    "question": "Follow up?",
+                    "subject": "CS201",
+                    "history": [{"question": "Q" * 501, "answer": "Short answer"}],
+                },
+            )
+            assert status == 400
+            assert too_long["code"] == "INVALID_REQUEST"
+
+            # 3. Follow-up question without naming "Dijkstra" resolves via bounded history
+            status, ask_res = _http_json(
+                f"{base_url}/ask",
+                method="POST",
+                payload={
+                    "question": "What is its time complexity?",
+                    "subject": "CS201",
+                    "history": [
+                        {
+                            "question": "Explain Dijkstra shortest path algorithm",
+                            "answer": "Dijkstra uses a min-priority queue to relax edges.",
+                        }
+                    ],
+                },
+            )
+            assert status == 200
+            assert ask_res["ok"] is True
+            assert ask_res["answer"]["status"] == "GROUNDED"
+            assert ask_res["answer"]["citations"][0]["chunk_id"] == chunk.chunk_id
+            assert ask_res["agent_trace"] is not None
+            route_step = ask_res["agent_trace"]["steps"][0]
+            assert any("Dijkstra" in q for q in route_step["queries"])
+            assert len(captured_requests) >= 1
+            last_user_prompt = captured_requests[-1]["messages"][1]["content"]
+            assert "[HISTORY]" in last_user_prompt
+            assert "Explain Dijkstra shortest path algorithm" in last_user_prompt
+
+            # 4. Strict Lean 4 fail-closed enforcement: hallucinated chunk_id -> REFUSED even with history
+            active_response["payload"] = hallucinated_payload
+            status, refused_res = _http_json(
+                f"{base_url}/ask",
+                method="POST",
+                payload={
+                    "question": "What is its time complexity?",
+                    "subject": "CS201",
+                    "history": [
+                        {
+                            "question": "Explain Dijkstra shortest path algorithm",
+                            "answer": "Dijkstra uses a min-priority queue to relax edges.",
+                        }
+                    ],
+                },
+            )
+            assert status == 200
+            assert refused_res["ok"] is True
+            assert refused_res["answer"]["status"] == "REFUSED"
+            assert refused_res["answer"]["citations"] == []
+            assert refused_res["trace"]["gate_verdict"] == "REFUSED"
+    finally:
+        llama_server.shutdown()
+        llama_server.server_close()
+        llama_thread.join(timeout=2.0)
+
+
+def test_local_api_sessions_list_load_and_delete_endpoints(tmp_path: Path) -> None:
+    vault_root, db_path, lancedb_dir, chunk = _setup_workspace(tmp_path)
+    vault_file = vault_root / "CS201" / "CS201_Lecture01.txt"
+
+    grounded_llm_payload = {
+        "answer_markdown": (
+            "Dijkstra uses a min-priority queue to relax edges [CS201_Lecture01.txt - Page 1]."
+        ),
+        "citations": [
+            {
+                "chunk_id": chunk.chunk_id,
+                "filename": chunk.filename,
+                "rel_path": chunk.rel_path,
+                "page_number": 1,
+                "page_start": 1,
+                "page_end": 1,
+                "quote_span": "Dijkstra shortest path algorithm uses a min-priority queue",
+            }
+        ],
+        "confidence": 0.94,
+        "refusal_reason": None,
+        "status": "GROUNDED",
+        "subject": "CS201",
+    }
+
+    with _running_mock_llama(grounded_llm_payload) as mock_llm_url:
+        with _running_local_api(
+            vault_root=vault_root,
+            db_path=db_path,
+            lancedb_dir=lancedb_dir,
+            llm_url=mock_llm_url,
+            min_threshold_x1000=300,
+        ) as (_srv, base_url):
+            # Create two persistent study sessions via POST /ask
+            status1, ask1 = _http_json(
+                f"{base_url}/ask",
+                method="POST",
+                payload={
+                    "question": "How does Dijkstra relax edges?",
+                    "subject": "CS201",
+                    "save_session": True,
+                },
+            )
+            assert status1 == 200
+            sess1_id = ask1["session_id"]
+            assert isinstance(sess1_id, str) and sess1_id
+
+            status2, ask2 = _http_json(
+                f"{base_url}/ask",
+                method="POST",
+                payload={
+                    "question": "Explain Dijkstra min-priority queue",
+                    "subject": "CS201",
+                    "save_session": True,
+                },
+            )
+            assert status2 == 200
+            sess2_id = ask2["session_id"]
+            assert isinstance(sess2_id, str) and sess2_id != sess1_id
+
+            # List and load sessions
+            status_list, list_res = _http_json(f"{base_url}/sessions?limit=10")
+            assert status_list == 200
+            listed_ids = {s["session_id"] for s in list_res["sessions"]}
+            assert {sess1_id, sess2_id}.issubset(listed_ids)
+
+            status_detail, detail_res = _http_json(f"{base_url}/sessions/{sess1_id}")
+            assert status_detail == 200
+            assert detail_res["session"]["session_id"] == sess1_id
+            assert len(detail_res["messages"]) == 2
+
+            # Delete session 1 -> 200 OK, messages cascaded, session 2 and Vault untouched
+            status_del, del_res = _http_json(f"{base_url}/sessions/{sess1_id}", method="DELETE")
+            assert status_del == 200
+            assert del_res == {"deleted": True, "ok": True, "session_id": sess1_id}
+
+            # Re-fetching or deleting again returns 404 SESSION_NOT_FOUND
+            status_gone, gone_res = _http_json(f"{base_url}/sessions/{sess1_id}")
+            assert status_gone == 404
+            assert gone_res["code"] == "SESSION_NOT_FOUND"
+
+            status_del2, del2_res = _http_json(f"{base_url}/sessions/{sess1_id}", method="DELETE")
+            assert status_del2 == 404
+            assert del2_res["code"] == "SESSION_NOT_FOUND"
+
+            # Session 2 still intact and Vault file completely untouched
+            status_s2, s2_res = _http_json(f"{base_url}/sessions/{sess2_id}")
+            assert status_s2 == 200
+            assert len(s2_res["messages"]) == 2
+            assert vault_file.is_file()
+
+            # CORS preflight advertises DELETE for session cleanup
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            req_opt = urllib.request.Request(
+                f"{base_url}/sessions/{sess2_id}",
+                method="OPTIONS",
+                headers={"Origin": "tauri://localhost"},
+            )
+            with opener.open(req_opt, timeout=5.0) as resp:
+                assert resp.status == 204
+                allow_methods = resp.headers.get("Access-Control-Allow-Methods", "")
+                assert "DELETE" in allow_methods
+
+
+def test_index_and_triage_preview_skip_zero_byte_and_corrupted_pdfs_without_http_500(
+    tmp_path: Path,
+) -> None:
+    """Regression: 0-byte and garbage-bytes PDFs must NEVER cause HTTP 500 on /index or /triage/preview."""
+    from scholardesk.vault import read_file_preview
+
+    vault_root = tmp_path / "vault"
+    (vault_root / "inbox").mkdir(parents=True, exist_ok=True)
+    (vault_root / "CS201").mkdir(parents=True, exist_ok=True)
+    db_path = init_db(tmp_path / "state" / "scholardesk.db")
+    lancedb_dir = tmp_path / "state" / "lancedb"
+
+    zero_pdf = vault_root / "CS201" / "empty_zero_byte.pdf"
+    zero_pdf.write_bytes(b"")
+
+    garbage_pdf = vault_root / "CS201" / "garbage_corrupted.pdf"
+    garbage_pdf.write_bytes(b"NOT_A_VALID_PDF_HEADER_\x00\xff\xfe\xfa" * 16)
+
+    valid_md = vault_root / "CS201" / "valid_notes.md"
+    valid_md.write_text(
+        "# Graph Algorithms\n\nBellman-Ford detects negative weight cycles in O(V * E) time.",
+        encoding="utf-8",
+    )
+
+    # Direct preview reader must also fail closed cleanly without raising FileDataError
+    assert read_file_preview(zero_pdf) == ("", 0)
+    assert read_file_preview(garbage_pdf) == ("", 0)
+
+    with _running_local_api(
+        vault_root=vault_root,
+        db_path=db_path,
+        lancedb_dir=lancedb_dir,
+    ) as (_srv, base_url):
+        # 1. Normal POST /index (sync mode) -> HTTP 200, valid file indexed, both bad PDFs reported in skipped_errors
+        status_norm, body_norm = _http_json(
+            f"{base_url}/index",
+            method="POST",
+            payload={"async_mode": False},
+        )
+        assert status_norm == 200
+        assert body_norm["ok"] is True
+        assert body_norm["indexed_count"] == 1
+        assert body_norm["chunks_written"] >= 1
+        skipped_paths_norm = {item["path"] for item in body_norm["skipped_errors"]}
+        assert "CS201/empty_zero_byte.pdf" in skipped_paths_norm
+        assert "CS201/garbage_corrupted.pdf" in skipped_paths_norm
+        assert all(
+            isinstance(item.get("reason"), str) and len(item["reason"]) > 0
+            for item in body_norm["skipped_errors"]
+        )
+
+        # 2. Forced POST /index (force=True, sync mode) -> HTTP 200, valid file indexed, both bad PDFs reported
+        status_force, body_force = _http_json(
+            f"{base_url}/index",
+            method="POST",
+            payload={"force": True, "async_mode": False},
+        )
+        assert status_force == 200
+        assert body_force["ok"] is True
+        assert body_force["indexed_count"] == 1
+        assert body_force["chunks_written"] >= 1
+        skipped_paths_force = {item["path"] for item in body_force["skipped_errors"]}
+        assert "CS201/empty_zero_byte.pdf" in skipped_paths_force
+        assert "CS201/garbage_corrupted.pdf" in skipped_paths_force
+
+        # 3. Single-file POST /index on corrupted PDF (sync mode) -> HTTP 200 with skipped_errors (never 500)
+        status_single, body_single = _http_json(
+            f"{base_url}/index",
+            method="POST",
+            payload={"rel_path": "CS201/garbage_corrupted.pdf", "force": True, "async_mode": False},
+        )
+        assert status_single == 200
+        assert body_single["ok"] is True
+        assert body_single["empty_count"] == 1
+        assert [item["path"] for item in body_single["skipped_errors"]] == [
+            "CS201/garbage_corrupted.pdf"
+        ]
+
+        # 4. POST /triage/preview (topic mode) on folder containing bad PDFs -> HTTP 200 + warnings
+        status_prev, body_prev = _http_json(
+            f"{base_url}/triage/preview",
+            method="POST",
+            payload={"mode": "topic", "source_dir": "CS201"},
+        )
+        assert status_prev == 200
+        assert body_prev["ok"] is True
+        warn_paths = {
+            item["path"]
+            for item in [*body_prev.get("warnings", []), *body_prev.get("skipped_errors", [])]
+        }
+        assert "CS201/empty_zero_byte.pdf" in warn_paths
+        assert "CS201/garbage_corrupted.pdf" in warn_paths
+
+
+def test_health_responds_concurrently_while_post_index_holds_index_lock(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Regression: GET /health must respond immediately on ThreadingHTTPServer while POST /index is active."""
+    import time
+
+    from scholardesk.ingestion import VaultIngestor
+
+    vault_root, db_path, lancedb_dir, _chunk = _setup_workspace(tmp_path)
+    index_started = threading.Event()
+    allow_index_finish = threading.Event()
+    original_ingest_vault = VaultIngestor.ingest_vault
+
+    def _slow_ingest_vault(self: VaultIngestor, *args: Any, **kwargs: Any) -> Any:
+        index_started.set()
+        allow_index_finish.wait(timeout=5.0)
+        return original_ingest_vault(self, *args, **kwargs)
+
+    monkeypatch.setattr(VaultIngestor, "ingest_vault", _slow_ingest_vault)
+
+    with _running_local_api(
+        vault_root=vault_root,
+        db_path=db_path,
+        lancedb_dir=lancedb_dir,
+    ) as (server, base_url):
+        assert isinstance(server, ThreadingHTTPServer)
+
+        index_result: dict[str, Any] = {}
+
+        def _run_index() -> None:
+            st, body = _http_json(
+                f"{base_url}/index",
+                method="POST",
+                payload={"force": True, "async_mode": False},
+            )
+            index_result["status"] = st
+            index_result["body"] = body
+
+        worker = threading.Thread(target=_run_index, daemon=True)
+        worker.start()
+        assert index_started.wait(timeout=5.0), "POST /index did not enter ingest_vault in time"
+
+        try:
+            t0 = time.perf_counter()
+            health_status, health_body = _http_json(f"{base_url}/health")
+            elapsed = time.perf_counter() - t0
+            assert health_status == 200
+            assert health_body["ok"] is True
+            assert health_body["status"] == "ok"
+            assert health_body["indexing"] is True
+            assert elapsed < 2.0
+        finally:
+            allow_index_finish.set()
+            worker.join(timeout=5.0)
+
+        assert index_result.get("status") == 200
+        assert index_result["body"]["ok"] is True
+
+        # After indexing completes, GET /health reports indexing=False
+        after_status, after_body = _http_json(f"{base_url}/health")
+        assert after_status == 200
+        assert after_body["ok"] is True
+        assert after_body["indexing"] is False

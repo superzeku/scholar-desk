@@ -45,6 +45,9 @@ DEFAULT_CANDIDATE_K = 25
 DEFAULT_EMBEDDING_CACHE_SIZE = 256
 DEFAULT_BM25_CACHE_SIZE = 32
 DEFAULT_BRANCH_TIMEOUT_SECONDS = 15.0
+DEFAULT_EMBED_BATCH_SIZE = 128
+DEFAULT_LANCEDB_WRITE_BATCH_SIZE = 1000
+DEFAULT_LANCEDB_DELETE_BATCH_SIZE = 200
 ALL_VAULT_SUBJECT = "all"
 
 _TOKEN_RE = re.compile(r"\w+", flags=re.UNICODE)
@@ -616,12 +619,30 @@ class HybridRetriever:
 
     def delete_by_sha256(self, file_sha256: str) -> None:
         """Delete stale vector rows for a superseded file_sha256 using LanceDB table.delete()."""
-        if not _SHA256_RE.match(file_sha256):
-            raise ValueError(f"Invalid SHA-256 digest: {file_sha256!r}")
+        self.delete_by_sha256s([file_sha256])
+
+    def delete_by_sha256s(self, file_sha256s: Sequence[str]) -> None:
+        """Bulk-delete stale vector rows for a batch of SHA-256 digests using SQL IN (...) predicates."""
+        cleaned: list[str] = []
+        seen: set[str] = set()
+        for sha in file_sha256s:
+            if not _SHA256_RE.match(sha):
+                raise ValueError(f"Invalid SHA-256 digest: {sha!r}")
+            if sha not in seen:
+                seen.add(sha)
+                cleaned.append(sha)
+        if not cleaned:
+            return
         table = self._open_table_if_exists()
         if table is None:
             return
-        table.delete(f"file_sha256 = '{_escape_sql_literal(file_sha256)}'")
+        for start in range(0, len(cleaned), DEFAULT_LANCEDB_DELETE_BATCH_SIZE):
+            batch = cleaned[start : start + DEFAULT_LANCEDB_DELETE_BATCH_SIZE]
+            if len(batch) == 1:
+                table.delete(f"file_sha256 = '{_escape_sql_literal(batch[0])}'")
+            else:
+                quoted = ", ".join(f"'{_escape_sql_literal(s)}'" for s in batch)
+                table.delete(f"file_sha256 IN ({quoted})")
         self._invalidate_caches()
 
     def index_chunks(
@@ -629,55 +650,89 @@ class HybridRetriever:
         chunks: Sequence[DocumentChunk],
         *,
         previous_sha256: str | None = None,
+        previous_sha256s: Sequence[str] | None = None,
+        embed_batch_size: int = DEFAULT_EMBED_BATCH_SIZE,
+        write_batch_size: int = DEFAULT_LANCEDB_WRITE_BATCH_SIZE,
     ) -> int:
-        """Incrementally upsert DocumentChunks into LanceDB and clean up stale previous_sha256 rows."""
+        """Bulk upsert DocumentChunks into LanceDB with batched embeddings and batched table.add() writes."""
+        if embed_batch_size < 1:
+            raise ValueError(f"embed_batch_size must be >= 1; got {embed_batch_size}.")
+        if write_batch_size < 1:
+            raise ValueError(f"write_batch_size must be >= 1; got {write_batch_size}.")
+
+        stale_shas: list[str] = []
         if previous_sha256 is not None:
-            self.delete_by_sha256(previous_sha256)
+            stale_shas.append(previous_sha256)
+        if previous_sha256s:
+            stale_shas.extend(previous_sha256s)
 
         if not chunks:
+            if stale_shas:
+                self.delete_by_sha256s(stale_shas)
             return 0
 
-        texts = [chunk.text for chunk in chunks]
-        vectors = self.embedder.embed_documents(texts)
-        if len(vectors) != len(chunks):
-            raise RuntimeError(
-                f"Embedder returned {len(vectors)} vectors for {len(chunks)} chunks."
-            )
+        # Encode chunks in large batches (e.g., 128 chunks/call) instead of per-chunk or per-file.
+        vectors: list[list[float]] = []
+        chunk_list = list(chunks)
+        for start in range(0, len(chunk_list), embed_batch_size):
+            batch_texts = [c.text for c in chunk_list[start : start + embed_batch_size]]
+            batch_vecs = self.embedder.embed_documents(batch_texts)
+            if len(batch_vecs) != len(batch_texts):
+                raise RuntimeError(
+                    f"Embedder returned {len(batch_vecs)} vectors for {len(batch_texts)} chunks."
+                )
+            vectors.extend(batch_vecs)
 
         table = self._get_or_create_table()
 
-        # Prevent duplicate chunk_ids on idempotent re-upsert by removing existing rows for incoming file_sha256s.
-        incoming_shas = sorted({chunk.file_sha256 for chunk in chunks})
-        for sha in incoming_shas:
-            table.delete(f"file_sha256 = '{_escape_sql_literal(sha)}'")
+        # Bulk-delete stale superseded SHAs + incoming SHAs via SQL IN (...) to avoid N per-file deletes.
+        delete_targets = list(stale_shas)
+        delete_targets.extend({chunk.file_sha256 for chunk in chunk_list})
+        if delete_targets:
+            unique_deletes = sorted(set(delete_targets))
+            for sha in unique_deletes:
+                if not _SHA256_RE.match(sha):
+                    raise ValueError(f"Invalid SHA-256 digest: {sha!r}")
+            for start in range(0, len(unique_deletes), DEFAULT_LANCEDB_DELETE_BATCH_SIZE):
+                batch = unique_deletes[start : start + DEFAULT_LANCEDB_DELETE_BATCH_SIZE]
+                if len(batch) == 1:
+                    table.delete(f"file_sha256 = '{_escape_sql_literal(batch[0])}'")
+                else:
+                    quoted = ", ".join(f"'{_escape_sql_literal(s)}'" for s in batch)
+                    table.delete(f"file_sha256 IN ({quoted})")
 
-        records: list[dict[str, Any]] = []
-        for chunk, vec in zip(chunks, vectors, strict=True):
-            if len(vec) != self.embedder.dim:
-                raise RuntimeError(
-                    f"Vector dimension mismatch: expected {self.embedder.dim}, got {len(vec)}."
+        total_written = 0
+        for start in range(0, len(chunk_list), write_batch_size):
+            batch_chunks = chunk_list[start : start + write_batch_size]
+            batch_vecs = vectors[start : start + write_batch_size]
+            records: list[dict[str, Any]] = []
+            for chunk, vec in zip(batch_chunks, batch_vecs, strict=True):
+                if len(vec) != self.embedder.dim:
+                    raise RuntimeError(
+                        f"Vector dimension mismatch: expected {self.embedder.dim}, got {len(vec)}."
+                    )
+                records.append(
+                    {
+                        "chunk_id": chunk.chunk_id,
+                        "file_sha256": chunk.file_sha256,
+                        "rel_path": chunk.rel_path,
+                        "filename": chunk.filename,
+                        "subject": chunk.subject,
+                        "doc_type": chunk.doc_type,
+                        "page_number": int(chunk.page_number),
+                        "page_start": int(chunk.page_start),
+                        "page_end": int(chunk.page_end),
+                        "chunk_index": int(chunk.chunk_index),
+                        "char_offset": int(chunk.char_offset),
+                        "text": chunk.text,
+                        "vector": [float(v) for v in vec],
+                    }
                 )
-            records.append(
-                {
-                    "chunk_id": chunk.chunk_id,
-                    "file_sha256": chunk.file_sha256,
-                    "rel_path": chunk.rel_path,
-                    "filename": chunk.filename,
-                    "subject": chunk.subject,
-                    "doc_type": chunk.doc_type,
-                    "page_number": int(chunk.page_number),
-                    "page_start": int(chunk.page_start),
-                    "page_end": int(chunk.page_end),
-                    "chunk_index": int(chunk.chunk_index),
-                    "char_offset": int(chunk.char_offset),
-                    "text": chunk.text,
-                    "vector": [float(v) for v in vec],
-                }
-            )
+            table.add(records)
+            total_written += len(records)
 
-        table.add(records)
         self._invalidate_caches()
-        return len(records)
+        return total_written
 
     def count_chunks(self, *, subject: str | None = None) -> int:
         """Return total indexed chunk count, optionally filtered by subject."""

@@ -1,9 +1,14 @@
 mod config;
 mod downloader;
+mod inbox_ingest;
 mod process_manager;
 
 use config::{load_or_create_config, resolve_app_data_dir, save_config_to_disk, AppConfig};
 use downloader::download_qwen_model_impl;
+use inbox_ingest::{
+    ingest_to_inbox_sync, list_inbox_files_sync, save_web_note_to_inbox_sync, InboxFilesListing,
+    IngestSummary, SavedWebNoteResult,
+};
 use process_manager::{resolve_bundle_root, ProcessManager, RuntimeStatus};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -103,6 +108,31 @@ fn cancel_model_download(state: State<'_, AppState>) -> Result<(), String> {
     Ok(())
 }
 
+#[tauri::command]
+async fn ingest_to_inbox(paths: Vec<String>, inbox_dir: String) -> Result<IngestSummary, String> {
+    tokio::task::spawn_blocking(move || ingest_to_inbox_sync(paths, inbox_dir))
+        .await
+        .map_err(|e| format!("Lỗi tác vụ nhập tệp vào Inbox: {e}"))?
+}
+
+#[tauri::command]
+async fn list_inbox_files(inbox_dir: String) -> Result<InboxFilesListing, String> {
+    tokio::task::spawn_blocking(move || list_inbox_files_sync(inbox_dir))
+        .await
+        .map_err(|e| format!("Lỗi đọc danh sách tệp trong Inbox: {e}"))?
+}
+
+#[tauri::command]
+async fn save_web_note_to_inbox(
+    inbox_dir: String,
+    title: String,
+    content: String,
+) -> Result<SavedWebNoteResult, String> {
+    tokio::task::spawn_blocking(move || save_web_note_to_inbox_sync(inbox_dir, title, content))
+        .await
+        .map_err(|e| format!("Lỗi lưu ghi chú Web vào Inbox: {e}"))?
+}
+
 fn shutdown_background_services(app: &AppHandle) {
     if let Some(state) = app.try_state::<AppState>() {
         state.download_cancel.store(true, Ordering::SeqCst);
@@ -144,6 +174,9 @@ pub fn run() {
             start_or_restart_services,
             download_qwen_model,
             cancel_model_download,
+            ingest_to_inbox,
+            list_inbox_files,
+            save_web_note_to_inbox,
         ])
         .build(tauri::generate_context!())
         .expect("error while building ScholarDesk Tauri application");

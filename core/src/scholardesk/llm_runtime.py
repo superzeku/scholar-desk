@@ -344,3 +344,59 @@ class LlamaServerClient:
         if not isinstance(content, str):
             raise LlamaRuntimeError("Local llama-server returned non-string completion content.")
         return content
+
+    def complete_text(
+        self,
+        *,
+        system_prompt: str,
+        user_prompt: str,
+        temperature: float = 0.2,
+        max_tokens: int = 768,
+        seed: int = 42,
+    ) -> str:
+        """Send a plain-text completion request to local 127.0.0.1 llama-server (strictly loopback)."""
+        endpoint = f"{validate_loopback_url(self.base_url)}/v1/chat/completions"
+
+        if self.manager is not None:
+            if not self.manager.is_running():
+                self.manager.start()
+            else:
+                self.manager.touch()
+
+        payload = {
+            "cache_prompt": True,
+            "max_tokens": max_tokens,
+            "messages": [
+                {"content": system_prompt, "role": "system"},
+                {"content": user_prompt, "role": "user"},
+            ],
+            "seed": seed,
+            "temperature": temperature,
+        }
+        encoded = json.dumps(payload, sort_keys=True).encode("utf-8")
+        request = urllib.request.Request(
+            endpoint,
+            data=encoded,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+
+        try:
+            with self._urlopen(request, timeout=self.timeout_seconds) as response:
+                raw_bytes = response.read()
+        except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, OSError) as exc:
+            raise LlamaRuntimeError(f"Local llama-server request failed: {exc}") from exc
+        finally:
+            if self.manager is not None and self.manager.is_running():
+                self.manager.touch()
+
+        try:
+            parsed = json.loads(raw_bytes.decode("utf-8"))
+            choices = parsed["choices"]
+            content = choices[0]["message"]["content"]
+        except (UnicodeDecodeError, json.JSONDecodeError, KeyError, IndexError, TypeError) as exc:
+            raise LlamaRuntimeError(f"Malformed response from local llama-server: {exc}") from exc
+
+        if not isinstance(content, str):
+            raise LlamaRuntimeError("Local llama-server returned non-string completion content.")
+        return content.strip()

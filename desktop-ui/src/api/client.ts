@@ -13,12 +13,20 @@ import type {
   ApiErrorPayload,
   AskRequest,
   AskResponse,
+  DeleteSessionResponse,
   EvalsListResponse,
   FileOpsHistoryResponse,
   HealthResponse,
+  IndexAsyncStartResponse,
+  IndexCancelResponse,
   IndexRequest,
   IndexResponse,
+  IndexStatusResponse,
   LatestEvalResponse,
+  LocalSupplementRequest,
+  LocalSupplementResponse,
+  SaveInboxNoteRequest,
+  SaveInboxNoteResponse,
   SearchRequest,
   SearchResponse,
   SessionDetailResponse,
@@ -32,6 +40,10 @@ import type {
   TriageTopicPreviewResponse,
   TriageUndoRequest,
   TriageUndoResponse,
+  WebPreviewRequest,
+  WebPreviewResponse,
+  WebSupplementRequest,
+  WebSupplementResponse,
 } from "./types";
 
 export const DEFAULT_API_BASE = (import.meta.env.VITE_API_BASE ?? "http://127.0.0.1:8765").replace(
@@ -124,6 +136,18 @@ function mapServerErrorToVietnamese(code: string, fallback: string, status: numb
       return "Không tìm thấy tệp hoặc thư mục trong Vault.";
     case "MOVE_BLOCKED":
       return `Thao tác di chuyển bị chặn bởi lớp bảo vệ: ${fallback}`;
+    case "WEB_FETCH_DISABLED":
+      return "Tra cứu Web 1 chiều đang tắt. Hãy bật tùy chọn này trong mục Hệ thống nếu muốn dùng.";
+    case "WEB_CONFIRMATION_REQUIRED":
+      return "Cần xác nhận thủ công từ khóa trước khi kéo dữ liệu Web 1 chiều.";
+    case "WEB_QUOTA_EXCEEDED":
+      return "Đã dùng hết 5/5 lượt tra cứu Web trong phiên này. Hãy tạo phiên mới nếu cần.";
+    case "UNSAFE_OUTBOUND_QUERY":
+      return "Không thể trích xuất cụm từ khóa học thuật an toàn sau khi lọc thông tin cục bộ.";
+    case "NO_INTERNET":
+      return "Không có kết nối Internet hoặc không thể truy cập nguồn học thuật được phép.";
+    case "LLM_UNAVAILABLE":
+      return "Máy chủ AI cục bộ (llama-server) hiện không khả dụng. Hãy khởi động trong mục Hệ thống.";
     default:
       if (status >= 500) {
         return `Máy chủ cục bộ gặp sự cố (HTTP ${status}): ${fallback}`;
@@ -134,10 +158,11 @@ function mapServerErrorToVietnamese(code: string, fallback: string, status: numb
 
 interface RequestOptions {
   apiBase?: string;
-  method: "GET" | "POST";
+  method: "GET" | "POST" | "DELETE";
   path: string;
   body?: unknown;
   timeoutMs: number;
+  isLlmRequest?: boolean;
   signal?: AbortSignal;
 }
 
@@ -208,13 +233,13 @@ async function requestJson<T>(opts: RequestOptions): Promise<T> {
     }
     if (err instanceof DOMException && err.name === "AbortError") {
       if (timedOut) {
+        const timeoutSeconds = Math.max(1, Math.round(opts.timeoutMs / 1000));
         throw new ApiClientError({
           code: "REQUEST_TIMEOUT",
           message: `Request timed out after ${opts.timeoutMs}ms`,
-          userMessageVi:
-            opts.timeoutMs >= LLM_TIMEOUT_MS
-              ? "Yêu cầu quá thời gian chờ (120 giây). Hãy kiểm tra xem `llama-server` cục bộ có đang bận hoặc chưa khởi chạy không."
-              : "Không nhận được phản hồi kịp thời từ máy chủ cục bộ `sdesk serve`.",
+          userMessageVi: opts.isLlmRequest
+            ? `Yêu cầu AI cục bộ quá thời gian chờ (${timeoutSeconds} giây). Hãy kiểm tra xem \`llama-server\` cục bộ có đang bận hoặc chưa khởi chạy không.`
+            : `Yêu cầu tới máy chủ cục bộ \`sdesk serve\` quá thời gian chờ (${timeoutSeconds} giây). Hãy thử giảm phạm vi quét hoặc dùng lập chỉ mục nền.`,
           isTimeout: true,
         });
       }
@@ -337,6 +362,69 @@ export function postAsk(
     path: "/ask",
     body: payload,
     timeoutMs: LLM_TIMEOUT_MS,
+    isLlmRequest: true,
+    signal,
+  });
+}
+
+export function postAskSupplementLocal(
+  payload: LocalSupplementRequest,
+  apiBase?: string,
+  signal?: AbortSignal
+): Promise<LocalSupplementResponse> {
+  return requestJson<LocalSupplementResponse>({
+    apiBase,
+    method: "POST",
+    path: "/ask/supplement-local",
+    body: payload,
+    timeoutMs: LLM_TIMEOUT_MS,
+    isLlmRequest: true,
+    signal,
+  });
+}
+
+export function postWebPreview(
+  payload: WebPreviewRequest,
+  apiBase?: string,
+  signal?: AbortSignal
+): Promise<WebPreviewResponse> {
+  return requestJson<WebPreviewResponse>({
+    apiBase,
+    method: "POST",
+    path: "/web/preview",
+    body: payload,
+    timeoutMs: FAST_READ_TIMEOUT_MS,
+    signal,
+  });
+}
+
+export function postWebSupplement(
+  payload: WebSupplementRequest,
+  apiBase?: string,
+  signal?: AbortSignal
+): Promise<WebSupplementResponse> {
+  return requestJson<WebSupplementResponse>({
+    apiBase,
+    method: "POST",
+    path: "/web/supplement",
+    body: payload,
+    timeoutMs: LLM_TIMEOUT_MS,
+    isLlmRequest: true,
+    signal,
+  });
+}
+
+export function postSaveInboxNote(
+  payload: SaveInboxNoteRequest,
+  apiBase?: string,
+  signal?: AbortSignal
+): Promise<SaveInboxNoteResponse> {
+  return requestJson<SaveInboxNoteResponse>({
+    apiBase,
+    method: "POST",
+    path: "/inbox/save-note",
+    body: payload,
+    timeoutMs: FAST_READ_TIMEOUT_MS,
     signal,
   });
 }
@@ -377,6 +465,20 @@ export function getSessionDetail(
   });
 }
 
+export function deleteSession(
+  sessionId: string,
+  apiBase?: string,
+  signal?: AbortSignal
+): Promise<DeleteSessionResponse> {
+  return requestJson<DeleteSessionResponse>({
+    apiBase,
+    method: "DELETE",
+    path: `/sessions/${encodeURIComponent(sessionId)}`,
+    timeoutMs: FAST_READ_TIMEOUT_MS,
+    signal,
+  });
+}
+
 export function getEvals(
   limit = 10,
   apiBase?: string,
@@ -409,12 +511,14 @@ export function postTriageTopicPreview(
   apiBase?: string,
   signal?: AbortSignal
 ): Promise<TriageTopicPreviewResponse> {
+  const usesLlm = Boolean(payload.use_llm);
   return requestJson<TriageTopicPreviewResponse>({
     apiBase,
     method: "POST",
     path: "/triage/preview",
     body: { ...payload, mode: "topic" },
-    timeoutMs: payload.use_llm ? LLM_TIMEOUT_MS : FAST_READ_TIMEOUT_MS,
+    timeoutMs: usesLlm ? LLM_TIMEOUT_MS : 30_000,
+    isLlmRequest: usesLlm,
     signal,
   });
 }
@@ -448,13 +552,44 @@ export function postIndex(
   payload: IndexRequest = {},
   apiBase?: string,
   signal?: AbortSignal
-): Promise<IndexResponse> {
-  return requestJson<IndexResponse>({
+): Promise<IndexAsyncStartResponse | IndexResponse> {
+  const asyncMode = payload.async_mode ?? true;
+  return requestJson<IndexAsyncStartResponse | IndexResponse>({
     apiBase,
     method: "POST",
     path: "/index",
-    body: payload,
-    timeoutMs: LLM_TIMEOUT_MS,
+    body: { ...payload, async_mode: asyncMode },
+    timeoutMs: asyncMode ? FAST_READ_TIMEOUT_MS : LLM_TIMEOUT_MS,
+    isLlmRequest: false,
+    signal,
+  });
+}
+
+export function getIndexStatus(
+  apiBase?: string,
+  signal?: AbortSignal
+): Promise<IndexStatusResponse> {
+  return requestJson<IndexStatusResponse>({
+    apiBase,
+    method: "GET",
+    path: "/index/status",
+    timeoutMs: FAST_READ_TIMEOUT_MS,
+    isLlmRequest: false,
+    signal,
+  });
+}
+
+export function postIndexCancel(
+  apiBase?: string,
+  signal?: AbortSignal
+): Promise<IndexCancelResponse> {
+  return requestJson<IndexCancelResponse>({
+    apiBase,
+    method: "POST",
+    path: "/index/cancel",
+    body: {},
+    timeoutMs: FAST_READ_TIMEOUT_MS,
+    isLlmRequest: false,
     signal,
   });
 }

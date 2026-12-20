@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { getHealth } from "./api/client";
+import { ApiClientError, getHealth } from "./api/client";
 import {
   extractLoopbackPort,
   getAppConfig,
@@ -15,6 +15,7 @@ import {
   SearchIcon,
   SettingsIcon,
 } from "./components/Icons";
+import { AskSessionProvider } from "./context/AskSessionContext";
 import {
   isOnboardingCompleted,
   loadLocalSettings,
@@ -35,6 +36,11 @@ export function App() {
   const [showOnboarding, setShowOnboarding] = useState<boolean>(() => !isOnboardingCompleted());
   const [activeTab, setActiveTab] = useState<ActiveTab>("ask");
   const [health, setHealth] = useState<HealthResponse | null>(null);
+  const [vaultVersion, setVaultVersion] = useState(0);
+
+  const handleVaultChanged = () => {
+    setVaultVersion((v) => v + 1);
+  };
 
   useEffect(() => {
     if (!isTauriRuntime()) {
@@ -54,6 +60,8 @@ export function App() {
             vaultPath: cfg.vault_path || prev.vaultPath,
             dbPath: cfg.db_path || prev.dbPath,
             modelPath: cfg.model_path || prev.modelPath,
+            inboxPath: typeof cfg.inbox_path === "string" ? cfg.inbox_path : prev.inboxPath,
+            allowWebFetch: Boolean(cfg.allow_web_fetch),
           };
           saveLocalSettings(merged);
           return merged;
@@ -71,9 +79,14 @@ export function App() {
     const controller = new AbortController();
     void getHealth(settings.apiBase, controller.signal)
       .then((res) => setHealth(res))
-      .catch(() => setHealth(null));
+      .catch((err: unknown) => {
+        if (err instanceof ApiClientError && err.isAborted) {
+          return;
+        }
+        setHealth(null);
+      });
     return () => controller.abort();
-  }, [settings.apiBase, activeTab, showOnboarding]);
+  }, [settings.apiBase, activeTab, showOnboarding, vaultVersion]);
 
   const handleUpdateSettings = (next: LocalSettings) => {
     setSettings(next);
@@ -83,6 +96,8 @@ export function App() {
         vault_path: next.vaultPath,
         db_path: next.dbPath,
         model_path: next.modelPath,
+        inbox_path: next.inboxPath,
+        allow_web_fetch: next.allowWebFetch,
         api_port: extractLoopbackPort(next.apiBase, 8765),
         llm_port: extractLoopbackPort(next.llmUrl, 8080),
       };
@@ -114,81 +129,110 @@ export function App() {
       : "degraded";
   const statusLabel = !health
     ? "Backend ngoại tuyến"
-    : health.status === "ok"
-      ? "Cục bộ sẵn sàng"
-      : "Cần kiểm tra Vault/DB";
+    : health.indexing
+      ? "Đang lập chỉ mục..."
+      : health.status === "ok"
+        ? "Cục bộ sẵn sàng"
+        : "Cần kiểm tra Vault/DB";
+
+  const effectiveVaultRoot = settings.vaultPath.trim() || health?.vault_root || "";
+  const effectiveInboxDir =
+    settings.inboxPath.trim() ||
+    health?.inbox_dir ||
+    (effectiveVaultRoot
+      ? `${effectiveVaultRoot.replace(/[\\/]+$/, "")}${effectiveVaultRoot.includes("\\") ? "\\" : "/"}inbox`
+      : "");
+  const webFetchEnabled = health?.web_fetch_enabled ?? settings.allowWebFetch;
 
   return (
-    <div className="app-shell">
-      <aside className="sidebar" aria-label="Điều hướng chính">
-        <div className="sidebar-top">
-          <div className="brand">
-            <div className="brand-title">
-              <span className="brand-mark">S</span>
-              <span>ScholarDesk</span>
+    <AskSessionProvider
+      apiBase={settings.apiBase}
+      llmUrl={settings.llmUrl}
+      inboxDir={effectiveInboxDir}
+      webFetchEnabled={webFetchEnabled}
+      vaultVersion={vaultVersion}
+    >
+      <div className="app-shell">
+        <aside className="sidebar" aria-label="Điều hướng chính">
+          <div className="sidebar-top">
+            <div className="brand">
+              <div className="brand-title">
+                <span className="brand-mark">S</span>
+                <span>ScholarDesk</span>
+              </div>
+              <div className="brand-sub">100% Ngoại tuyến · Trợ lý Học tập</div>
             </div>
-            <div className="brand-sub">100% Ngoại tuyến · Trợ lý Học tập</div>
+
+            <nav className="nav-list">
+              <button
+                type="button"
+                className={`nav-item ${activeTab === "ask" ? "active" : ""}`}
+                onClick={() => setActiveTab("ask")}
+              >
+                <MessageSquareIcon size={16} />
+                <span>Hỏi đáp AI</span>
+              </button>
+              <button
+                type="button"
+                className={`nav-item ${activeTab === "search" ? "active" : ""}`}
+                onClick={() => setActiveTab("search")}
+              >
+                <SearchIcon size={16} />
+                <span>Tìm kiếm</span>
+              </button>
+              <button
+                type="button"
+                className={`nav-item ${activeTab === "organize" ? "active" : ""}`}
+                onClick={() => setActiveTab("organize")}
+              >
+                <FolderSyncIcon size={16} />
+                <span>Sắp xếp file</span>
+              </button>
+              <button
+                type="button"
+                className={`nav-item ${activeTab === "system" ? "active" : ""}`}
+                onClick={() => setActiveTab("system")}
+              >
+                <SettingsIcon size={16} />
+                <span>Hệ thống</span>
+              </button>
+            </nav>
           </div>
 
-          <nav className="nav-list">
-            <button
-              type="button"
-              className={`nav-item ${activeTab === "ask" ? "active" : ""}`}
-              onClick={() => setActiveTab("ask")}
-            >
-              <MessageSquareIcon size={16} />
-              <span>Hỏi đáp AI</span>
-            </button>
-            <button
-              type="button"
-              className={`nav-item ${activeTab === "search" ? "active" : ""}`}
-              onClick={() => setActiveTab("search")}
-            >
-              <SearchIcon size={16} />
-              <span>Tìm kiếm</span>
-            </button>
-            <button
-              type="button"
-              className={`nav-item ${activeTab === "organize" ? "active" : ""}`}
-              onClick={() => setActiveTab("organize")}
-            >
-              <FolderSyncIcon size={16} />
-              <span>Sắp xếp file</span>
-            </button>
-            <button
-              type="button"
-              className={`nav-item ${activeTab === "system" ? "active" : ""}`}
-              onClick={() => setActiveTab("system")}
-            >
-              <SettingsIcon size={16} />
-              <span>Hệ thống</span>
-            </button>
-          </nav>
-        </div>
-
-        <div className="sidebar-footer">
-          <div className="status-pill" title={`API: ${settings.apiBase}`}>
-            <span className={`status-dot ${statusClass}`} />
-            <span>{statusLabel}</span>
+          <div className="sidebar-footer">
+            <div className="status-pill" title={`API: ${settings.apiBase}`}>
+              <span className={`status-dot ${statusClass}`} />
+              <span>{statusLabel}</span>
+            </div>
           </div>
-        </div>
-      </aside>
+        </aside>
 
-      <main className="workspace">
-        {activeTab === "ask" && <AskView apiBase={settings.apiBase} llmUrl={settings.llmUrl} />}
-        {activeTab === "search" && <SearchView apiBase={settings.apiBase} />}
-        {activeTab === "organize" && (
-          <OrganizeView apiBase={settings.apiBase} llmUrl={settings.llmUrl} />
-        )}
-        {activeTab === "system" && (
-          <SystemView
-            settings={settings}
-            onUpdateSettings={handleUpdateSettings}
-            onReopenOnboarding={() => setShowOnboarding(true)}
-          />
-        )}
-      </main>
-    </div>
+        <main className="workspace">
+          {activeTab === "ask" && <AskView />}
+          {activeTab === "search" && <SearchView apiBase={settings.apiBase} />}
+          {activeTab === "organize" && (
+            <OrganizeView
+              apiBase={settings.apiBase}
+              llmUrl={settings.llmUrl}
+              settings={settings}
+              healthVaultRoot={health?.vault_root ?? ""}
+              healthDocumentCount={health?.document_count ?? null}
+              healthChunkCount={health?.chunk_count ?? null}
+              onUpdateSettings={handleUpdateSettings}
+              onVaultChanged={handleVaultChanged}
+            />
+          )}
+          {activeTab === "system" && (
+            <SystemView
+              settings={settings}
+              onUpdateSettings={handleUpdateSettings}
+              onReopenOnboarding={() => setShowOnboarding(true)}
+              onVaultChanged={handleVaultChanged}
+            />
+          )}
+        </main>
+      </div>
+    </AskSessionProvider>
   );
 }
 

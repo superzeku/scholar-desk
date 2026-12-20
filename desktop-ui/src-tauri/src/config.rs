@@ -11,6 +11,10 @@ pub struct AppConfig {
     pub vault_path: String,
     pub db_path: String,
     pub model_path: String,
+    #[serde(default)]
+    pub inbox_path: String,
+    #[serde(default)]
+    pub allow_web_fetch: bool,
     pub api_port: u16,
     pub llm_port: u16,
 }
@@ -23,6 +27,8 @@ impl AppConfig {
             vault_path: vault_dir.to_string_lossy().to_string(),
             db_path: db_file.to_string_lossy().to_string(),
             model_path: String::new(),
+            inbox_path: String::new(),
+            allow_web_fetch: false,
             api_port: DEFAULT_API_PORT,
             llm_port: DEFAULT_LLM_PORT,
         }
@@ -41,6 +47,7 @@ impl AppConfig {
             self.db_path = self.db_path.trim().to_string();
         }
         self.model_path = self.model_path.trim().to_string();
+        self.inbox_path = self.inbox_path.trim().to_string();
         if self.api_port == 0 {
             self.api_port = DEFAULT_API_PORT;
         }
@@ -102,4 +109,36 @@ pub fn save_config_to_disk(app: &AppHandle, config: &AppConfig) -> Result<AppCon
         .map_err(|e| format!("Failed to serialize config: {e}"))?;
     fs::write(&path, json).map_err(|e| format!("Failed to write config.json: {e}"))?;
     Ok(clean)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_legacy_config_json_defaults_allow_web_fetch_false() {
+        let legacy_json = r#"{
+            "vault_path": "D:\\ScholarDesk\\Vault",
+            "db_path": "D:\\ScholarDesk\\data\\scholardesk.db",
+            "model_path": "",
+            "api_port": 8765,
+            "llm_port": 8080
+        }"#;
+
+        let parsed: AppConfig =
+            serde_json::from_str(legacy_json).expect("legacy config.json must deserialize");
+        assert!(!parsed.allow_web_fetch);
+        assert!(parsed.inbox_path.is_empty());
+        assert_eq!(parsed.api_port, 8765);
+        assert_eq!(parsed.llm_port, 8080);
+    }
+
+    #[test]
+    fn test_default_config_sets_allow_web_fetch_false() {
+        let cfg = AppConfig::default_for_dir(Path::new("C:\\Temp\\ScholarDesk"));
+        assert!(!cfg.allow_web_fetch);
+        let roundtrip: AppConfig =
+            serde_json::from_str(&serde_json::to_string(&cfg).unwrap()).unwrap();
+        assert!(!roundtrip.allow_web_fetch);
+    }
 }

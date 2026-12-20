@@ -19,6 +19,22 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
 FORBIDDEN_CLOUD_ROOTS = frozenset({"openai", "anthropic", "litellm"})
+FORBIDDEN_HTTP_CLIENT_ROOTS = frozenset({"httpx", "requests"})
+LOOPBACK_URLLIB_ALLOWLIST = frozenset(
+    {
+        "core/src/scholardesk/llm_runtime.py",
+        "core/src/scholardesk/local_api.py",
+        "core/src/scholardesk/retrieval.py",
+    }
+)
+ISOLATED_WEB_FETCH_REL_PATH = "core/src/scholardesk/web_fetch.py"
+FORBIDDEN_WEB_FETCH_METHODS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("HTTP POST", re.compile(r"""method\s*=\s*["']POST["']""", re.IGNORECASE)),
+    ("HTTP PUT", re.compile(r"""method\s*=\s*["']PUT["']""", re.IGNORECASE)),
+    ("HTTP PATCH", re.compile(r"""method\s*=\s*["']PATCH["']""", re.IGNORECASE)),
+    ("HTTP DELETE", re.compile(r"""method\s*=\s*["']DELETE["']""", re.IGNORECASE)),
+    ("urllib Request data=", re.compile(r"""urllib\.request\.Request\s*\([^)]*\bdata\s*=""", re.DOTALL)),
+)
 DESTRUCTIVE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("os.remove", re.compile(r"\bos\.remove\s*\(")),
     ("os.unlink", re.compile(r"\bos\.unlink\s*\(")),
@@ -184,6 +200,91 @@ def _check_destructive_deletes(py_file: Path, source: str) -> list[Violation]:
     return violations
 
 
+def _check_outbound_http_isolation(py_file: Path, source: str) -> list[Violation]:
+    """Enforce outbound HTTP isolation: only web_fetch.py may contact external allowlisted hosts (GET-only)."""
+    violations: list[Violation] = []
+    try:
+        rel_posix = py_file.relative_to(REPO_ROOT).as_posix()
+    except ValueError:
+        rel_posix = py_file.as_posix()
+
+    try:
+        tree = ast.parse(source, filename=str(py_file))
+    except SyntaxError:
+        return violations
+
+    is_web_fetch = rel_posix == ISOLATED_WEB_FETCH_REL_PATH
+    is_loopback_allowed = rel_posix in LOOPBACK_URLLIB_ALLOWLIST
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                name = alias.name
+                root = name.split(".", 1)[0]
+                if root in FORBIDDEN_HTTP_CLIENT_ROOTS and not is_web_fetch:
+                    violations.append(
+                        Violation(
+                            path=py_file,
+                            line=node.lineno,
+                            rule="OUTBOUND_HTTP_ISOLATION",
+                            detail=f"Forbidden HTTP library '{name}' outside isolated web_fetch.py",
+                        )
+                    )
+                if (name == "urllib.request" or name.startswith("urllib.request.")) and not (
+                    is_web_fetch or is_loopback_allowed
+                ):
+                    violations.append(
+                        Violation(
+                            path=py_file,
+                            line=node.lineno,
+                            rule="OUTBOUND_HTTP_ISOLATION",
+                            detail="Forbidden 'urllib.request' import outside loopback-validated or web_fetch modules",
+                        )
+                    )
+        elif isinstance(node, ast.ImportFrom):
+            module = node.module or ""
+            root = module.split(".", 1)[0]
+            if root in FORBIDDEN_HTTP_CLIENT_ROOTS and not is_web_fetch:
+                violations.append(
+                    Violation(
+                        path=py_file,
+                        line=node.lineno,
+                        rule="OUTBOUND_HTTP_ISOLATION",
+                        detail=f"Forbidden HTTP import from '{module}' outside isolated web_fetch.py",
+                    )
+                )
+            if (
+                module == "urllib.request"
+                or module.startswith("urllib.request.")
+                or (module == "urllib" and any(a.name == "request" for a in node.names))
+            ) and not (is_web_fetch or is_loopback_allowed):
+                violations.append(
+                    Violation(
+                        path=py_file,
+                        line=node.lineno,
+                        rule="OUTBOUND_HTTP_ISOLATION",
+                        detail=f"Forbidden 'urllib.request' import from '{module}' outside allowed modules",
+                    )
+                )
+
+    if is_web_fetch:
+        code_lines = _strip_python_comments(source)
+        code_body = "\n".join(code_lines.get(i, "") for i in range(1, len(source.splitlines()) + 1))
+        for label, pattern in FORBIDDEN_WEB_FETCH_METHODS:
+            match = pattern.search(code_body)
+            if match:
+                line_no = code_body[: match.start()].count("\n") + 1
+                violations.append(
+                    Violation(
+                        path=py_file,
+                        line=line_no,
+                        rule="WEB_FETCH_GET_ONLY",
+                        detail=f"Forbidden non-GET outbound call ({label}) in web_fetch.py",
+                    )
+                )
+    return violations
+
+
 def _audit_python_runtime_dirs() -> list[Violation]:
     violations: list[Violation] = []
     target_dirs = [REPO_ROOT / "core" / "src", REPO_ROOT / "mcp-servers"]
@@ -192,6 +293,7 @@ def _audit_python_runtime_dirs() -> list[Violation]:
             source = py_file.read_text(encoding="utf-8")
             violations.extend(_check_cloud_imports(py_file, source))
             violations.extend(_check_destructive_deletes(py_file, source))
+            violations.extend(_check_outbound_http_isolation(py_file, source))
     return violations
 
 

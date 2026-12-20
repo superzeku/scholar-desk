@@ -14,6 +14,7 @@ import json
 import math
 import re
 import subprocess
+import sys
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, Protocol
@@ -300,18 +301,7 @@ class LocalOnnxEmbedder:
         attention_mask = [1] * len(input_ids)
         return input_ids, attention_mask
 
-    def _embed_one(self, text: str) -> list[float]:
-        input_ids, attention_mask = self._encode_tokens(text)
-        inputs: dict[str, Any] = {}
-        for inp in self._session.get_inputs():
-            if "mask" in inp.name:
-                inputs[inp.name] = [attention_mask]
-            else:
-                inputs[inp.name] = [input_ids]
-        outputs = self._session.run(None, inputs)
-        raw = outputs[0]
-        flat: list[float] = []
-        row = raw[0]
+    def _normalize_output_row(self, row: Any) -> list[float]:
         if hasattr(row, "tolist"):
             row = row.tolist()
         if isinstance(row, list) and row and isinstance(row[0], list):
@@ -328,8 +318,36 @@ class LocalOnnxEmbedder:
             flat = flat[: self.dim]
         return _l2_normalize(flat)
 
-    def embed_documents(self, texts: Sequence[str]) -> list[list[float]]:
-        return [self._embed_one(text) for text in texts]
+    def _embed_batch(self, texts: Sequence[str]) -> list[list[float]]:
+        if not texts:
+            return []
+        encoded = [self._encode_tokens(text) for text in texts]
+        max_len = max(len(ids) for ids, _ in encoded)
+        batch_ids = [ids + [0] * (max_len - len(ids)) for ids, _ in encoded]
+        batch_mask = [mask + [0] * (max_len - len(mask)) for _, mask in encoded]
+
+        inputs: dict[str, Any] = {}
+        for inp in self._session.get_inputs():
+            if "mask" in inp.name:
+                inputs[inp.name] = batch_mask
+            else:
+                inputs[inp.name] = batch_ids
+        outputs = self._session.run(None, inputs)
+        raw = outputs[0]
+        return [self._normalize_output_row(raw[idx]) for idx in range(len(texts))]
+
+    def _embed_one(self, text: str) -> list[float]:
+        return self._embed_batch([text])[0]
+
+    def embed_documents(self, texts: Sequence[str], *, batch_size: int = 64) -> list[list[float]]:
+        if not texts:
+            return []
+        text_list = list(texts)
+        vectors: list[list[float]] = []
+        step = max(1, batch_size)
+        for start in range(0, len(text_list), step):
+            vectors.extend(self._embed_batch(text_list[start : start + step]))
+        return vectors
 
     def embed_query(self, text: str) -> list[float]:
         return self._embed_one(text)
@@ -472,6 +490,9 @@ class LeanGroundingVerifier:
             return _refuse("KERNEL_BINARY_NOT_FOUND")
 
         raw_stdin = json.dumps(validated.model_dump(), sort_keys=True)
+        run_kwargs: dict[str, object] = {}
+        if sys.platform == "win32":
+            run_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         try:
             proc = subprocess.run(
                 [str(self.kernel_path)],
@@ -481,6 +502,7 @@ class LeanGroundingVerifier:
                 timeout=self.timeout_seconds,
                 check=False,
                 shell=False,
+                **run_kwargs,  # type: ignore[arg-type]
             )
         except subprocess.TimeoutExpired:
             return _refuse("KERNEL_TIMEOUT")

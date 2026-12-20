@@ -37,6 +37,7 @@ from scholardesk.retrieval import DeterministicHashEmbedder, Embedder, LlamaServ
 _DEFAULT_VAULT_ENV = "SCHOLARDESK_VAULT"
 _DEFAULT_DB_ENV = "SCHOLARDESK_DB"
 _DEFAULT_LANCEDB_ENV = "SCHOLARDESK_LANCEDB"
+_DEFAULT_INBOX_ENV = "SCHOLARDESK_INBOX"
 _DEFAULT_LLM_URL = f"http://{DEFAULT_LLM_HOST}:{DEFAULT_LLM_PORT}"
 
 
@@ -92,13 +93,28 @@ def build_parser() -> argparse.ArgumentParser:
             f"(default: {DEFAULT_LIVE_GROUNDING_THRESHOLD_X1000})."
         ),
     )
+    parser.add_argument(
+        "--inbox-dir",
+        default=None,
+        help="Optional Inbox directory path (defaults to <vault>/inbox).",
+    )
+    parser.add_argument(
+        "--allow-web-fetch",
+        action="store_true",
+        default=False,
+        help=(
+            "Opt-in one-way outbound-sanitized academic web fetch "
+            "(default: disabled / 100% offline)."
+        ),
+    )
     return parser
 
 
-def _resolve_runtime_paths(args: argparse.Namespace) -> tuple[Path, Path, Path]:
+def _resolve_runtime_paths(args: argparse.Namespace) -> tuple[Path, Path, Path, Path]:
     vault_raw = args.vault or os.environ.get(_DEFAULT_VAULT_ENV)
     db_raw = args.db or os.environ.get(_DEFAULT_DB_ENV)
     lancedb_raw = args.lancedb or os.environ.get(_DEFAULT_LANCEDB_ENV)
+    inbox_raw = getattr(args, "inbox_dir", None) or os.environ.get(_DEFAULT_INBOX_ENV)
 
     vault_root = Path(vault_raw).expanduser().resolve() if vault_raw else (Path.cwd() / "vault").resolve()
     db_path = (
@@ -111,7 +127,12 @@ def _resolve_runtime_paths(args: argparse.Namespace) -> tuple[Path, Path, Path]:
         if lancedb_raw
         else (db_path.parent / "lancedb").resolve(strict=False)
     )
-    return vault_root, db_path, lancedb_dir
+    inbox_dir = (
+        Path(inbox_raw).expanduser().resolve(strict=False)
+        if inbox_raw and str(inbox_raw).strip()
+        else (vault_root / "inbox").resolve(strict=False)
+    )
+    return vault_root, db_path, lancedb_dir, inbox_dir
 
 
 def _build_embedder(embedder_name: str, llm_url: str) -> Embedder:
@@ -125,7 +146,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
 
-    vault_root, db_path, lancedb_dir = _resolve_runtime_paths(args)
+    vault_root, db_path, lancedb_dir, inbox_dir = _resolve_runtime_paths(args)
 
     # Ring-1 Containment: reject non-loopback host or LLM URL BEFORE binding any socket.
     try:
@@ -136,9 +157,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"[BLOCKED] {exc.code}: {exc}", file=sys.stderr, flush=True)
         return 1
 
-    # Ensure Vault root and SQLite WAL database exist so fresh launches report healthy.
+    # Ensure Vault root, Inbox dir, and SQLite WAL database exist so fresh launches report healthy.
     try:
         vault_root.mkdir(parents=True, exist_ok=True)
+        (vault_root / "inbox").mkdir(parents=True, exist_ok=True)
+        inbox_dir.mkdir(parents=True, exist_ok=True)
         if not db_path.is_file():
             init_db(db_path)
     except OSError as exc:
@@ -156,6 +179,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             embedder=embedder,
             min_threshold_x1000=args.threshold,
             warmup=True,
+            allow_web_fetch=bool(args.allow_web_fetch),
+            inbox_dir=inbox_dir,
         )
     except LoopbackOnlyError as exc:
         print(f"[BLOCKED] {exc.code}: {exc}", file=sys.stderr, flush=True)

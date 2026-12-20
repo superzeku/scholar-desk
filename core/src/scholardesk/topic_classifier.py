@@ -17,7 +17,12 @@ from pathlib import Path, PurePosixPath
 
 from pydantic import ValidationError
 
-from scholardesk.ingestion import SUPPORTED_EXTENSIONS, OfficeExtractionError, extract_pages
+from scholardesk.ingestion import (
+    SUPPORTED_EXTENSIONS,
+    UNREADABLE_DOCUMENT_ERRORS,
+    extract_pages,
+    format_unreadable_file_reason,
+)
 from scholardesk.llm_runtime import LlamaRuntimeError, LlamaServerClient, validate_loopback_url
 from scholardesk.schemas import TopicLLMRefinement, TopicProposal
 from scholardesk.vault import VaultJail
@@ -454,6 +459,7 @@ def extract_content_snippet(
     *,
     max_pages: int = DEFAULT_MAX_SNIPPET_PAGES,
     max_chars: int = DEFAULT_MAX_SNIPPET_CHARS,
+    parse_warnings: list[str] | None = None,
 ) -> str:
     """Extract a bounded read-only text snippet from a Vault-jailed file using ingestion.py extractors."""
     if max_pages < 1:
@@ -472,8 +478,11 @@ def extract_content_snippet(
 
     try:
         pages = extract_pages(resolved)
-    except OfficeExtractionError as exc:
-        logger.warning("Read-only snippet extraction skipped for '%s': %s", resolved.name, exc)
+    except UNREADABLE_DOCUMENT_ERRORS as exc:
+        reason = format_unreadable_file_reason(exc)
+        logger.warning("Read-only snippet extraction skipped for '%s': %s", resolved.name, reason)
+        if parse_warnings is not None:
+            parse_warnings.append(reason)
         return ""
 
     selected_texts = [text.strip() for _, text in pages[:max_pages] if text and text.strip()]
@@ -658,6 +667,7 @@ def classify_file_topic(
     llm_confidence_threshold: float = DEFAULT_LLM_CONFIDENCE_THRESHOLD,
     force_llm: bool = False,
     llm_timeout_seconds: float = DEFAULT_LLM_TIMEOUT_SECONDS,
+    parse_warnings: list[str] | None = None,
 ) -> TopicProposal:
     """Classify a Vault-jailed file by actual content + filename without mutating the Vault."""
     if llm_url is not None:
@@ -674,6 +684,7 @@ def classify_file_topic(
         source_rel_path,
         max_pages=max_pages,
         max_chars=max_chars,
+        parse_warnings=parse_warnings,
     )
     normalized_taxonomy = _normalize_taxonomy(taxonomy)
     topic_slug, confidence, matched = _score_taxonomy(

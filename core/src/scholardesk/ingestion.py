@@ -10,23 +10,38 @@ from __future__ import annotations
 
 import bisect
 import logging
+import os
 import re
 import shutil
 import sqlite3
 import subprocess
 import tempfile
+import threading
 import xml.etree.ElementTree as ET
 import zipfile
 import zlib
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
+from typing import Any
 
 import pymupdf
 
-from scholardesk.db import connect_ro, connect_rw
-from scholardesk.rag_schemas import DocumentChunk, IngestionFileResult, IngestionSummary
+from scholardesk.db import connect_ro, connect_rw, ensure_documents_stat_columns
+from scholardesk.rag_schemas import (
+    DocumentChunk,
+    IngestionFileResult,
+    IngestionSummary,
+    SkippedFileError,
+)
 from scholardesk.schemas import DocType
-from scholardesk.vault import VaultJail, VaultJailViolation, compute_sha256
+from scholardesk.vault import (
+    ScannedFileEntry,
+    VaultJail,
+    compute_sha256,
+    scan_directory_fast,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -34,6 +49,8 @@ SUPPORTED_EXTENSIONS: frozenset[str] = frozenset({".pdf", ".md", ".txt", ".docx"
 DEFAULT_CHUNK_SIZE = 800
 DEFAULT_CHUNK_OVERLAP = 120
 DEFAULT_FALLBACK_SUBJECT = "general"
+DEFAULT_FILE_BATCH_SIZE = 64
+DEFAULT_PARSE_WORKERS: int = min(8, max(2, os.cpu_count() or 2))
 
 # Ring-1 archive & legacy binary hardening caps
 MAX_ARCHIVE_ENTRIES: int = 2048
@@ -69,6 +86,25 @@ _OLE2_NOISE_STRINGS: frozenset[str] = frozenset(
 
 class OfficeExtractionError(ValueError):
     """Raised when an Office document is malformed, encrypted, or violates archive safety caps."""
+
+
+UNREADABLE_DOCUMENT_ERRORS: tuple[type[BaseException], ...] = (
+    OfficeExtractionError,
+    pymupdf.FileDataError,
+    RuntimeError,
+    ValueError,
+    OSError,
+    UnicodeDecodeError,
+)
+
+
+def format_unreadable_file_reason(exc: BaseException) -> str:
+    """Format a concise, non-empty human-readable reason for a skipped unreadable file."""
+    detail = str(exc).strip()
+    exc_name = type(exc).__name__
+    if detail:
+        return f"{exc_name}: {detail}"[:300]
+    return exc_name
 
 _DOC_TYPE_PATTERNS: tuple[tuple[DocType, re.Pattern[str]], ...] = (
     ("syllabus", re.compile(r"(?:^|[/_.\-\s])syllabus(?:$|[/_.\-\s])", re.IGNORECASE)),
@@ -754,8 +790,35 @@ def chunk_pages(
     return chunks
 
 
+@dataclass(frozen=True)
+class _CachedDocRow:
+    """In-memory snapshot of one row from SQLite `documents` for O(1) stat-cache pre-filtering."""
+
+    rel_path: str
+    file_sha256: str
+    mtime_ns: int
+    file_size_bytes: int
+    subject: str
+    doc_type: DocType
+    page_count: int
+
+
+@dataclass
+class _ParsedCandidate:
+    """Result of parallel hash + extraction + chunking for one file before bulk DB commit."""
+
+    entry: ScannedFileEntry
+    subject: str
+    doc_type: DocType
+    file_sha256: str
+    page_count: int
+    chunks: list[DocumentChunk]
+    status: str  # "parsed" | "skipped_sha_unchanged" | "error"
+    error: str | None = None
+
+
 class VaultIngestor:
-    """Vault-jailed, incremental page-aware document ingestor backed by SQLite WAL."""
+    """Vault-jailed, high-throughput incremental page-aware document ingestor backed by SQLite WAL."""
 
     def __init__(
         self,
@@ -764,15 +827,107 @@ class VaultIngestor:
         *,
         chunk_size: int = DEFAULT_CHUNK_SIZE,
         chunk_overlap: int = DEFAULT_CHUNK_OVERLAP,
+        max_workers: int | None = None,
+        file_batch_size: int = DEFAULT_FILE_BATCH_SIZE,
     ) -> None:
         if chunk_size < 1:
             raise ValueError(f"chunk_size must be >= 1; got {chunk_size}.")
         if chunk_overlap < 0 or chunk_overlap >= chunk_size:
             raise ValueError(f"chunk_overlap must satisfy 0 <= overlap < chunk_size; got {chunk_overlap}.")
+        if file_batch_size < 1:
+            raise ValueError(f"file_batch_size must be >= 1; got {file_batch_size}.")
         self.vault = VaultJail(vault_root)
         self.db_path = Path(db_path).resolve()
         self.chunk_size = chunk_size
         self.chunk_overlap = chunk_overlap
+        self.max_workers = (
+            max(1, min(8, max_workers))
+            if max_workers is not None
+            else min(8, max(2, os.cpu_count() or 2))
+        )
+        self.file_batch_size = file_batch_size
+
+    def _ensure_stat_schema(self) -> None:
+        """Ensure legacy SQLite databases have the `mtime_ns` column before reading/writing."""
+        conn = connect_rw(self.db_path)
+        try:
+            ensure_documents_stat_columns(conn)
+            conn.commit()
+        finally:
+            conn.close()
+
+    def _preload_cached_documents(self) -> dict[str, _CachedDocRow]:
+        """Load all indexed documents into an in-memory dict in ONE bulk read-only SQLite SELECT."""
+        if not self.db_path.is_file():
+            return {}
+        conn = connect_ro(self.db_path)
+        try:
+            cols = {
+                str(row[1]).lower()
+                for row in conn.execute("PRAGMA table_info(documents);").fetchall()
+            }
+            has_mtime = "mtime_ns" in cols
+            query = (
+                "SELECT vault_rel_path, file_sha256, mtime_ns, file_size_bytes, "
+                "subject, doc_type, page_count FROM documents"
+                if has_mtime
+                else "SELECT vault_rel_path, file_sha256, 0 AS mtime_ns, file_size_bytes, "
+                "subject, doc_type, page_count FROM documents"
+            )
+            rows = conn.execute(query).fetchall()
+        except sqlite3.Error:
+            return {}
+        finally:
+            conn.close()
+
+        cached: dict[str, _CachedDocRow] = {}
+        for row in rows:
+            rel_path = str(row["vault_rel_path"])
+            cached[rel_path] = _CachedDocRow(
+                rel_path=rel_path,
+                file_sha256=str(row["file_sha256"]),
+                mtime_ns=int(row["mtime_ns"] or 0),
+                file_size_bytes=int(row["file_size_bytes"] or 0),
+                subject=str(row["subject"]),
+                doc_type=row["doc_type"],
+                page_count=int(row["page_count"] or 0),
+            )
+        return cached
+
+    def _lookup_cached_by_rel_path(self, rel_path: str) -> _CachedDocRow | None:
+        """Check SQLite documents strictly read-only by vault_rel_path for fast single-file stat-cache skip."""
+        if not self.db_path.is_file():
+            return None
+        conn = connect_ro(self.db_path)
+        try:
+            cols = {
+                str(row[1]).lower()
+                for row in conn.execute("PRAGMA table_info(documents);").fetchall()
+            }
+            has_mtime = "mtime_ns" in cols
+            query = (
+                "SELECT vault_rel_path, file_sha256, mtime_ns, file_size_bytes, "
+                "subject, doc_type, page_count FROM documents WHERE vault_rel_path = ?"
+                if has_mtime
+                else "SELECT vault_rel_path, file_sha256, 0 AS mtime_ns, file_size_bytes, "
+                "subject, doc_type, page_count FROM documents WHERE vault_rel_path = ?"
+            )
+            row = conn.execute(query, (rel_path,)).fetchone()
+        except sqlite3.Error:
+            return None
+        finally:
+            conn.close()
+        if row is None:
+            return None
+        return _CachedDocRow(
+            rel_path=str(row["vault_rel_path"]),
+            file_sha256=str(row["file_sha256"]),
+            mtime_ns=int(row["mtime_ns"] or 0),
+            file_size_bytes=int(row["file_size_bytes"] or 0),
+            subject=str(row["subject"]),
+            doc_type=row["doc_type"],
+            page_count=int(row["page_count"] or 0),
+        )
 
     def _lookup_existing_unchanged(
         self,
@@ -806,20 +961,72 @@ class VaultIngestor:
         doc_type: DocType,
         page_count: int,
         file_size_bytes: int,
+        mtime_ns: int = 0,
     ) -> str | None:
         """Upsert documents row in SQLite WAL; returns previous_sha256 if rel_path was superseded."""
-        is_archived = 1 if rel_path.startswith("_archive/") else 0
-        previous_sha256: str | None = None
-
-        conn = connect_rw(self.db_path)
+        conn = connect_rw(self.db_path, bulk=True)
         try:
-            # Handle modified file at the same vault_rel_path without violating UNIQUE or ON DELETE RESTRICT.
+            ensure_documents_stat_columns(conn)
+            prev_map = self._bulk_upsert_documents_on_conn(
+                conn,
+                [
+                    (
+                        file_sha256,
+                        rel_path,
+                        filename,
+                        subject,
+                        doc_type,
+                        page_count,
+                        file_size_bytes,
+                        max(0, int(mtime_ns)),
+                    )
+                ],
+                touch_updates=[],
+            )
+            conn.commit()
+            return prev_map.get(rel_path)
+        finally:
+            conn.close()
+
+    def _bulk_upsert_documents_on_conn(
+        self,
+        conn: sqlite3.Connection,
+        rows: Sequence[tuple[str, str, str, str, DocType, int, int, int]],
+        *,
+        touch_updates: Sequence[tuple[int, int, str]],
+    ) -> dict[str, str | None]:
+        """Upsert a batch of documents in ONE SQLite WAL transaction using `executemany`.
+
+        Each row tuple is:
+            (file_sha256, rel_path, filename, subject, doc_type, page_count, file_size_bytes, mtime_ns)
+        Returns mapping `rel_path -> previous_sha256` for any superseded paths.
+        """
+        previous_by_rel: dict[str, str | None] = {}
+
+        if touch_updates:
+            conn.executemany(
+                """
+                UPDATE documents
+                SET mtime_ns = ?,
+                    file_size_bytes = ?,
+                    updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                WHERE file_sha256 = ?
+                """,
+                touch_updates,
+            )
+
+        if not rows:
+            return previous_by_rel
+
+        # Handle modified files at an existing vault_rel_path without violating UNIQUE or ON DELETE RESTRICT.
+        for file_sha256, rel_path, *_rest in rows:
             prior_at_path = conn.execute(
                 "SELECT file_sha256 FROM documents WHERE vault_rel_path = ? AND file_sha256 != ?",
                 (rel_path, file_sha256),
             ).fetchone()
             if prior_at_path is not None:
                 previous_sha256 = str(prior_at_path["file_sha256"])
+                previous_by_rel[rel_path] = previous_sha256
                 has_ops = conn.execute(
                     "SELECT 1 FROM file_ops_log WHERE file_sha256 = ? LIMIT 1",
                     (previous_sha256,),
@@ -837,66 +1044,149 @@ class VaultIngestor:
                         """,
                         (superseded_path, previous_sha256),
                     )
-
-            existing_sha = conn.execute(
-                "SELECT 1 FROM documents WHERE file_sha256 = ?",
-                (file_sha256,),
-            ).fetchone()
-            if existing_sha is not None:
-                conn.execute(
-                    """
-                    UPDATE documents
-                    SET vault_rel_path = ?,
-                        filename = ?,
-                        subject = ?,
-                        doc_type = ?,
-                        page_count = ?,
-                        file_size_bytes = ?,
-                        is_archived = ?,
-                        updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
-                    WHERE file_sha256 = ?
-                    """,
-                    (
-                        rel_path,
-                        filename,
-                        subject,
-                        doc_type,
-                        page_count,
-                        file_size_bytes,
-                        is_archived,
-                        file_sha256,
-                    ),
-                )
             else:
-                conn.execute(
-                    """
-                    INSERT INTO documents (
-                        file_sha256,
-                        vault_rel_path,
-                        filename,
-                        subject,
-                        doc_type,
-                        page_count,
-                        file_size_bytes,
-                        is_archived
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        file_sha256,
-                        rel_path,
-                        filename,
-                        subject,
-                        doc_type,
-                        page_count,
-                        file_size_bytes,
-                        is_archived,
-                    ),
-                )
-            conn.commit()
-        finally:
-            conn.close()
+                previous_by_rel[rel_path] = None
 
-        return previous_sha256
+        upsert_params = [
+            (
+                file_sha256,
+                rel_path,
+                filename,
+                subject,
+                doc_type,
+                page_count,
+                file_size_bytes,
+                mtime_ns,
+                1 if rel_path.startswith("_archive/") else 0,
+            )
+            for (
+                file_sha256,
+                rel_path,
+                filename,
+                subject,
+                doc_type,
+                page_count,
+                file_size_bytes,
+                mtime_ns,
+            ) in rows
+        ]
+
+        conn.executemany(
+            """
+            INSERT INTO documents (
+                file_sha256,
+                vault_rel_path,
+                filename,
+                subject,
+                doc_type,
+                page_count,
+                file_size_bytes,
+                mtime_ns,
+                is_archived
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(file_sha256) DO UPDATE SET
+                vault_rel_path = excluded.vault_rel_path,
+                filename = excluded.filename,
+                subject = excluded.subject,
+                doc_type = excluded.doc_type,
+                page_count = excluded.page_count,
+                file_size_bytes = excluded.file_size_bytes,
+                mtime_ns = excluded.mtime_ns,
+                is_archived = excluded.is_archived,
+                updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+            """,
+            upsert_params,
+        )
+        return previous_by_rel
+
+    def _parse_candidate_worker(
+        self,
+        entry: ScannedFileEntry,
+        *,
+        subject_override: str | None,
+        cached: _CachedDocRow | None,
+        force: bool,
+        cancel_event: threading.Event | None,
+    ) -> _ParsedCandidate | None:
+        """Worker-pool task: compute SHA-256, check SHA fallback cache, extract pages, and chunk."""
+        if cancel_event is not None and cancel_event.is_set():
+            return None
+
+        target_subject = infer_subject_from_rel_path(entry.rel_path, explicit_subject=subject_override)
+        doc_type = infer_doc_type_from_rel_path(entry.rel_path)
+
+        try:
+            file_sha256 = compute_sha256(entry.abs_path)
+        except UNREADABLE_DOCUMENT_ERRORS as exc:
+            reason = format_unreadable_file_reason(exc)
+            logger.warning("Skipping unreadable file '%s' during hashing: %s", entry.rel_path, reason)
+            return _ParsedCandidate(
+                entry=entry,
+                subject=target_subject,
+                doc_type=doc_type,
+                file_sha256="0" * 64,
+                page_count=0,
+                chunks=[],
+                status="error",
+                error=reason,
+            )
+
+        # Fallback SHA-256 skip when mtime/size changed or legacy DB row had mtime_ns == 0.
+        if (
+            not force
+            and cached is not None
+            and cached.file_sha256 == file_sha256
+            and cached.subject == target_subject
+            and cached.page_count > 0
+        ):
+            return _ParsedCandidate(
+                entry=entry,
+                subject=target_subject,
+                doc_type=doc_type,
+                file_sha256=file_sha256,
+                page_count=cached.page_count,
+                chunks=[],
+                status="skipped_sha_unchanged",
+            )
+
+        if cancel_event is not None and cancel_event.is_set():
+            return None
+
+        try:
+            pages = extract_pages(entry.abs_path)
+        except UNREADABLE_DOCUMENT_ERRORS as exc:
+            reason = format_unreadable_file_reason(exc)
+            logger.warning("Skipping unreadable/malformed document '%s': %s", entry.rel_path, reason)
+            return _ParsedCandidate(
+                entry=entry,
+                subject=target_subject,
+                doc_type=doc_type,
+                file_sha256=file_sha256,
+                page_count=0,
+                chunks=[],
+                status="error",
+                error=reason,
+            )
+
+        page_count = max(1, len(pages)) if pages else 0
+        chunks = chunk_pages(
+            pages,
+            file_sha256=file_sha256,
+            rel_path=entry.rel_path,
+            subject=target_subject,
+            doc_type=doc_type,
+            chunk_size=self.chunk_size,
+            chunk_overlap=self.chunk_overlap,
+        )
+        return _ParsedCandidate(
+            entry=entry,
+            subject=target_subject,
+            doc_type=doc_type,
+            file_sha256=file_sha256,
+            page_count=page_count,
+            chunks=chunks,
+            status="parsed",
+        )
 
     def ingest_file(
         self,
@@ -911,11 +1201,11 @@ class VaultIngestor:
         if not resolved.is_file():
             raise FileNotFoundError(f"File not found inside Vault: {norm_rel}")
 
-        file_sha256 = compute_sha256(resolved)
         target_subject = infer_subject_from_rel_path(norm_rel, explicit_subject=subject)
         doc_type = infer_doc_type_from_rel_path(norm_rel)
 
         if resolved.suffix.lower() not in SUPPORTED_EXTENSIONS:
+            file_sha256 = compute_sha256(resolved)
             return IngestionFileResult(
                 rel_path=norm_rel,
                 file_sha256=file_sha256,
@@ -926,6 +1216,33 @@ class VaultIngestor:
                 chunks=[],
             )
 
+        st = resolved.stat()
+        file_size_bytes = int(st.st_size)
+        mtime_ns = int(st.st_mtime_ns)
+
+        # Fast stat-cache pre-filter: skip without opening/hashing when (mtime_ns, file_size) match.
+        if not force:
+            cached = self._lookup_cached_by_rel_path(norm_rel)
+            if (
+                cached is not None
+                and cached.mtime_ns > 0
+                and cached.mtime_ns == mtime_ns
+                and cached.file_size_bytes == file_size_bytes
+                and cached.subject == target_subject
+                and cached.page_count > 0
+            ):
+                return IngestionFileResult(
+                    rel_path=norm_rel,
+                    file_sha256=cached.file_sha256,
+                    subject=target_subject,
+                    doc_type=doc_type,
+                    page_count=cached.page_count,
+                    status="skipped_unchanged",
+                    chunks=[],
+                )
+
+        file_sha256 = compute_sha256(resolved)
+
         if not force:
             unchanged = self._lookup_existing_unchanged(
                 file_sha256=file_sha256,
@@ -933,6 +1250,17 @@ class VaultIngestor:
                 subject=target_subject,
             )
             if unchanged is not None:
+                # Opportunistically persist mtime_ns so subsequent scans hit stat-cache in microseconds.
+                conn = connect_rw(self.db_path, bulk=True)
+                try:
+                    ensure_documents_stat_columns(conn)
+                    conn.execute(
+                        "UPDATE documents SET mtime_ns = ?, file_size_bytes = ? WHERE file_sha256 = ?",
+                        (mtime_ns, file_size_bytes, file_sha256),
+                    )
+                    conn.commit()
+                finally:
+                    conn.close()
                 return IngestionFileResult(
                     rel_path=norm_rel,
                     file_sha256=file_sha256,
@@ -945,8 +1273,9 @@ class VaultIngestor:
 
         try:
             pages = extract_pages(resolved)
-        except OfficeExtractionError as exc:
-            logger.warning("Skipping malformed/unsafe Office document '%s': %s", norm_rel, exc)
+        except UNREADABLE_DOCUMENT_ERRORS as exc:
+            reason = format_unreadable_file_reason(exc)
+            logger.warning("Skipping unreadable/malformed document '%s': %s", norm_rel, reason)
             return IngestionFileResult(
                 rel_path=norm_rel,
                 file_sha256=file_sha256,
@@ -955,6 +1284,7 @@ class VaultIngestor:
                 page_count=0,
                 status="empty",
                 chunks=[],
+                error=reason,
             )
         page_count = max(1, len(pages)) if pages else 0
         chunks = chunk_pages(
@@ -974,7 +1304,8 @@ class VaultIngestor:
             subject=target_subject,
             doc_type=doc_type,
             page_count=page_count,
-            file_size_bytes=resolved.stat().st_size,
+            file_size_bytes=file_size_bytes,
+            mtime_ns=mtime_ns,
         )
 
         if not chunks:
@@ -1001,8 +1332,12 @@ class VaultIngestor:
         subject: str | None = None,
         include_archive: bool = False,
         force: bool = False,
+        cancel_event: threading.Event | None = None,
+        on_progress: Callable[[dict[str, Any]], None] | None = None,
+        on_batch_chunks: Callable[[list[DocumentChunk], list[str]], int] | None = None,
+        collect_results: bool = True,
     ) -> IngestionSummary:
-        """Scan and incrementally ingest all supported files inside the Vault."""
+        """High-throughput Vault ingestion with pruning, stat-cache skip, parallel parsing, and bulk commits."""
         if not self.vault.vault_root.is_dir():
             return IngestionSummary(
                 indexed_count=0,
@@ -1010,45 +1345,293 @@ class VaultIngestor:
                 skipped_count=0,
                 empty_count=0,
                 total_chunks=0,
+                pruned_dirs_count=0,
+                ignored_unsupported_count=0,
+                cancelled=False,
                 files=[],
             )
 
-        rel_paths: list[str] = []
-        for path in sorted(self.vault.vault_root.rglob("*")):
-            if not path.is_file():
-                continue
-            if path.suffix.lower() not in SUPPORTED_EXTENSIONS:
-                continue
-            try:
-                rel = self.vault.to_rel_path(path)
-            except VaultJailViolation:
-                continue
-            parts = rel.split("/")
-            if any(part.startswith(".") for part in parts):
-                continue
-            if not include_archive and parts[0] == "_archive":
-                continue
-            rel_paths.append(rel)
+        exclude_top = frozenset() if include_archive else frozenset({"_archive"})
+        scan = scan_directory_fast(
+            self.vault.vault_root,
+            allowed_extensions=SUPPORTED_EXTENSIONS,
+            exclude_top_dirs=exclude_top,
+        )
+        entries = scan.files
+        total_files = len(entries)
+
+        if on_progress is not None:
+            on_progress(
+                {
+                    "processed_files": 0,
+                    "total_files": total_files,
+                    "indexed_files": 0,
+                    "reindexed_files": 0,
+                    "skipped_files": 0,
+                    "empty_files": 0,
+                    "pruned_dirs_count": scan.pruned_dirs_count,
+                    "ignored_unsupported_count": scan.ignored_unsupported_count,
+                    "chunks_created": 0,
+                    "current_file": "",
+                    "skipped_errors": [],
+                }
+            )
+
+        if not entries:
+            return IngestionSummary(
+                indexed_count=0,
+                reindexed_count=0,
+                skipped_count=0,
+                empty_count=0,
+                total_chunks=0,
+                pruned_dirs_count=scan.pruned_dirs_count,
+                ignored_unsupported_count=scan.ignored_unsupported_count,
+                cancelled=bool(cancel_event and cancel_event.is_set()),
+                files=[],
+            )
+
+        # Ensure backward-compatible schema migration once before bulk read/write.
+        self._ensure_stat_schema()
+        cached_by_rel = self._preload_cached_documents()
 
         results: list[IngestionFileResult] = []
+        skipped_errors: list[SkippedFileError] = []
         indexed_count = 0
         reindexed_count = 0
         skipped_count = 0
         empty_count = 0
         total_chunks = 0
+        processed_files = 0
+        cancelled = False
 
-        for rel in sorted(rel_paths):
-            res = self.ingest_file(rel, subject=subject, force=force)
-            results.append(res)
-            total_chunks += len(res.chunks)
-            if res.status == "indexed":
-                indexed_count += 1
-            elif res.status == "reindexed":
-                reindexed_count += 1
-            elif res.status == "skipped_unchanged":
+        # Pass 1: Microsecond stat-cache pre-filter (ZERO file opens / ZERO SHA-256 / ZERO parsers).
+        to_parse: list[ScannedFileEntry] = []
+        for entry in entries:
+            if cancel_event is not None and cancel_event.is_set():
+                cancelled = True
+                break
+
+            target_subject = infer_subject_from_rel_path(entry.rel_path, explicit_subject=subject)
+            doc_type = infer_doc_type_from_rel_path(entry.rel_path)
+            cached = cached_by_rel.get(entry.rel_path)
+
+            if (
+                not force
+                and cached is not None
+                and cached.mtime_ns > 0
+                and cached.mtime_ns == entry.mtime_ns
+                and cached.file_size_bytes == entry.size_bytes
+                and cached.subject == target_subject
+                and cached.page_count > 0
+            ):
                 skipped_count += 1
-            elif res.status == "empty":
-                empty_count += 1
+                processed_files += 1
+                if collect_results:
+                    results.append(
+                        IngestionFileResult(
+                            rel_path=entry.rel_path,
+                            file_sha256=cached.file_sha256,
+                            subject=target_subject,
+                            doc_type=doc_type,
+                            page_count=cached.page_count,
+                            status="skipped_unchanged",
+                            chunks=[],
+                        )
+                    )
+                continue
+
+            to_parse.append(entry)
+
+        if on_progress is not None and processed_files > 0:
+            on_progress(
+                {
+                    "processed_files": processed_files,
+                    "total_files": total_files,
+                    "indexed_files": indexed_count,
+                    "reindexed_files": reindexed_count,
+                    "skipped_files": skipped_count,
+                    "empty_files": empty_count,
+                    "pruned_dirs_count": scan.pruned_dirs_count,
+                    "ignored_unsupported_count": scan.ignored_unsupported_count,
+                    "chunks_created": total_chunks,
+                    "current_file": to_parse[0].rel_path if to_parse else "",
+                    "skipped_errors": [err.model_dump() for err in skipped_errors],
+                }
+            )
+
+        if cancelled or not to_parse:
+            return IngestionSummary(
+                indexed_count=indexed_count,
+                reindexed_count=reindexed_count,
+                skipped_count=skipped_count,
+                empty_count=empty_count,
+                total_chunks=total_chunks,
+                pruned_dirs_count=scan.pruned_dirs_count,
+                ignored_unsupported_count=scan.ignored_unsupported_count,
+                cancelled=cancelled,
+                files=results,
+                skipped_errors=skipped_errors,
+            )
+
+        # Pass 2: Parallel document parsing in bounded waves + bulk SQLite WAL transactions + streaming LanceDB flush.
+        conn = connect_rw(self.db_path, bulk=True)
+        try:
+            ensure_documents_stat_columns(conn)
+            worker_count = min(self.max_workers, max(1, len(to_parse)))
+            with ThreadPoolExecutor(
+                max_workers=worker_count,
+                thread_name_prefix="sdesk-ingest",
+            ) as executor:
+                for batch_start in range(0, len(to_parse), self.file_batch_size):
+                    if cancel_event is not None and cancel_event.is_set():
+                        cancelled = True
+                        break
+
+                    wave = to_parse[batch_start : batch_start + self.file_batch_size]
+                    futures = [
+                        executor.submit(
+                            self._parse_candidate_worker,
+                            entry,
+                            subject_override=subject,
+                            cached=cached_by_rel.get(entry.rel_path),
+                            force=force,
+                            cancel_event=cancel_event,
+                        )
+                        for entry in wave
+                    ]
+
+                    parsed_wave: list[_ParsedCandidate] = []
+                    for fut in futures:
+                        candidate = fut.result()
+                        if candidate is None:
+                            cancelled = True
+                            continue
+                        parsed_wave.append(candidate)
+
+                    if not parsed_wave:
+                        continue
+
+                    db_upsert_rows: list[tuple[str, str, str, str, DocType, int, int, int]] = []
+                    touch_updates: list[tuple[int, int, str]] = []
+                    parsed_ok: list[_ParsedCandidate] = []
+
+                    for cand in parsed_wave:
+                        if cand.status == "skipped_sha_unchanged":
+                            touch_updates.append(
+                                (cand.entry.mtime_ns, cand.entry.size_bytes, cand.file_sha256)
+                            )
+                            skipped_count += 1
+                            processed_files += 1
+                            if collect_results:
+                                results.append(
+                                    IngestionFileResult(
+                                        rel_path=cand.entry.rel_path,
+                                        file_sha256=cand.file_sha256,
+                                        subject=cand.subject,
+                                        doc_type=cand.doc_type,
+                                        page_count=cand.page_count,
+                                        status="skipped_unchanged",
+                                        chunks=[],
+                                    )
+                                )
+                        elif cand.status == "error":
+                            reason = cand.error or "Unreadable document"
+                            skipped_errors.append(SkippedFileError(path=cand.entry.rel_path, reason=reason))
+                            empty_count += 1
+                            processed_files += 1
+                            if collect_results:
+                                results.append(
+                                    IngestionFileResult(
+                                        rel_path=cand.entry.rel_path,
+                                        file_sha256=cand.file_sha256,
+                                        subject=cand.subject,
+                                        doc_type=cand.doc_type,
+                                        page_count=0,
+                                        status="empty",
+                                        chunks=[],
+                                        error=reason,
+                                    )
+                                )
+                        else:
+                            parsed_ok.append(cand)
+                            db_upsert_rows.append(
+                                (
+                                    cand.file_sha256,
+                                    cand.entry.rel_path,
+                                    cand.entry.abs_path.name,
+                                    cand.subject,
+                                    cand.doc_type,
+                                    cand.page_count,
+                                    cand.entry.size_bytes,
+                                    cand.entry.mtime_ns,
+                                )
+                            )
+
+                    previous_by_rel = self._bulk_upsert_documents_on_conn(
+                        conn,
+                        db_upsert_rows,
+                        touch_updates=touch_updates,
+                    )
+                    conn.commit()
+
+                    wave_chunks: list[DocumentChunk] = []
+                    wave_prev_shas: list[str] = []
+                    last_rel = parsed_wave[-1].entry.rel_path
+
+                    for cand in parsed_ok:
+                        prev_sha = previous_by_rel.get(cand.entry.rel_path)
+                        if prev_sha is not None:
+                            wave_prev_shas.append(prev_sha)
+                        if not cand.chunks:
+                            status_val = "empty"
+                            empty_count += 1
+                        elif prev_sha is not None:
+                            status_val = "reindexed"
+                            reindexed_count += 1
+                        else:
+                            status_val = "indexed"
+                            indexed_count += 1
+
+                        total_chunks += len(cand.chunks)
+                        processed_files += 1
+                        if cand.chunks:
+                            wave_chunks.extend(cand.chunks)
+
+                        if collect_results:
+                            results.append(
+                                IngestionFileResult(
+                                    rel_path=cand.entry.rel_path,
+                                    file_sha256=cand.file_sha256,
+                                    previous_sha256=prev_sha,
+                                    subject=cand.subject,
+                                    doc_type=cand.doc_type,
+                                    page_count=cand.page_count,
+                                    status=status_val,
+                                    chunks=cand.chunks,
+                                )
+                            )
+
+                    if on_batch_chunks is not None and (wave_chunks or wave_prev_shas):
+                        on_batch_chunks(wave_chunks, wave_prev_shas)
+
+                    if on_progress is not None:
+                        on_progress(
+                            {
+                                "processed_files": processed_files,
+                                "total_files": total_files,
+                                "indexed_files": indexed_count,
+                                "reindexed_files": reindexed_count,
+                                "skipped_files": skipped_count,
+                                "empty_files": empty_count,
+                                "pruned_dirs_count": scan.pruned_dirs_count,
+                                "ignored_unsupported_count": scan.ignored_unsupported_count,
+                                "chunks_created": total_chunks,
+                                "current_file": last_rel,
+                                "skipped_errors": [err.model_dump() for err in skipped_errors],
+                            }
+                        )
+        finally:
+            conn.close()
 
         return IngestionSummary(
             indexed_count=indexed_count,
@@ -1056,5 +1639,9 @@ class VaultIngestor:
             skipped_count=skipped_count,
             empty_count=empty_count,
             total_chunks=total_chunks,
+            pruned_dirs_count=scan.pruned_dirs_count,
+            ignored_unsupported_count=scan.ignored_unsupported_count,
+            cancelled=cancelled,
             files=results,
+            skipped_errors=skipped_errors,
         )

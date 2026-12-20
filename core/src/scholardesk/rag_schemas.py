@@ -22,10 +22,38 @@ IngestionFileStatus = Literal[
     "empty",
 ]
 GroundingStatus = Literal["GROUNDED", "REFUSED"]
+QAMode = Literal["strict", "hybrid"]
+LocalSupplementLabel = Literal["UNVERIFIED_LOCAL_AI"]
+WebSupplementLabel = Literal["WEB_EXTERNAL_UNVERIFIED"]
 StudyMessageRole = Literal["user", "assistant", "tool", "compaction_summary"]
 GateVerdict = Literal["GROUNDED", "REFUSED", "NA"]
 AgentStepType = Literal["route", "decompose", "retrieve", "evaluate", "rewrite", "verify"]
 AgentMode = Literal["fast", "agentic"]
+
+MAX_HISTORY_TURNS = 3
+MAX_HISTORY_QUESTION_CHARS = 500
+MAX_HISTORY_ANSWER_CHARS = 1200
+
+
+class ConversationTurn(StrictSchema):
+    """Single bounded prior Q&A turn passed as optional multi-turn context in POST /ask."""
+
+    question: str = Field(min_length=1, max_length=MAX_HISTORY_QUESTION_CHARS)
+    answer: str = Field(min_length=1, max_length=MAX_HISTORY_ANSWER_CHARS)
+
+    @model_validator(mode="after")
+    def _validate_non_blank(self) -> ConversationTurn:
+        cleaned_q = self.question.strip()
+        cleaned_a = self.answer.strip()
+        if not cleaned_q:
+            raise ValueError("ConversationTurn.question must be non-empty.")
+        if not cleaned_a:
+            raise ValueError("ConversationTurn.answer must be non-empty.")
+        if "\x00" in cleaned_q or "\x00" in cleaned_a:
+            raise ValueError("ConversationTurn fields must not contain null bytes.")
+        self.question = cleaned_q
+        self.answer = cleaned_a
+        return self
 
 
 class DocumentChunk(StrictSchema):
@@ -63,6 +91,13 @@ class DocumentChunk(StrictSchema):
         return self.subject
 
 
+class SkippedFileError(StrictSchema):
+    """Non-fatal per-file warning recorded when a corrupted or unreadable file is skipped."""
+
+    path: str = Field(min_length=1)
+    reason: str = Field(min_length=1)
+
+
 class IngestionFileResult(StrictSchema):
     """Result of ingesting a single Vault document."""
 
@@ -74,6 +109,7 @@ class IngestionFileResult(StrictSchema):
     page_count: int = Field(ge=0)
     status: IngestionFileStatus
     chunks: list[DocumentChunk] = Field(default_factory=list)
+    error: str | None = None
 
 
 class IngestionSummary(StrictSchema):
@@ -84,7 +120,11 @@ class IngestionSummary(StrictSchema):
     skipped_count: int = Field(ge=0)
     empty_count: int = Field(ge=0)
     total_chunks: int = Field(ge=0)
+    pruned_dirs_count: int = Field(default=0, ge=0)
+    ignored_unsupported_count: int = Field(default=0, ge=0)
+    cancelled: bool = False
     files: list[IngestionFileResult] = Field(default_factory=list)
+    skipped_errors: list[SkippedFileError] = Field(default_factory=list)
 
 
 class RetrievalHit(StrictSchema):
@@ -258,3 +298,108 @@ class GroundingKernelVerdict(StrictSchema):
 
     reasons: list[str] = Field(default_factory=list)
     verdict: GroundingStatus
+
+
+class QAResponse(StrictSchema):
+    """Dual-mode Q&A HTTP response contract preserving strict Lean 4 Zone 1 semantics."""
+
+    ok: Literal[True] = True
+    answer: GroundedAnswer
+    retrieved_count: int = Field(ge=0)
+    session_id: str | None = None
+    trace: QATrace
+    agent_trace: AgentTrace | None = None
+    mode: QAMode = "strict"
+    missing_aspects: list[str] = Field(default_factory=list)
+    can_use_local_supplement: bool = False
+    can_use_web_supplement: bool = False
+    remaining_web_quota: int = Field(default=0, ge=0)
+
+
+class LocalSupplementRequest(StrictSchema):
+    """Strict request contract for opt-in offline local Qwen unverified explanation."""
+
+    question: str = Field(min_length=1, max_length=2000)
+    missing_aspects: list[str] = Field(default_factory=list, max_length=10)
+    grounded_summary: str | None = Field(default=None, max_length=3000)
+    llm_url: str | None = None
+
+
+class LocalSupplementResponse(StrictSchema):
+    """Strict response contract for offline unverified local AI explanation (never GROUNDED)."""
+
+    ok: Literal[True] = True
+    label: LocalSupplementLabel = "UNVERIFIED_LOCAL_AI"
+    text: str = Field(min_length=1)
+    warning: str = Field(min_length=1)
+    elapsed_ms: int = Field(ge=0)
+
+
+class WebSource(StrictSchema):
+    """Single read-only academic/reference web source returned by allowlisted GET fetch."""
+
+    title: str = Field(min_length=1, max_length=300)
+    domain: str = Field(min_length=1, max_length=128)
+    url: str = Field(min_length=1, max_length=1000)
+    snippet: str = Field(min_length=1, max_length=1200)
+
+
+class WebPreviewRequest(StrictSchema):
+    """Strict zero-network preview request for human-in-the-loop outbound keyword approval."""
+
+    question: str = Field(min_length=1, max_length=2000)
+    missing_aspects: list[str] = Field(default_factory=list, max_length=10)
+    session_id: str | None = None
+    local_satisfied: bool = False
+
+
+class WebPreviewResponse(StrictSchema):
+    """Zero-network HITL preview response displaying exact sanitized keywords and target domains."""
+
+    ok: Literal[True] = True
+    allowed: bool
+    sanitized_query: str = ""
+    target_domains: list[str] = Field(default_factory=list)
+    remaining_quota: int = Field(ge=0)
+    reason: str = ""
+
+
+class WebSupplementRequest(StrictSchema):
+    """Confirmed one-way outbound-sanitized web fetch request."""
+
+    sanitized_query: str = Field(min_length=1, max_length=200)
+    confirmed: bool = False
+    session_id: str | None = None
+    question: str = Field(min_length=1, max_length=2000)
+    missing_aspects: list[str] = Field(default_factory=list, max_length=10)
+    llm_url: str | None = None
+
+
+class WebSupplementResponse(StrictSchema):
+    """Strict response contract for locally summarized allowlisted web excerpts (never Vault GROUNDED)."""
+
+    ok: Literal[True] = True
+    label: WebSupplementLabel = "WEB_EXTERNAL_UNVERIFIED"
+    sanitized_query: str = Field(min_length=1)
+    summary: str = Field(min_length=1)
+    sources: list[WebSource] = Field(default_factory=list)
+    remaining_quota: int = Field(ge=0)
+    warning: str = Field(min_length=1)
+    elapsed_ms: int = Field(ge=0)
+
+
+class SaveInboxNoteRequest(StrictSchema):
+    """Strict request contract for saving a web supplement note as a .md file in Inbox."""
+
+    title: str = Field(min_length=1, max_length=200)
+    content: str = Field(min_length=1, max_length=100_000)
+    inbox_dir: str | None = None
+
+
+class SaveInboxNoteResponse(StrictSchema):
+    """Response confirming collision-free Markdown note saved into Inbox."""
+
+    ok: Literal[True] = True
+    filename: str = Field(min_length=1)
+    saved_path: str = Field(min_length=1)
+    inbox_dir: str = Field(min_length=1)

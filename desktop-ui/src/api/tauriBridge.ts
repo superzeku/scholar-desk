@@ -9,15 +9,50 @@
 
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { open } from "@tauri-apps/plugin-dialog";
 
 export interface TauriAppConfig {
   vault_path: string;
   db_path: string;
   model_path: string;
+  inbox_path: string;
+  allow_web_fetch: boolean;
   api_port: number;
   llm_port: number;
 }
+
+export interface SavedWebNoteResult {
+  filename: string;
+  saved_path: string;
+  inbox_dir: string;
+}
+
+export interface IngestSummary {
+  added: number;
+  skipped_duplicate: number;
+  skipped_unsupported: number;
+  errors: string[];
+  added_files: string[];
+}
+
+export interface InboxFileEntry {
+  name: string;
+  path: string;
+  size_bytes: number;
+}
+
+export interface InboxFilesListing {
+  total_count: number;
+  pruned_dirs_count: number;
+  files: InboxFileEntry[];
+}
+
+export type WebviewDragDropEvent =
+  | { type: "enter"; paths: string[] }
+  | { type: "over" }
+  | { type: "drop"; paths: string[] }
+  | { type: "leave" };
 
 export interface RuntimeStatus {
   backend_running: boolean;
@@ -28,6 +63,7 @@ export interface RuntimeStatus {
   api_base_url: string;
   llm_base_url: string;
   default_models_dir: string;
+  allow_web_fetch?: boolean;
 }
 
 export interface ModelDownloadProgress {
@@ -144,4 +180,115 @@ export async function pickGgufModelFile(defaultPath?: string): Promise<string | 
     defaultPath: defaultPath && defaultPath.trim() ? defaultPath.trim() : undefined,
   });
   return typeof selected === "string" ? selected : null;
+}
+
+export async function pickStudyFiles(): Promise<string[]> {
+  if (!isTauriRuntime()) {
+    return [];
+  }
+  const selected = await open({
+    directory: false,
+    multiple: true,
+    title: "Chọn tài liệu để thêm vào Inbox",
+    filters: [
+      {
+        name: "Tài liệu học tập",
+        extensions: [
+          "pdf",
+          "doc",
+          "docx",
+          "ppt",
+          "pptx",
+          "txt",
+          "md",
+          "csv",
+          "xlsx",
+          "ipynb",
+          "py",
+          "c",
+          "cpp",
+          "java",
+          "rs",
+          "ts",
+          "js",
+          "html",
+          "json",
+        ],
+      },
+    ],
+  });
+  if (Array.isArray(selected)) {
+    return selected.filter((item): item is string => typeof item === "string");
+  }
+  return typeof selected === "string" ? [selected] : [];
+}
+
+export async function pickStudyFolders(): Promise<string[]> {
+  if (!isTauriRuntime()) {
+    return [];
+  }
+  const selected = await open({
+    directory: true,
+    multiple: true,
+    title: "Chọn thư mục tài liệu để thêm vào Inbox",
+  });
+  if (Array.isArray(selected)) {
+    return selected.filter((item): item is string => typeof item === "string");
+  }
+  return typeof selected === "string" ? [selected] : [];
+}
+
+export async function pickInboxDirectory(defaultPath?: string): Promise<string | null> {
+  if (!isTauriRuntime()) {
+    return null;
+  }
+  const selected = await open({
+    directory: true,
+    multiple: false,
+    title: "Chọn thư mục Inbox",
+    defaultPath: defaultPath && defaultPath.trim() ? defaultPath.trim() : undefined,
+  });
+  return typeof selected === "string" ? selected : null;
+}
+
+export async function ingestToInbox(paths: string[], inboxDir: string): Promise<IngestSummary> {
+  return invoke<IngestSummary>("ingest_to_inbox", {
+    paths,
+    inboxDir,
+  });
+}
+
+export async function listInboxFiles(inboxDir: string): Promise<InboxFilesListing> {
+  return invoke<InboxFilesListing>("list_inbox_files", {
+    inboxDir,
+  });
+}
+
+export async function saveWebNoteToInbox(
+  inboxDir: string,
+  title: string,
+  content: string
+): Promise<SavedWebNoteResult> {
+  return invoke<SavedWebNoteResult>("save_web_note_to_inbox", {
+    inboxDir,
+    title,
+    content,
+  });
+}
+
+export async function onWebviewDragDrop(
+  handler: (event: WebviewDragDropEvent) => void
+): Promise<UnlistenFn> {
+  return getCurrentWebview().onDragDropEvent((event) => {
+    const payload = event.payload;
+    if (payload.type === "enter") {
+      handler({ type: "enter", paths: payload.paths });
+    } else if (payload.type === "over") {
+      handler({ type: "over" });
+    } else if (payload.type === "drop") {
+      handler({ type: "drop", paths: payload.paths });
+    } else {
+      handler({ type: "leave" });
+    }
+  });
 }

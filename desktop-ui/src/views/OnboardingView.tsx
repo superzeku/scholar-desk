@@ -117,6 +117,8 @@ export function OnboardingView({
     vault_path: s.vaultPath,
     db_path: s.dbPath,
     model_path: s.modelPath,
+    inbox_path: s.inboxPath,
+    allow_web_fetch: s.allowWebFetch,
     api_port: extractLoopbackPort(s.apiBase, 8765),
     llm_port: extractLoopbackPort(s.llmUrl, 8080),
   });

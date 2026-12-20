@@ -10,22 +10,32 @@ Binding contracts:
 from __future__ import annotations
 
 import json
+import logging
+import re
+import shutil
 import socket
 import sqlite3
 import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path, PurePosixPath
 from typing import Any, Literal
 
 from pydantic import Field, ValidationError
 
+from scholardesk.agentic_rag import bound_conversation_history
 from scholardesk.db import connect_ro
 from scholardesk.eval_runner import list_eval_runs
 from scholardesk.file_ops import FileOpsEngine
-from scholardesk.ingestion import VaultIngestor
+from scholardesk.ingestion import (
+    UNREADABLE_DOCUMENT_ERRORS,
+    VaultIngestor,
+    format_unreadable_file_reason,
+)
 from scholardesk.llm_runtime import (
     DEFAULT_HOST as DEFAULT_LLM_HOST,
 )
@@ -38,8 +48,28 @@ from scholardesk.llm_runtime import (
     validate_loopback_host,
     validate_loopback_url,
 )
-from scholardesk.qa_engine import DEFAULT_TOP_K, GroundedQAEngine, GroundingGate
-from scholardesk.rag_schemas import RetrievalHit
+from scholardesk.qa_engine import (
+    DEFAULT_TOP_K,
+    WEB_EXTERNAL_WARNING_VI,
+    GroundedQAEngine,
+    GroundingGate,
+    generate_local_unverified_supplement,
+    is_high_confidence_grounded,
+    summarize_web_sources_locally,
+)
+from scholardesk.rag_schemas import (
+    MAX_HISTORY_TURNS,
+    ConversationTurn,
+    LocalSupplementRequest,
+    QAMode,
+    QAResponse,
+    RetrievalHit,
+    SaveInboxNoteRequest,
+    SaveInboxNoteResponse,
+    WebPreviewRequest,
+    WebSupplementRequest,
+    WebSupplementResponse,
+)
 from scholardesk.reranker import (
     DEFAULT_LIVE_GROUNDING_THRESHOLD_X1000,
     LeanGroundingVerifier,
@@ -53,10 +83,31 @@ from scholardesk.retrieval import (
     HybridRetriever,
     SubjectFilterRequiredError,
 )
-from scholardesk.schemas import DocType, ExecuteVerifiedMoveInput, SafeOpType, StrictSchema
+from scholardesk.schemas import (
+    DocType,
+    ExecuteVerifiedMoveInput,
+    MoveDiff,
+    MoveDiffPreview,
+    SafeOpType,
+    StrictSchema,
+)
 from scholardesk.sessions import SessionNotFoundError, StudySessionStore, SubjectMismatchError
 from scholardesk.topic_classifier import DEFAULT_MAX_FILENAME_LENGTH, classify_file_topic
-from scholardesk.vault import VaultJail, VaultJailViolation, compute_sha256
+from scholardesk.vault import (
+    SUPPORTED_STUDY_EXTENSIONS,
+    DirectoryScanResult,
+    VaultJail,
+    VaultJailViolation,
+    compute_sha256,
+    scan_directory_fast,
+)
+from scholardesk.web_fetch import (
+    MAX_WEB_FETCHES_PER_SESSION,
+    WebFetchClient,
+    WebFetchError,
+)
+
+logger = logging.getLogger(__name__)
 
 DEFAULT_API_HOST = "127.0.0.1"
 DEFAULT_API_PORT = 8765
@@ -69,8 +120,10 @@ ALLOWED_CORS_ORIGINS: frozenset[str] = frozenset(
         "http://127.0.0.1:5173",
         "tauri://localhost",
         "http://tauri.localhost",
+        "https://tauri.localhost",
     }
 )
+_SAFE_NOTE_SLUG_RE = re.compile(r"[^0-9A-Za-zÀ-ỹ_-]+")
 
 
 class SearchRequest(StrictSchema):
@@ -95,6 +148,8 @@ class AskRequest(StrictSchema):
     save_session: bool = False
     min_threshold_x1000: int | None = Field(default=None, ge=0, le=1000)
     agentic: bool = True
+    mode: QAMode = "strict"
+    history: list[ConversationTurn] = Field(default_factory=list, max_length=MAX_HISTORY_TURNS)
 
 
 class IndexRequest(StrictSchema):
@@ -103,6 +158,7 @@ class IndexRequest(StrictSchema):
     rel_path: str | None = None
     subject: str | None = None
     force: bool = False
+    async_mode: bool = True
 
 
 class TriageApproveRequest(StrictSchema):
@@ -113,6 +169,7 @@ class TriageApproveRequest(StrictSchema):
     file_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
     op_type: SafeOpType = "move"
     human_confirmed: bool = False
+    inbox_dir: str | None = None
 
 
 class TriageUndoRequest(StrictSchema):
@@ -131,9 +188,11 @@ class TriagePreviewRequest(StrictSchema):
     op_type: SafeOpType = "move"
     rename: bool = False
     source_dir: str | None = None
+    inbox_dir: str | None = None
     use_llm: bool = False
     llm_url: str | None = None
     taxonomy: dict[str, dict[str, float] | list[str]] | None = None
+    max_files: int = Field(default=200, ge=1, le=5000)
 
 
 class TriageExecuteRequest(StrictSchema):
@@ -147,6 +206,7 @@ class TriageExecuteRequest(StrictSchema):
     op_type: SafeOpType = "move"
     mode: Literal["direct", "course", "topic"] = "direct"
     rename: bool = False
+    inbox_dir: str | None = None
 
 
 class _RerankingRetrieverAdapter:
@@ -242,26 +302,36 @@ def _resolve_subject_or_topic(
     return resolved, None
 
 
-def _scan_api_vault_files(vault: VaultJail, *, source_dir: Path | None = None) -> list[str]:
-    """Return sorted POSIX vault-relative paths for regular files inside Vault (excluding _archive)."""
-    scan_root = vault.vault_root if source_dir is None else source_dir
+def _scan_api_vault_files_with_stats(
+    vault: VaultJail,
+    *,
+    source_dir: Path | None = None,
+) -> DirectoryScanResult:
+    """Fast `os.scandir` walk with directory pruning for Vault or sub-directory triage."""
+    scan_root = vault.vault_root if source_dir is None else Path(source_dir).resolve(strict=False)
     if not scan_root.is_dir():
-        return []
-    rel_paths: list[str] = []
-    for path in sorted(scan_root.rglob("*")):
-        if not path.is_file():
-            continue
+        return DirectoryScanResult(files=[], pruned_dirs_count=0, ignored_unsupported_count=0)
+
+    rel_prefix = ""
+    exclude_top = frozenset({"_archive"})
+    if scan_root != vault.vault_root:
         try:
-            rel = vault.to_rel_path(path)
+            rel_prefix = vault.to_rel_path(scan_root)
         except VaultJailViolation:
-            continue
-        parts = rel.split("/")
-        if any(part.startswith(".") for part in parts):
-            continue
-        if parts[0] == "_archive":
-            continue
-        rel_paths.append(rel)
-    return sorted(rel_paths)
+            return DirectoryScanResult(files=[], pruned_dirs_count=0, ignored_unsupported_count=0)
+        exclude_top = frozenset()
+
+    return scan_directory_fast(
+        scan_root,
+        allowed_extensions=SUPPORTED_STUDY_EXTENSIONS,
+        exclude_top_dirs=exclude_top,
+        rel_prefix=rel_prefix,
+    )
+
+
+def _scan_api_vault_files(vault: VaultJail, *, source_dir: Path | None = None) -> list[str]:
+    """Return sorted POSIX vault-relative paths for supported study files inside Vault (excluding _archive)."""
+    return [entry.rel_path for entry in _scan_api_vault_files_with_stats(vault, source_dir=source_dir).files]
 
 
 def _deduplicate_api_topic_target(
@@ -318,11 +388,59 @@ def _parse_positive_int_query(params: dict[str, list[str]], key: str, default: i
     return value
 
 
+def _count_db_documents(db_path: Path) -> int:
+    """Return indexed document count strictly via read-only SQLite connection."""
+    if not db_path.is_file():
+        return 0
+    try:
+        conn = connect_ro(db_path)
+        try:
+            row = conn.execute("SELECT COUNT(*) AS cnt FROM documents WHERE is_archived = 0").fetchone()
+            return int(row["cnt"]) if row is not None else 0
+        finally:
+            conn.close()
+    except (OSError, sqlite3.Error):
+        return 0
+
+
+def _resolve_non_colliding_inbox_note_path(inbox_dir: Path, raw_title: str) -> tuple[Path, str]:
+    """Generate a collision-free .md filename inside inbox_dir without ever overwriting."""
+    cleaned = _SAFE_NOTE_SLUG_RE.sub("-", raw_title.strip()).strip("-_")
+    if not cleaned:
+        cleaned = "web-note"
+    stem = cleaned[:64].rstrip("-_") or "web-note"
+    candidate_name = f"{stem}.md"
+    candidate_path = inbox_dir / candidate_name
+    if not candidate_path.exists():
+        return candidate_path, candidate_name
+    counter = 2
+    while True:
+        candidate_name = f"{stem}-{counter}.md"
+        candidate_path = inbox_dir / candidate_name
+        if not candidate_path.exists():
+            return candidate_path, candidate_name
+        counter += 1
+
+
+def _scan_external_inbox_files_with_stats(inbox_dir: Path) -> DirectoryScanResult:
+    """Fast `os.scandir` recursive walk with directory pruning inside a custom external inbox directory."""
+    return scan_directory_fast(
+        inbox_dir,
+        allowed_extensions=SUPPORTED_STUDY_EXTENSIONS,
+    )
+
+
+def _scan_external_inbox_files(inbox_dir: Path) -> list[Path]:
+    """Return sorted regular non-hidden study files inside an external custom inbox directory."""
+    return [entry.abs_path for entry in _scan_external_inbox_files_with_stats(inbox_dir).files]
+
+
 class LocalAPIServer(ThreadingHTTPServer):
     """Loopback-only `ThreadingHTTPServer` holding validated ScholarDesk components."""
 
     daemon_threads = True
     allow_reuse_address = True
+    request_queue_size = 32
 
     def __init__(
         self,
@@ -338,11 +456,18 @@ class LocalAPIServer(ThreadingHTTPServer):
         file_ops: FileOpsEngine,
         min_threshold_x1000: int,
         kernel_path: Path | None,
+        inbox_dir: Path | None = None,
+        web_fetcher: WebFetchClient | None = None,
     ) -> None:
         self.address_family = socket.AF_INET6 if ":" in server_address[0] else socket.AF_INET
         self.vault_root = vault_root
         self.db_path = db_path
         self.lancedb_dir = lancedb_dir
+        self.inbox_dir = (
+            inbox_dir.resolve(strict=False)
+            if inbox_dir is not None
+            else (vault_root / "inbox").resolve(strict=False)
+        )
         self.llm_url = llm_url
         self.retriever = retriever
         self.reranker = reranker
@@ -350,8 +475,345 @@ class LocalAPIServer(ThreadingHTTPServer):
         self.file_ops = file_ops
         self.min_threshold_x1000 = min_threshold_x1000
         self.kernel_path = kernel_path
+        self.web_fetcher = web_fetcher if web_fetcher is not None else WebFetchClient(enabled=False)
+        self._index_lock = threading.Lock()
+        self._index_state_lock = threading.Lock()
+        self._index_cancel_event = threading.Event()
+        self._index_thread: threading.Thread | None = None
+        self._index_job: dict[str, Any] = self._make_idle_index_state()
+        self._staging_lock = threading.Lock()
+        self._cached_doc_count: int = 0
+        self._cached_chunk_count: int = 0
+        self._cached_llm_ready: bool = False
+        self._cached_llm_checked_at: float = 0.0
         self._warmup_thread: threading.Thread | None = None
         super().__init__(server_address, handler_class)
+
+    @staticmethod
+    def _make_idle_index_state() -> dict[str, Any]:
+        return {
+            "chunks_created": 0,
+            "current_file": "",
+            "elapsed_ms": 0,
+            "empty_files": 0,
+            "error": None,
+            "ignored_unsupported_count": 0,
+            "indexed_files": 0,
+            "job_id": None,
+            "processed_files": 0,
+            "pruned_dirs_count": 0,
+            "reindexed_files": 0,
+            "running": False,
+            "skipped_errors": [],
+            "skipped_files": 0,
+            "started_at": None,
+            "status": "idle",
+            "subjects": [],
+            "total_chunks": 0,
+            "total_files": 0,
+        }
+
+    def is_indexing_active(self) -> bool:
+        with self._index_state_lock:
+            if bool(self._index_job.get("running")):
+                return True
+        return self._index_lock.locked()
+
+    def get_index_status_snapshot(self) -> dict[str, Any]:
+        with self._index_state_lock:
+            snap = dict(self._index_job)
+            snap["skipped_errors"] = list(self._index_job.get("skipped_errors", []))
+            snap["subjects"] = list(self._index_job.get("subjects", []))
+            started_at = snap.pop("started_at", None)
+            running = bool(snap.get("running"))
+            if running and isinstance(started_at, (int, float)):
+                elapsed_sec = max(0.0, time.perf_counter() - float(started_at))
+                elapsed_ms = int(round(elapsed_sec * 1000.0))
+            else:
+                elapsed_ms = int(snap.get("elapsed_ms", 0))
+                elapsed_sec = elapsed_ms / 1000.0
+            processed = int(snap.get("processed_files", 0))
+            files_per_sec = round(processed / max(elapsed_sec, 0.001), 2) if processed > 0 else 0.0
+            snap["elapsed_ms"] = elapsed_ms
+            snap["files_per_sec"] = files_per_sec
+            snap["ok"] = True
+            return snap
+
+    def request_index_cancel(self) -> dict[str, Any]:
+        self._index_cancel_event.set()
+        with self._index_state_lock:
+            running = bool(self._index_job.get("running"))
+            status = str(self._index_job.get("status", "idle"))
+            job_id = self._index_job.get("job_id")
+        return {
+            "cancelling": running,
+            "job_id": job_id,
+            "ok": True,
+            "status": status,
+        }
+
+    def _update_index_job(self, updates: dict[str, Any]) -> None:
+        with self._index_state_lock:
+            self._index_job.update(updates)
+
+    def _run_index_pipeline(self, req: IndexRequest, *, job_id: str, raise_on_error: bool) -> dict[str, Any]:
+        """Execute vault/file indexing with batched LanceDB writes, live progress, and cooperative cancel."""
+        t0 = time.perf_counter()
+        self._index_cancel_event.clear()
+        self._update_index_job(
+            {
+                "chunks_created": 0,
+                "current_file": "",
+                "elapsed_ms": 0,
+                "empty_files": 0,
+                "error": None,
+                "ignored_unsupported_count": 0,
+                "indexed_files": 0,
+                "job_id": job_id,
+                "processed_files": 0,
+                "pruned_dirs_count": 0,
+                "reindexed_files": 0,
+                "running": True,
+                "skipped_errors": [],
+                "skipped_files": 0,
+                "started_at": t0,
+                "status": "running",
+                "subjects": [],
+                "total_chunks": self._cached_chunk_count,
+                "total_files": 0,
+            }
+        )
+
+        with self._index_lock:
+            ingestor = VaultIngestor(
+                vault_root=self.vault_root,
+                db_path=self.db_path,
+            )
+            indexed_count = 0
+            reindexed_count = 0
+            skipped_count = 0
+            empty_count = 0
+            pruned_dirs_count = 0
+            ignored_unsupported_count = 0
+            chunks_written = 0
+            processed_files = 0
+            total_files = 0
+            cancelled = False
+            subjects: set[str] = set()
+            skipped_errors: list[dict[str, str]] = []
+
+            try:
+                if req.rel_path is not None and req.rel_path.strip():
+                    target_rel = req.rel_path.strip()
+                    total_files = 1
+                    self._update_index_job({"current_file": target_rel, "total_files": 1})
+                    try:
+                        res = ingestor.ingest_file(
+                            target_rel,
+                            subject=req.subject.strip() if req.subject and req.subject.strip() else None,
+                            force=req.force,
+                        )
+                    except (VaultJailViolation, FileNotFoundError):
+                        raise
+                    except UNREADABLE_DOCUMENT_ERRORS as exc:
+                        reason = format_unreadable_file_reason(exc)
+                        logger.warning("Skipping unreadable file '%s' during POST /index: %s", target_rel, reason)
+                        empty_count = 1
+                        skipped_errors.append({"path": target_rel, "reason": reason})
+                    else:
+                        subjects.add(res.subject)
+                        if res.error is not None:
+                            skipped_errors.append({"path": res.rel_path, "reason": res.error})
+                        if res.status == "indexed":
+                            indexed_count = 1
+                        elif res.status == "reindexed":
+                            reindexed_count = 1
+                        elif res.status == "skipped_unchanged":
+                            skipped_count = 1
+                        elif res.status == "empty":
+                            empty_count = 1
+                        if res.chunks or res.previous_sha256 is not None:
+                            chunks_written += self.retriever.index_chunks(
+                                res.chunks,
+                                previous_sha256=res.previous_sha256,
+                            )
+                    processed_files = 1
+                else:
+                    pending_chunks: list[Any] = []
+                    pending_prev_shas: list[str] = []
+
+                    def _flush_lancedb_batch(*, force_flush: bool = False) -> None:
+                        nonlocal chunks_written
+                        if not pending_chunks and not pending_prev_shas:
+                            return
+                        if not force_flush and len(pending_chunks) < 500 and len(pending_prev_shas) < 64:
+                            return
+                        written = self.retriever.index_chunks(
+                            pending_chunks,
+                            previous_sha256s=pending_prev_shas,
+                        )
+                        chunks_written += written
+                        pending_chunks.clear()
+                        pending_prev_shas.clear()
+                        self._update_index_job(
+                            {
+                                "chunks_created": chunks_written,
+                                "subjects": sorted(subjects),
+                            }
+                        )
+
+                    def _on_batch_chunks(batch_chunks: list[Any], batch_prev_shas: list[str]) -> int:
+                        for ch in batch_chunks:
+                            subjects.add(ch.subject)
+                        pending_chunks.extend(batch_chunks)
+                        pending_prev_shas.extend(batch_prev_shas)
+                        _flush_lancedb_batch(force_flush=False)
+                        return len(batch_chunks)
+
+                    def _on_progress(progress: dict[str, Any]) -> None:
+                        self._update_index_job(
+                            {
+                                "chunks_created": max(chunks_written, int(progress.get("chunks_created", 0))),
+                                "current_file": str(progress.get("current_file", "")),
+                                "empty_files": int(progress.get("empty_files", 0)),
+                                "ignored_unsupported_count": int(progress.get("ignored_unsupported_count", 0)),
+                                "indexed_files": int(progress.get("indexed_files", 0)),
+                                "processed_files": int(progress.get("processed_files", 0)),
+                                "pruned_dirs_count": int(progress.get("pruned_dirs_count", 0)),
+                                "reindexed_files": int(progress.get("reindexed_files", 0)),
+                                "skipped_errors": list(progress.get("skipped_errors", [])),
+                                "skipped_files": int(progress.get("skipped_files", 0)),
+                                "subjects": sorted(subjects),
+                                "total_files": int(progress.get("total_files", 0)),
+                            }
+                        )
+
+                    summary = ingestor.ingest_vault(
+                        subject=req.subject.strip() if req.subject and req.subject.strip() else None,
+                        force=req.force,
+                        cancel_event=self._index_cancel_event,
+                        on_progress=_on_progress,
+                        on_batch_chunks=_on_batch_chunks,
+                        collect_results=False,
+                    )
+                    _flush_lancedb_batch(force_flush=True)
+
+                    indexed_count = summary.indexed_count
+                    reindexed_count = summary.reindexed_count
+                    skipped_count = summary.skipped_count
+                    empty_count = summary.empty_count
+                    pruned_dirs_count = summary.pruned_dirs_count
+                    ignored_unsupported_count = summary.ignored_unsupported_count
+                    cancelled = summary.cancelled or self._index_cancel_event.is_set()
+                    skipped_errors = [
+                        {"path": err.path, "reason": err.reason}
+                        for err in summary.skipped_errors
+                    ]
+                    processed_files = indexed_count + reindexed_count + skipped_count + empty_count
+                    with self._index_state_lock:
+                        total_files = max(int(self._index_job.get("total_files", 0)), processed_files)
+                    # Include subjects from already-indexed DB rows when all files were stat-cache skipped.
+                    if not subjects and self.db_path.is_file():
+                        conn = connect_ro(self.db_path)
+                        try:
+                            for row in conn.execute("SELECT DISTINCT subject FROM documents WHERE subject != ''"):
+                                cleaned_sub = str(row["subject"]).strip()
+                                if cleaned_sub:
+                                    subjects.add(cleaned_sub)
+                        except sqlite3.Error:
+                            pass
+                        finally:
+                            conn.close()
+            except Exception as exc:
+                elapsed_ms = max(0, int(round((time.perf_counter() - t0) * 1000.0)))
+                self._update_index_job(
+                    {
+                        "elapsed_ms": elapsed_ms,
+                        "error": str(exc),
+                        "running": False,
+                        "status": "error",
+                    }
+                )
+                if raise_on_error:
+                    raise
+                logger.exception("Background vault indexing job '%s' failed", job_id)
+                return self.get_index_status_snapshot()
+
+            total_chunks = self.retriever.count_chunks()
+            self._cached_chunk_count = total_chunks
+            self._cached_doc_count = _count_db_documents(self.db_path)
+
+            elapsed_ms = max(0, int(round((time.perf_counter() - t0) * 1000.0)))
+            final_status = "cancelled" if cancelled else "done"
+            self._update_index_job(
+                {
+                    "chunks_created": chunks_written,
+                    "current_file": "",
+                    "elapsed_ms": elapsed_ms,
+                    "empty_files": empty_count,
+                    "error": None,
+                    "ignored_unsupported_count": ignored_unsupported_count,
+                    "indexed_files": indexed_count,
+                    "processed_files": processed_files,
+                    "pruned_dirs_count": pruned_dirs_count,
+                    "reindexed_files": reindexed_count,
+                    "running": False,
+                    "skipped_errors": skipped_errors,
+                    "skipped_files": skipped_count,
+                    "status": final_status,
+                    "subjects": sorted(subjects),
+                    "total_chunks": total_chunks,
+                    "total_files": total_files,
+                }
+            )
+
+        return {
+            "cancelled": cancelled,
+            "chunks_written": chunks_written,
+            "elapsed_ms": elapsed_ms,
+            "empty_count": empty_count,
+            "ignored_unsupported_count": ignored_unsupported_count,
+            "indexed_count": indexed_count,
+            "job_id": job_id,
+            "ok": True,
+            "pruned_dirs_count": pruned_dirs_count,
+            "reindexed_count": reindexed_count,
+            "skipped_count": skipped_count,
+            "skipped_errors": skipped_errors,
+            "status": final_status,
+            "subjects": sorted(subjects),
+            "total_chunks": total_chunks,
+        }
+
+    def start_index_job_async(self, req: IndexRequest) -> tuple[str, bool]:
+        """Start a non-blocking background indexing thread; returns (job_id, already_running)."""
+        with self._index_state_lock:
+            is_alive = self._index_thread is not None and self._index_thread.is_alive()
+            if bool(self._index_job.get("running")) and is_alive:
+                return str(self._index_job.get("job_id") or "idx_active"), True
+
+            job_id = f"idx_{uuid.uuid4().hex[:12]}"
+            self._index_cancel_event.clear()
+            self._index_job = self._make_idle_index_state()
+            self._index_job.update(
+                {
+                    "job_id": job_id,
+                    "running": True,
+                    "started_at": time.perf_counter(),
+                    "status": "running",
+                    "total_chunks": self._cached_chunk_count,
+                }
+            )
+
+        thread = threading.Thread(
+            target=self._run_index_pipeline,
+            kwargs={"req": req, "job_id": job_id, "raise_on_error": False},
+            name=f"sdesk-index-{job_id}",
+            daemon=True,
+        )
+        self._index_thread = thread
+        thread.start()
+        return job_id, False
 
     def start_warmup_async(self) -> threading.Thread:
         """Launch a non-blocking daemon thread pre-loading LanceDB, BM25, embedder, and reranker."""
@@ -395,7 +857,7 @@ class _LocalAPIHandler(BaseHTTPRequestHandler):
         if origin and origin in ALLOWED_CORS_ORIGINS:
             self.send_header("Access-Control-Allow-Origin", origin)
             self.send_header("Vary", "Origin")
-            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+            self.send_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
             self.send_header("Access-Control-Allow-Headers", "Content-Type")
 
     def _send_json(
@@ -512,16 +974,31 @@ class _LocalAPIHandler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:  # noqa: N802
         try:
             self._dispatch_get()
-        except Exception:
-            self._send_error_json(500, "INTERNAL_ERROR", "Internal server error.")
+        except Exception as exc:
+            logger.exception("Unhandled GET error on %s", self.path)
+            self._send_error_json(500, "INTERNAL_ERROR", f"Internal server error ({type(exc).__name__}).")
 
     def do_POST(self) -> None:  # noqa: N802
         try:
             self._dispatch_post()
-        except Exception:
-            self._send_error_json(500, "INTERNAL_ERROR", "Internal server error.")
+        except Exception as exc:
+            logger.exception("Unhandled POST error on %s", self.path)
+            self._send_error_json(500, "INTERNAL_ERROR", f"Internal server error ({type(exc).__name__}).")
 
     def do_DELETE(self) -> None:  # noqa: N802
+        try:
+            self._dispatch_delete()
+        except Exception as exc:
+            logger.exception("Unhandled DELETE error on %s", self.path)
+            self._send_error_json(500, "INTERNAL_ERROR", f"Internal server error ({type(exc).__name__}).")
+
+    def _dispatch_delete(self) -> None:
+        parsed = urllib.parse.urlparse(self.path)
+        path = parsed.path.rstrip("/") or "/"
+        segments = [seg for seg in path.split("/") if seg]
+        if len(segments) == 2 and segments[0] == "sessions":
+            self._handle_delete_session(urllib.parse.unquote(segments[1]))
+            return
         self._send_error_json(
             405,
             "METHOD_NOT_ALLOWED",
@@ -541,6 +1018,9 @@ class _LocalAPIHandler(BaseHTTPRequestHandler):
 
         if path == "/health":
             self._handle_health()
+            return
+        if path == "/index/status":
+            self._handle_index_status()
             return
         if path == "/topics":
             self._handle_list_topics()
@@ -573,8 +1053,23 @@ class _LocalAPIHandler(BaseHTTPRequestHandler):
         if path == "/ask":
             self._handle_ask()
             return
+        if path == "/ask/supplement-local":
+            self._handle_ask_supplement_local()
+            return
+        if path == "/web/preview":
+            self._handle_web_preview()
+            return
+        if path == "/web/supplement":
+            self._handle_web_supplement()
+            return
+        if path == "/inbox/save-note":
+            self._handle_save_inbox_note()
+            return
         if path == "/index":
             self._handle_index()
+            return
+        if path == "/index/cancel":
+            self._handle_index_cancel()
             return
         if path == "/triage/preview":
             self._handle_triage_preview()
@@ -593,23 +1088,55 @@ class _LocalAPIHandler(BaseHTTPRequestHandler):
 
     def _handle_health(self) -> None:
         srv = self.server
-        db_ready = _check_db_readable(srv.db_path)
+        is_indexing = srv.is_indexing_active()
         vault_ready = srv.vault_root.is_dir()
         lancedb_ready = srv.lancedb_dir.exists()
-        llm_ready = _probe_llm_ready(srv.llm_url)
+        if is_indexing:
+            # Never block /health on SQLite writes, LanceDB mutations, or slow LLM probes during POST /index.
+            db_ready = srv.db_path.is_file()
+            doc_count = srv._cached_doc_count
+            chunk_count = srv._cached_chunk_count
+            if (time.monotonic() - srv._cached_llm_checked_at) < 15.0:
+                llm_ready = srv._cached_llm_ready
+            else:
+                llm_ready = _probe_llm_ready(srv.llm_url, timeout_seconds=0.4)
+                srv._cached_llm_ready = llm_ready
+                srv._cached_llm_checked_at = time.monotonic()
+        else:
+            db_ready = _check_db_readable(srv.db_path)
+            llm_ready = _probe_llm_ready(srv.llm_url)
+            srv._cached_llm_ready = llm_ready
+            srv._cached_llm_checked_at = time.monotonic()
+            doc_count = _count_db_documents(srv.db_path) if db_ready else 0
+            if lancedb_ready:
+                try:
+                    chunk_count = srv.retriever.count_chunks()
+                except Exception:
+                    chunk_count = srv._cached_chunk_count
+            else:
+                chunk_count = 0
+            srv._cached_doc_count = doc_count
+            srv._cached_chunk_count = chunk_count
+
         self._send_json(
             200,
             {
+                "chunk_count": chunk_count,
                 "db_path": str(srv.db_path),
                 "db_ready": db_ready,
+                "document_count": doc_count,
+                "inbox_dir": str(srv.inbox_dir),
+                "indexing": is_indexing,
                 "lancedb_dir": str(srv.lancedb_dir),
                 "lancedb_ready": lancedb_ready,
                 "llm_ready": llm_ready,
                 "llm_url": srv.llm_url,
+                "max_web_fetches_per_session": srv.web_fetcher.quota.max_per_session,
                 "ok": True,
                 "status": "ok" if (db_ready and vault_ready) else "degraded",
                 "vault_ready": vault_ready,
                 "vault_root": str(srv.vault_root),
+                "web_fetch_enabled": srv.web_fetcher.enabled,
             },
         )
 
@@ -701,6 +1228,12 @@ class _LocalAPIHandler(BaseHTTPRequestHandler):
         ]
         self._send_json(200, {"ok": True, "operations": operations})
 
+    def _handle_index_status(self) -> None:
+        self._send_json(200, self.server.get_index_status_snapshot())
+
+    def _handle_index_cancel(self) -> None:
+        self._send_json(200, self.server.request_index_cancel())
+
     def _handle_index(self) -> None:
         body = self._read_json_body()
         if body is None:
@@ -719,54 +1252,22 @@ class _LocalAPIHandler(BaseHTTPRequestHandler):
             )
             return
 
-        ingestor = VaultIngestor(
-            vault_root=self.server.vault_root,
-            db_path=self.server.db_path,
-        )
-        indexed_count = 0
-        reindexed_count = 0
-        skipped_count = 0
-        empty_count = 0
-        chunks_written = 0
-        subjects: set[str] = set()
+        if req.async_mode:
+            job_id, already_running = self.server.start_index_job_async(req)
+            payload: dict[str, Any] = {
+                "job_id": job_id,
+                "ok": True,
+                "running": True,
+                "status": "running",
+            }
+            if already_running:
+                payload["already_running"] = True
+            self._send_json(202, payload)
+            return
 
+        sync_job_id = f"idx_{uuid.uuid4().hex[:12]}"
         try:
-            if req.rel_path is not None and req.rel_path.strip():
-                res = ingestor.ingest_file(
-                    req.rel_path.strip(),
-                    subject=req.subject.strip() if req.subject and req.subject.strip() else None,
-                    force=req.force,
-                )
-                subjects.add(res.subject)
-                if res.status == "indexed":
-                    indexed_count = 1
-                elif res.status == "reindexed":
-                    reindexed_count = 1
-                elif res.status == "skipped_unchanged":
-                    skipped_count = 1
-                elif res.status == "empty":
-                    empty_count = 1
-                if res.chunks or res.previous_sha256 is not None:
-                    chunks_written += self.server.retriever.index_chunks(
-                        res.chunks,
-                        previous_sha256=res.previous_sha256,
-                    )
-            else:
-                summary = ingestor.ingest_vault(
-                    subject=req.subject.strip() if req.subject and req.subject.strip() else None,
-                    force=req.force,
-                )
-                indexed_count = summary.indexed_count
-                reindexed_count = summary.reindexed_count
-                skipped_count = summary.skipped_count
-                empty_count = summary.empty_count
-                for item in summary.files:
-                    subjects.add(item.subject)
-                    if item.chunks or item.previous_sha256 is not None:
-                        chunks_written += self.server.retriever.index_chunks(
-                            item.chunks,
-                            previous_sha256=item.previous_sha256,
-                        )
+            result = self.server._run_index_pipeline(req, job_id=sync_job_id, raise_on_error=True)
         except VaultJailViolation as exc:
             self._send_error_json(403, exc.code, str(exc))
             return
@@ -780,19 +1281,7 @@ class _LocalAPIHandler(BaseHTTPRequestHandler):
             self._send_error_json(400, "INVALID_REQUEST", str(exc))
             return
 
-        self._send_json(
-            200,
-            {
-                "chunks_written": chunks_written,
-                "empty_count": empty_count,
-                "indexed_count": indexed_count,
-                "ok": True,
-                "reindexed_count": reindexed_count,
-                "skipped_count": skipped_count,
-                "subjects": sorted(subjects),
-                "total_chunks": self.server.retriever.count_chunks(),
-            },
-        )
+        self._send_json(200, result)
 
     def _handle_list_sessions(self, params: dict[str, list[str]]) -> None:
         try:
@@ -863,6 +1352,34 @@ class _LocalAPIHandler(BaseHTTPRequestHandler):
                 "ok": True,
                 "session": session.model_dump(),
                 "session_id": session.session_id,
+            },
+        )
+
+    def _handle_delete_session(self, session_id: str) -> None:
+        cleaned_id = session_id.strip()
+        if not cleaned_id or "\x00" in cleaned_id:
+            self._send_error_json(400, "INVALID_REQUEST", "Session ID must be non-empty.")
+            return
+        if not self.server.db_path.is_file():
+            self._send_error_json(404, "SESSION_NOT_FOUND", f"Study session not found: {cleaned_id}")
+            return
+
+        store = StudySessionStore(self.server.db_path)
+        try:
+            deleted = store.delete_session(cleaned_id)
+        except ValueError as exc:
+            self._send_error_json(400, "INVALID_REQUEST", str(exc))
+            return
+        if not deleted:
+            self._send_error_json(404, "SESSION_NOT_FOUND", f"Study session not found: {cleaned_id}")
+            return
+
+        self._send_json(
+            200,
+            {
+                "deleted": True,
+                "ok": True,
+                "session_id": cleaned_id,
             },
         )
 
@@ -990,7 +1507,10 @@ class _LocalAPIHandler(BaseHTTPRequestHandler):
                         )
                         return
                     target_session_id = existing.session_id
-                    history = store.get_history_for_prompt(existing.session_id)
+                    history = store.get_history_for_prompt(
+                        existing.session_id,
+                        max_messages=MAX_HISTORY_TURNS * 2,
+                    )
                 else:
                     created = store.create_session(
                         subject=cleaned_subject,
@@ -998,6 +1518,15 @@ class _LocalAPIHandler(BaseHTTPRequestHandler):
                         session_id=req.session_id,
                     )
                     target_session_id = created.session_id
+
+        if req.history:
+            explicit_history: list[tuple[str, str]] = []
+            for turn in req.history[-MAX_HISTORY_TURNS:]:
+                explicit_history.append(("user", turn.question))
+                explicit_history.append(("assistant", turn.answer))
+            history = bound_conversation_history(explicit_history)
+        elif history is not None:
+            history = bound_conversation_history(history)
 
         threshold_x1000 = (
             req.min_threshold_x1000
@@ -1023,6 +1552,7 @@ class _LocalAPIHandler(BaseHTTPRequestHandler):
                 top_k=req.top_k,
                 history=history,
                 agentic=req.agentic,
+                mode=req.mode,
             )
         except SubjectFilterRequiredError as exc:
             self._send_error_json(400, exc.code, str(exc))
@@ -1048,19 +1578,367 @@ class _LocalAPIHandler(BaseHTTPRequestHandler):
                 self._send_error_json(409, exc.code, str(exc))
                 return
 
+        remaining_quota = self.server.web_fetcher.quota.remaining(target_session_id)
+        high_conf_grounded = is_high_confidence_grounded(
+            qa_result.answer,
+            qa_result.missing_aspects,
+        )
+        can_use_web = (
+            req.mode == "hybrid"
+            and not high_conf_grounded
+            and self.server.web_fetcher.enabled
+            and remaining_quota > 0
+        )
+
+        response_model = QAResponse(
+            answer=qa_result.answer,
+            retrieved_count=len(qa_result.retrieved_hits),
+            session_id=target_session_id,
+            trace=qa_result.trace,
+            agent_trace=qa_result.agent_trace,
+            mode=req.mode,
+            missing_aspects=qa_result.missing_aspects,
+            can_use_local_supplement=qa_result.can_use_local_supplement,
+            can_use_web_supplement=can_use_web,
+            remaining_web_quota=remaining_quota,
+        )
+        self._send_json(200, response_model.model_dump())
+
+    def _handle_ask_supplement_local(self) -> None:
+        body = self._read_json_body()
+        if body is None:
+            return
+        try:
+            req = LocalSupplementRequest.model_validate(body)
+        except ValidationError as exc:
+            self._send_error_json(400, "INVALID_REQUEST", _format_validation_error(exc))
+            return
+
+        target_llm_url = self.server.llm_url
+        if req.llm_url is not None:
+            try:
+                target_llm_url = validate_loopback_url(req.llm_url)
+            except LoopbackOnlyError as exc:
+                self._send_error_json(400, exc.code, str(exc))
+                return
+
+        try:
+            supplement = generate_local_unverified_supplement(
+                question=req.question,
+                missing_aspects=req.missing_aspects,
+                grounded_summary=req.grounded_summary,
+                llm_url=target_llm_url,
+            )
+        except LoopbackOnlyError as exc:
+            self._send_error_json(400, exc.code, str(exc))
+            return
+        except LlamaRuntimeError as exc:
+            self._send_error_json(503, "LLM_UNAVAILABLE", str(exc))
+            return
+
+        self._send_json(200, supplement.model_dump())
+
+    def _handle_web_preview(self) -> None:
+        body = self._read_json_body()
+        if body is None:
+            return
+        try:
+            req = WebPreviewRequest.model_validate(body)
+        except ValidationError as exc:
+            self._send_error_json(400, "INVALID_REQUEST", _format_validation_error(exc))
+            return
+
+        # Zero network calls: pure local sanitization, toggle, local-priority, and quota check.
+        preview = self.server.web_fetcher.preview(
+            question=req.question,
+            missing_aspects=req.missing_aspects,
+            session_id=req.session_id,
+            local_satisfied=req.local_satisfied,
+        )
+        self._send_json(200, preview.model_dump())
+
+    def _handle_web_supplement(self) -> None:
+        body = self._read_json_body()
+        if body is None:
+            return
+        try:
+            req = WebSupplementRequest.model_validate(body)
+        except ValidationError as exc:
+            self._send_error_json(400, "INVALID_REQUEST", _format_validation_error(exc))
+            return
+
+        target_llm_url = self.server.llm_url
+        if req.llm_url is not None:
+            try:
+                target_llm_url = validate_loopback_url(req.llm_url)
+            except LoopbackOnlyError as exc:
+                self._send_error_json(400, exc.code, str(exc))
+                return
+
+        t0 = time.perf_counter()
+        try:
+            sources, remaining_quota, clean_query = self.server.web_fetcher.fetch(
+                sanitized_query=req.sanitized_query,
+                confirmed=req.confirmed,
+                session_id=req.session_id,
+            )
+        except WebFetchError as exc:
+            self._send_error_json(exc.status_code, exc.code, str(exc))
+            return
+
+        summary = summarize_web_sources_locally(
+            question=req.question,
+            missing_aspects=req.missing_aspects,
+            sources=sources,
+            llm_url=target_llm_url,
+        )
+        elapsed_ms = max(0, int(round((time.perf_counter() - t0) * 1000.0)))
+        response_model = WebSupplementResponse(
+            label="WEB_EXTERNAL_UNVERIFIED",
+            sanitized_query=clean_query,
+            summary=summary,
+            sources=sources,
+            remaining_quota=remaining_quota,
+            warning=WEB_EXTERNAL_WARNING_VI,
+            elapsed_ms=elapsed_ms,
+        )
+        self._send_json(200, response_model.model_dump())
+
+    def _handle_save_inbox_note(self) -> None:
+        body = self._read_json_body()
+        if body is None:
+            return
+        try:
+            req = SaveInboxNoteRequest.model_validate(body)
+        except ValidationError as exc:
+            self._send_error_json(400, "INVALID_REQUEST", _format_validation_error(exc))
+            return
+
+        if req.inbox_dir and req.inbox_dir.strip():
+            target_inbox = Path(req.inbox_dir.strip()).expanduser().resolve(strict=False)
+        else:
+            target_inbox = self.server.inbox_dir
+
+        try:
+            target_inbox.mkdir(parents=True, exist_ok=True)
+            dst_path, final_name = _resolve_non_colliding_inbox_note_path(target_inbox, req.title)
+            dst_path.write_text(req.content, encoding="utf-8")
+        except OSError as exc:
+            self._send_error_json(500, "INBOX_WRITE_FAILED", f"Failed to save Markdown note to Inbox: {exc}")
+            return
+
+        response_model = SaveInboxNoteResponse(
+            filename=final_name,
+            saved_path=str(dst_path),
+            inbox_dir=str(target_inbox),
+        )
+        self._send_json(200, response_model.model_dump())
+
+    def _resolve_external_inbox_dir(self, req_inbox_dir: str | None) -> Path | None:
+        """Return resolved custom inbox_dir when it lies outside Vault root, else None."""
+        candidate = (
+            Path(req_inbox_dir.strip()).expanduser().resolve(strict=False)
+            if req_inbox_dir and req_inbox_dir.strip()
+            else self.server.inbox_dir
+        )
+        vault_root = self.server.file_ops.vault.vault_root
+        if candidate == vault_root or candidate.is_relative_to(vault_root):
+            return None
+        return candidate
+
+    def _stage_external_inbox_file_for_approval(
+        self,
+        *,
+        src_rel_path: str,
+        file_sha256: str,
+        external_inbox: Path,
+    ) -> None:
+        """Safely stage-copy an SHA-256-verified file from custom external inbox_dir into vault/inbox.
+
+        Non-destructive: copies only (zero hard deletes / zero overwrites), enabling standard
+        VaultJail + Lean 4 FileSafetyKernel + atomic WAL rollback enforcement.
+        """
+        vault = self.server.file_ops.vault
+        resolved_staged = vault.resolve_path(src_rel_path)
+        norm_staged = vault.to_rel_path(resolved_staged)
+        if not norm_staged.startswith("inbox/"):
+            return
+
+        with self.server._staging_lock:
+            if resolved_staged.is_file() and compute_sha256(resolved_staged) == file_sha256:
+                return
+            if resolved_staged.exists() or resolved_staged.is_symlink():
+                return
+            if not external_inbox.is_dir():
+                return
+
+            matched_source: Path | None = None
+            target_name = resolved_staged.name.lower()
+            for candidate in _scan_external_inbox_files(external_inbox):
+                if candidate.name.lower() == target_name and compute_sha256(candidate) == file_sha256:
+                    matched_source = candidate
+                    break
+            if matched_source is None:
+                for candidate in _scan_external_inbox_files(external_inbox):
+                    if compute_sha256(candidate) == file_sha256:
+                        matched_source = candidate
+                        break
+            if matched_source is not None:
+                resolved_staged.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(matched_source, resolved_staged)
+
+    def _handle_triage_preview_external_inbox(
+        self,
+        req: TriagePreviewRequest,
+        *,
+        external_inbox: Path,
+        validated_llm_url: str | None,
+    ) -> None:
+        """Read-only Dry-Run preview for files inside a custom inbox_dir outside Vault root."""
+        vault = self.server.file_ops.vault
+        if not external_inbox.is_dir():
+            self._send_json(
+                200,
+                {
+                    "already_organized": 0,
+                    "ignored_unsupported_count": 0,
+                    "inbox_dir": str(external_inbox),
+                    "mode": "topic",
+                    "ok": True,
+                    "proposals": [],
+                    "pruned_dirs_count": 0,
+                    "rename": req.rename,
+                    "skipped_errors": [],
+                    "total_candidates": 0,
+                    "truncated": False,
+                    "warnings": [],
+                },
+            )
+            return
+
+        external_jail = VaultJail(external_inbox)
+        scan = _scan_external_inbox_files_with_stats(external_inbox)
+        total_candidates = len(scan.files)
+        truncated = total_candidates > req.max_files
+        ext_files = [entry.abs_path for entry in scan.files[: req.max_files]]
+        proposals: list[dict[str, Any]] = []
+        skipped_errors: list[dict[str, str]] = []
+        warnings: list[dict[str, str]] = []
+        reserved_targets: set[str] = set()
+        reserved_staged: set[str] = set()
+
+        for file_path in ext_files:
+            try:
+                ext_rel = external_jail.to_rel_path(file_path)
+            except VaultJailViolation:
+                continue
+            parse_warnings: list[str] = []
+            try:
+                file_sha256 = compute_sha256(file_path)
+                proposal = classify_file_topic(
+                    external_jail,
+                    ext_rel,
+                    taxonomy=req.taxonomy,
+                    llm_url=validated_llm_url if req.use_llm else None,
+                    parse_warnings=parse_warnings,
+                )
+            except LoopbackOnlyError as exc:
+                self._send_error_json(400, exc.code, str(exc))
+                return
+            except (VaultJailViolation, *UNREADABLE_DOCUMENT_ERRORS) as exc:
+                reason = format_unreadable_file_reason(exc)
+                logger.warning("Skipping external inbox file '%s' during preview: %s", file_path, reason)
+                skipped_errors.append({"path": ext_rel, "reason": reason})
+                continue
+            if parse_warnings:
+                warnings.append({"path": ext_rel, "reason": parse_warnings[0]})
+
+            # Reserve a collision-free staged path inside vault/inbox/ (read-only during preview).
+            staged_name, staged_rel = _deduplicate_api_topic_target(
+                vault,
+                topic_slug="inbox",
+                filename=file_path.name,
+                source_rel_path="",
+                reserved_targets=reserved_staged,
+            )
+            desired_filename = proposal.proposed_filename if req.rename else staged_name
+            final_filename, final_target = _deduplicate_api_topic_target(
+                vault,
+                topic_slug=proposal.topic_slug,
+                filename=desired_filename,
+                source_rel_path=staged_rel,
+                reserved_targets=reserved_targets,
+            )
+
+            dst_resolved = vault.resolve_path(final_target)
+            collision = dst_resolved.exists() or dst_resolved.is_symlink()
+            verdict = self.server.file_ops.gate.evaluate(
+                {
+                    "dst_exists": collision,
+                    "dst_inside_vault": True,
+                    "human_approved": True,
+                    "op_type": "move",
+                    "rollback_logged": True,
+                    "src_exists": True,
+                    "src_inside_vault": True,
+                }
+            )
+            if collision:
+                preview = MoveDiffPreview(
+                    collision=True,
+                    diff=None,
+                    error="Destination already exists; overwrite is forbidden.",
+                    lean_verdict="BLOCK",
+                    requires_human_approval=False,
+                )
+            elif verdict.verdict != "ALLOW":
+                preview = MoveDiffPreview(
+                    collision=False,
+                    diff=None,
+                    error="; ".join(verdict.reasons) or "Mutation blocked by safety kernel.",
+                    lean_verdict="BLOCK",
+                    requires_human_approval=False,
+                )
+            else:
+                preview = MoveDiffPreview(
+                    collision=False,
+                    diff=MoveDiff(before=staged_rel, after=final_target),
+                    lean_verdict="ALLOW",
+                    requires_human_approval=True,
+                )
+
+            proposals.append(
+                {
+                    "confidence": proposal.confidence,
+                    "dst_rel_path": final_target,
+                    "external_source": True,
+                    "file_sha256": file_sha256,
+                    "inbox_dir": str(external_inbox),
+                    "op_type": "move",
+                    "preview": preview.model_dump(),
+                    "proposed_filename": final_filename,
+                    "reason": proposal.reason,
+                    "source_stage": proposal.source_stage,
+                    "src_rel_path": staged_rel,
+                    "topic_slug": proposal.topic_slug,
+                }
+            )
+
         self._send_json(
             200,
             {
-                "agent_trace": (
-                    qa_result.agent_trace.model_dump()
-                    if qa_result.agent_trace is not None
-                    else None
-                ),
-                "answer": qa_result.answer.model_dump(),
+                "already_organized": 0,
+                "ignored_unsupported_count": scan.ignored_unsupported_count,
+                "inbox_dir": str(external_inbox),
+                "mode": "topic",
                 "ok": True,
-                "retrieved_count": len(qa_result.retrieved_hits),
-                "session_id": target_session_id,
-                "trace": qa_result.trace.model_dump(),
+                "proposals": proposals,
+                "pruned_dirs_count": scan.pruned_dirs_count,
+                "rename": req.rename,
+                "skipped_errors": skipped_errors,
+                "total_candidates": total_candidates,
+                "truncated": truncated,
+                "warnings": warnings,
             },
         )
 
@@ -1083,7 +1961,51 @@ class _LocalAPIHandler(BaseHTTPRequestHandler):
             )
             return
 
-        if req.src_rel_path is not None:
+        # Handle explicit custom inbox_dir (inside OR outside Vault) or default external server inbox_dir.
+        if req.src_rel_path is None and (
+            (req.inbox_dir is not None and req.inbox_dir.strip())
+            or (
+                req.source_dir is not None
+                and req.source_dir.strip().lower() == "inbox"
+                and self._resolve_external_inbox_dir(None) is not None
+            )
+        ):
+            target_inbox = (
+                Path(req.inbox_dir.strip()).expanduser().resolve(strict=False)
+                if req.inbox_dir and req.inbox_dir.strip()
+                else self.server.inbox_dir
+            )
+            if not target_inbox.is_relative_to(vault.vault_root):
+                self._handle_triage_preview_external_inbox(
+                    req,
+                    external_inbox=target_inbox,
+                    validated_llm_url=validated_llm_url,
+                )
+                return
+            if not target_inbox.is_dir():
+                self._send_json(
+                    200,
+                    {
+                        "already_organized": 0,
+                        "ignored_unsupported_count": 0,
+                        "inbox_dir": str(target_inbox),
+                        "mode": "topic",
+                        "ok": True,
+                        "proposals": [],
+                        "pruned_dirs_count": 0,
+                        "rename": req.rename,
+                        "skipped_errors": [],
+                        "total_candidates": 0,
+                        "truncated": False,
+                        "warnings": [],
+                    },
+                )
+                return
+            scan = _scan_api_vault_files_with_stats(vault, source_dir=target_inbox)
+            all_target_files = [entry.rel_path for entry in scan.files]
+            pruned_dirs_count = scan.pruned_dirs_count
+            ignored_unsupported_count = scan.ignored_unsupported_count
+        elif req.src_rel_path is not None:
             if not req.src_rel_path.strip():
                 self._send_error_json(400, "INVALID_REQUEST", "Field 'src_rel_path' must be non-empty.")
                 return
@@ -1095,7 +2017,9 @@ class _LocalAPIHandler(BaseHTTPRequestHandler):
             if not resolved.is_file():
                 self._send_error_json(404, "FILE_NOT_FOUND", f"Vault file not found: {req.src_rel_path}")
                 return
-            target_files = [vault.to_rel_path(resolved)]
+            all_target_files = [vault.to_rel_path(resolved)]
+            pruned_dirs_count = 0
+            ignored_unsupported_count = 0
         elif req.source_dir is not None:
             if not req.source_dir.strip():
                 self._send_error_json(400, "INVALID_REQUEST", "Field 'source_dir' must be non-empty.")
@@ -1106,25 +2030,57 @@ class _LocalAPIHandler(BaseHTTPRequestHandler):
                 self._send_error_json(403, exc.code, str(exc))
                 return
             if not resolved_dir.is_dir():
+                if req.source_dir.strip().lower() == "inbox":
+                    self._send_json(
+                        200,
+                        {
+                            "already_organized": 0,
+                            "ignored_unsupported_count": 0,
+                            "mode": "topic",
+                            "ok": True,
+                            "proposals": [],
+                            "pruned_dirs_count": 0,
+                            "rename": req.rename,
+                            "skipped_errors": [],
+                            "total_candidates": 0,
+                            "truncated": False,
+                            "warnings": [],
+                        },
+                    )
+                    return
                 self._send_error_json(404, "DIR_NOT_FOUND", f"Vault directory not found: {req.source_dir}")
                 return
-            target_files = _scan_api_vault_files(vault, source_dir=resolved_dir)
+            scan = _scan_api_vault_files_with_stats(vault, source_dir=resolved_dir)
+            all_target_files = [entry.rel_path for entry in scan.files]
+            pruned_dirs_count = scan.pruned_dirs_count
+            ignored_unsupported_count = scan.ignored_unsupported_count
         else:
-            target_files = _scan_api_vault_files(vault)
+            scan = _scan_api_vault_files_with_stats(vault)
+            all_target_files = [entry.rel_path for entry in scan.files]
+            pruned_dirs_count = scan.pruned_dirs_count
+            ignored_unsupported_count = scan.ignored_unsupported_count
+
+        total_candidates = len(all_target_files)
+        truncated = total_candidates > req.max_files
+        target_files = all_target_files[: req.max_files]
 
         proposals: list[dict[str, Any]] = []
+        skipped_errors: list[dict[str, str]] = []
+        warnings: list[dict[str, str]] = []
         reserved_targets: set[str] = set()
         already_organized = 0
 
         for rel in target_files:
             resolved = vault.resolve_path(rel)
-            file_sha256 = compute_sha256(resolved)
+            parse_warnings: list[str] = []
             try:
+                file_sha256 = compute_sha256(resolved)
                 proposal = classify_file_topic(
                     vault,
                     rel,
                     taxonomy=req.taxonomy,
                     llm_url=validated_llm_url if req.use_llm else None,
+                    parse_warnings=parse_warnings,
                 )
             except LoopbackOnlyError as exc:
                 self._send_error_json(400, exc.code, str(exc))
@@ -1132,9 +2088,13 @@ class _LocalAPIHandler(BaseHTTPRequestHandler):
             except VaultJailViolation as exc:
                 self._send_error_json(403, exc.code, str(exc))
                 return
-            except (FileNotFoundError, ValueError) as exc:
-                self._send_error_json(400, "INVALID_REQUEST", str(exc))
-                return
+            except UNREADABLE_DOCUMENT_ERRORS as exc:
+                reason = format_unreadable_file_reason(exc)
+                logger.warning("Skipping unreadable vault file '%s' during preview: %s", rel, reason)
+                skipped_errors.append({"path": rel, "reason": reason})
+                continue
+            if parse_warnings:
+                warnings.append({"path": rel, "reason": parse_warnings[0]})
 
             desired_filename = (
                 proposal.proposed_filename
@@ -1181,10 +2141,16 @@ class _LocalAPIHandler(BaseHTTPRequestHandler):
 
         payload: dict[str, Any] = {
             "already_organized": already_organized,
+            "ignored_unsupported_count": ignored_unsupported_count,
             "mode": "topic",
             "ok": True,
             "proposals": proposals,
+            "pruned_dirs_count": pruned_dirs_count,
             "rename": req.rename,
+            "skipped_errors": skipped_errors,
+            "total_candidates": total_candidates,
+            "truncated": truncated,
+            "warnings": warnings,
         }
         if req.src_rel_path is not None and len(proposals) == 1:
             payload["preview"] = proposals[0]["preview"]
@@ -1244,6 +2210,20 @@ class _LocalAPIHandler(BaseHTTPRequestHandler):
                 "before issuing a Ring-4 approval token.",
             )
             return
+
+        # If approving a file from a custom external inbox_dir, safely stage-copy it into vault/inbox
+        # (non-destructive, SHA-256 verified) before running VaultJail + Lean 4 FileSafetyKernel.
+        external_inbox = self._resolve_external_inbox_dir(req.inbox_dir)
+        if external_inbox is not None:
+            try:
+                self._stage_external_inbox_file_for_approval(
+                    src_rel_path=req.src_rel_path,
+                    file_sha256=req.file_sha256,
+                    external_inbox=external_inbox,
+                )
+            except VaultJailViolation as exc:
+                self._send_error_json(403, exc.code, str(exc))
+                return
 
         preview = self.server.file_ops.preview_move_diff(
             src_rel_path=req.src_rel_path,
@@ -1384,6 +2364,9 @@ def create_local_api_server(
     min_threshold_x1000: int = DEFAULT_LIVE_GROUNDING_THRESHOLD_X1000,
     kernel_path: Path | str | None = None,
     warmup: bool = False,
+    allow_web_fetch: bool = False,
+    inbox_dir: Path | str | None = None,
+    web_fetcher: WebFetchClient | None = None,
 ) -> LocalAPIServer:
     """Create a loopback-only `LocalAPIServer` after Ring-1 host and URL validation."""
     validated_host = validate_loopback_host(host)
@@ -1398,9 +2381,19 @@ def create_local_api_server(
     resolved_db = Path(db_path).resolve()
     resolved_lancedb = Path(lancedb_dir).resolve(strict=False)
     resolved_kernel = Path(kernel_path).resolve() if kernel_path is not None else None
+    resolved_inbox = (
+        Path(inbox_dir).expanduser().resolve(strict=False)
+        if inbox_dir is not None and str(inbox_dir).strip()
+        else (resolved_vault / "inbox").resolve(strict=False)
+    )
 
     active_embedder = embedder if embedder is not None else DeterministicHashEmbedder()
     active_reranker = reranker if reranker is not None else LexicalOverlapReranker()
+    active_web_fetcher = (
+        web_fetcher
+        if web_fetcher is not None
+        else WebFetchClient(enabled=allow_web_fetch, max_per_session=MAX_WEB_FETCHES_PER_SESSION)
+    )
 
     retriever = HybridRetriever(
         lancedb_dir=resolved_lancedb,
@@ -1422,6 +2415,8 @@ def create_local_api_server(
         file_ops=file_ops,
         min_threshold_x1000=min_threshold_x1000,
         kernel_path=resolved_kernel,
+        inbox_dir=resolved_inbox,
+        web_fetcher=active_web_fetcher,
     )
     if warmup:
         server.start_warmup_async()

@@ -29,6 +29,7 @@ pub struct RuntimeStatus {
     pub api_base_url: String,
     pub llm_base_url: String,
     pub default_models_dir: String,
+    pub allow_web_fetch: bool,
 }
 
 fn apply_hidden_window(cmd: &mut Command) {
@@ -261,10 +262,14 @@ impl ProcessManager {
         // after a cold Optimus wake-up or driver reload).
         self.gpu = detect_nvidia_gpu();
 
-        // Ensure configured Vault directory and SQLite DB parent directory exist
+        // Ensure configured Vault directory, Inbox directory, and SQLite DB parent directory exist
         let vault_path = PathBuf::from(&self.config.vault_path);
         let db_path = PathBuf::from(&self.config.db_path);
         let _ = fs::create_dir_all(&vault_path);
+        let _ = fs::create_dir_all(vault_path.join("inbox"));
+        if !self.config.inbox_path.trim().is_empty() {
+            let _ = fs::create_dir_all(PathBuf::from(self.config.inbox_path.trim()));
+        }
         if let Some(parent) = db_path.parent() {
             let _ = fs::create_dir_all(parent);
         }
@@ -287,6 +292,13 @@ impl ProcessManager {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
+
+            if !self.config.inbox_path.trim().is_empty() {
+                cmd.args(["--inbox-dir", self.config.inbox_path.trim()]);
+            }
+            if self.config.allow_web_fetch {
+                cmd.arg("--allow-web-fetch");
+            }
 
             if let Some(bin_dir) = self.bin_dir() {
                 cmd.env("SCHOLARDESK_BIN_DIR", &bin_dir);
@@ -356,6 +368,7 @@ impl ProcessManager {
             api_base_url: self.config.api_base_url(),
             llm_base_url: self.config.llm_base_url(),
             default_models_dir: self.default_models_dir.to_string_lossy().to_string(),
+            allow_web_fetch: self.config.allow_web_fetch,
         }
     }
 }

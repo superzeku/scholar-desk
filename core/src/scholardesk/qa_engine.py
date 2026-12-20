@@ -18,7 +18,11 @@ from typing import Protocol
 
 from pydantic import Field, ValidationError
 
-from scholardesk.agentic_rag import BoundedAgenticRetriever
+from scholardesk.agentic_rag import (
+    BoundedAgenticRetriever,
+    bound_conversation_history,
+    contextualize_followup_query,
+)
 from scholardesk.llm_runtime import (
     DEFAULT_HOST,
     DEFAULT_PORT,
@@ -32,7 +36,17 @@ from scholardesk.qa_system_prompt import (
     QA_SYSTEM_PROMPT,
     build_qa_user_prompt,
 )
-from scholardesk.rag_schemas import AgentStepTrace, AgentTrace, Citation, GroundedAnswer, QATrace, RetrievalHit
+from scholardesk.rag_schemas import (
+    AgentStepTrace,
+    AgentTrace,
+    Citation,
+    GroundedAnswer,
+    LocalSupplementResponse,
+    QAMode,
+    QATrace,
+    RetrievalHit,
+    WebSource,
+)
 from scholardesk.reranker import score_to_x1000
 from scholardesk.retrieval import SubjectFilterRequiredError
 from scholardesk.schemas import StrictSchema
@@ -43,6 +57,32 @@ DEFAULT_MIN_SCORE_THRESHOLD = 0.01
 DEFAULT_QA_MAX_TOKENS = 768
 MAX_QUOTE_SPAN_CHARS = 300
 REFUSAL_INSUFFICIENT_EVIDENCE = "insufficient_evidence"
+HIGH_CONFIDENCE_GROUNDED_THRESHOLD = 0.70
+
+LOCAL_UNVERIFIED_WARNING_VI = (
+    "Cảnh báo: Nội dung bổ sung này được tạo từ kiến thức nội tại của AI cục bộ (Qwen · Offline), "
+    "chưa được xác minh từ tài liệu trong Vault và có thể chứa sai sót hoặc ảo giác (hallucination)."
+)
+WEB_EXTERNAL_WARNING_VI = (
+    "Nguồn ngoài (Chưa vào Vault): Bản tóm tắt được AI cục bộ tổng hợp từ nguồn học thuật bên ngoài "
+    "(chỉ gửi từ khóa đã làm sạch qua HTTP GET). Hãy lưu vào Inbox và kiểm chứng trước khi sử dụng."
+)
+
+# Static KV-cache-safe prompts (ZERO dynamic timestamps, dates, or session IDs).
+LOCAL_SUPPLEMENT_SYSTEM_PROMPT: str = (
+    "You are ScholarDesk's offline local academic tutor running strictly on the user's machine. "
+    "Explain ONLY the missing aspects of the user's question that were not covered in their local Vault, "
+    "using clear, structured Vietnamese (with standard English academic terms where appropriate). "
+    "Be concise, honest about uncertainty, and NEVER pretend to cite Vault files or page numbers."
+)
+
+WEB_SUMMARY_SYSTEM_PROMPT: str = (
+    "You are ScholarDesk's offline local summarizer. "
+    "Summarize the provided external academic web excerpts in clear, concise Vietnamese to answer "
+    "the missing parts of the user's question. "
+    "Stick strictly to the provided excerpts, mention which source domain each point comes from, "
+    "and NEVER claim the information came from the user's local Vault."
+)
 
 # External verification hook signature (allows Pure Lean 4 GroundingKernel to plug in cleanly).
 ExternalGroundingVerifier = Callable[
@@ -70,6 +110,217 @@ class QAResult(StrictSchema):
     retrieved_hits: list[RetrievalHit] = Field(default_factory=list)
     validation_errors: list[str] = Field(default_factory=list)
     agent_trace: AgentTrace | None = None
+    mode: QAMode = "strict"
+    missing_aspects: list[str] = Field(default_factory=list)
+    can_use_local_supplement: bool = False
+    can_use_web_supplement: bool = False
+
+
+def is_high_confidence_grounded(
+    answer: GroundedAnswer,
+    missing_aspects: Sequence[str],
+) -> bool:
+    """Return True iff local Vault produced a complete high-confidence Lean-verified GROUNDED answer."""
+    return (
+        answer.status == "GROUNDED"
+        and len(missing_aspects) == 0
+        and answer.confidence >= HIGH_CONFIDENCE_GROUNDED_THRESHOLD
+    )
+
+
+def analyze_missing_aspects(
+    *,
+    question: str,
+    answer: GroundedAnswer,
+    hits: Sequence[RetrievalHit],
+    agent_trace: AgentTrace | None,
+    validation_errors: Sequence[str] = (),
+) -> list[str]:
+    """Deterministically explain what aspects lack verified Vault evidence without altering Lean 4 verdicts."""
+    missing: list[str] = []
+    clean_q = " ".join(question.strip().split())
+    short_q = clean_q[:140] + ("…" if len(clean_q) > 140 else "")
+
+    if answer.status == "REFUSED":
+        reason_upper = (answer.refusal_reason or "").upper()
+        if not hits or "ZERO MATCHING CHUNKS" in reason_upper or "EMPTY_RETRIEVED_HITS" in reason_upper:
+            missing.append(
+                f"Không tìm thấy đoạn tài liệu nào trong Vault liên quan đến: \"{short_q}\"."
+            )
+        elif "SCORE_BELOW_THRESHOLD" in reason_upper or "BELOW THRESHOLD" in reason_upper:
+            missing.append(
+                "Các đoạn tài liệu hiện có trong Vault có độ liên quan thấp, "
+                f"chưa đủ bằng chứng xác minh cho: \"{short_q}\"."
+            )
+        elif (
+            "CITATION" in reason_upper
+            or "UNRETRIEVED" in reason_upper
+            or "HALLUCINATED" in reason_upper
+            or "INLINE" in reason_upper
+        ):
+            missing.append(
+                "Tài liệu hiện có không cung cấp đủ trích dẫn trực tiếp để kiểm chứng "
+                "toàn bộ câu trả lời theo cổng Lean 4."
+            )
+        elif "OFFLINE" in reason_upper or "UNREACHABLE" in reason_upper:
+            missing.append(
+                "Máy chủ AI cục bộ (llama-server) hiện chưa sẵn sàng để tổng hợp bằng chứng từ Vault."
+            )
+        else:
+            missing.append(
+                f"Tài liệu trong Vault chưa đủ bằng chứng đã xác minh cho câu hỏi: \"{short_q}\"."
+            )
+
+        # Surface decomposed sub-queries from Agentic trace that remain uncovered.
+        if agent_trace is not None:
+            for step in agent_trace.steps:
+                if step.step_type == "decompose" and len(step.queries) > 1:
+                    for sub_q in step.queries[:3]:
+                        item = f"Khía cạnh chưa có bằng chứng đủ mạnh: {sub_q}"
+                        if item not in missing:
+                            missing.append(item)
+                    break
+        return missing[:5]
+
+    # When GROUNDED, inspect Agentic sub-queries for partial coverage gaps (deterministic lexical check).
+    if agent_trace is not None:
+        cited_ids = {cit.chunk_id for cit in answer.citations}
+        cited_texts = [hit.text.casefold() for hit in hits if hit.chunk_id in cited_ids]
+        combined_cited = " ".join(cited_texts)
+        for step in agent_trace.steps:
+            if step.step_type == "decompose" and len(step.queries) > 1:
+                for sub_q in step.queries[:3]:
+                    tokens = [
+                        tok.casefold()
+                        for tok in re.findall(r"[0-9A-Za-zÀ-ỹ]+", sub_q)
+                        if len(tok) >= 3
+                    ]
+                    if not tokens:
+                        continue
+                    matched_count = sum(1 for tok in set(tokens) if tok in combined_cited)
+                    if matched_count / len(set(tokens)) < 0.30:
+                        missing.append(
+                            f"Khía cạnh \"{sub_q}\" chưa được đề cập rõ trong các đoạn trích dẫn từ Vault."
+                        )
+                break
+
+    if answer.confidence < HIGH_CONFIDENCE_GROUNDED_THRESHOLD and not missing:
+        missing.append(
+            f"Tài liệu trong Vault chỉ bao phủ một phần câu hỏi (độ tin cậy {int(round(answer.confidence * 100))}%)."
+        )
+
+    return missing[:5]
+
+
+def generate_local_unverified_supplement(
+    *,
+    question: str,
+    missing_aspects: Sequence[str],
+    grounded_summary: str | None = None,
+    llm_url: str = f"http://{DEFAULT_HOST}:{DEFAULT_PORT}",
+    client: LlamaServerClient | None = None,
+    timeout_seconds: float = DEFAULT_REQUEST_TIMEOUT_SECONDS,
+    max_tokens: int = 768,
+) -> LocalSupplementResponse:
+    """Call local loopback llama-server for an opt-in UNVERIFIED_LOCAL_AI explanation of missing aspects."""
+    t0 = time.perf_counter()
+    if client is not None:
+        validate_loopback_url(client.base_url)
+        active_client = client
+    else:
+        validated = validate_loopback_url(llm_url)
+        active_client = LlamaServerClient(base_url=validated, timeout_seconds=timeout_seconds)
+
+    missing_block = "\n".join(f"- {item}" for item in missing_aspects if item.strip())
+    if not missing_block:
+        missing_block = f"- Toàn bộ phần chưa được tài liệu Vault giải đáp của câu hỏi: {question.strip()}"
+
+    grounded_block = (
+        f"\n[ALREADY_GROUNDED_IN_VAULT]\n{grounded_summary.strip()[:1200]}\n"
+        if grounded_summary and grounded_summary.strip()
+        else ""
+    )
+    user_prompt = (
+        f"[QUESTION]\n{question.strip()}\n"
+        f"{grounded_block}"
+        f"\n[MISSING_ASPECTS_TO_EXPLAIN]\n{missing_block}\n\n"
+        "Hãy giải thích ngắn gọn, rõ ràng phần còn thiếu ở trên bằng kiến thức nền tảng. "
+        "Không bịa đặt tên tệp hay số trang Vault."
+    )
+
+    text = active_client.complete_text(
+        system_prompt=LOCAL_SUPPLEMENT_SYSTEM_PROMPT,
+        user_prompt=user_prompt,
+        max_tokens=max_tokens,
+    )
+    if not text:
+        raise LlamaRuntimeError("Local llama-server returned empty supplement text.")
+
+    elapsed_ms = max(0, int(round((time.perf_counter() - t0) * 1000.0)))
+    return LocalSupplementResponse(
+        label="UNVERIFIED_LOCAL_AI",
+        text=text,
+        warning=LOCAL_UNVERIFIED_WARNING_VI,
+        elapsed_ms=elapsed_ms,
+    )
+
+
+def summarize_web_sources_locally(
+    *,
+    question: str,
+    missing_aspects: Sequence[str],
+    sources: Sequence[WebSource],
+    llm_url: str = f"http://{DEFAULT_HOST}:{DEFAULT_PORT}",
+    client: LlamaServerClient | None = None,
+    timeout_seconds: float = DEFAULT_REQUEST_TIMEOUT_SECONDS,
+    max_tokens: int = 768,
+) -> str:
+    """Summarize fetched web excerpts locally via loopback llama-server with deterministic offline fallback."""
+    if not sources:
+        return (
+            "Không tìm thấy trích đoạn phù hợp từ các nguồn học thuật được phép "
+            "(Wikipedia, arXiv, DuckDuckGo Lite) cho cụm từ khóa đã làm sạch."
+        )
+
+    excerpts_block = "\n\n".join(
+        f"[{idx}] ({src.domain}) {src.title}\n{src.snippet}"
+        for idx, src in enumerate(sources, start=1)
+    )
+    missing_block = (
+        "\n".join(f"- {item}" for item in missing_aspects if item.strip())
+        if missing_aspects
+        else f"- {question.strip()}"
+    )
+    user_prompt = (
+        f"[QUESTION]\n{question.strip()}\n\n"
+        f"[MISSING_ASPECTS]\n{missing_block}\n\n"
+        f"[EXTERNAL_WEB_EXCERPTS]\n{excerpts_block}\n\n"
+        "Hãy tóm tắt ngắn gọn bằng tiếng Việt những điểm chính từ các trích đoạn trên."
+    )
+
+    try:
+        if client is not None:
+            validate_loopback_url(client.base_url)
+            active_client = client
+        else:
+            validated = validate_loopback_url(llm_url)
+            active_client = LlamaServerClient(base_url=validated, timeout_seconds=timeout_seconds)
+        summary = active_client.complete_text(
+            system_prompt=WEB_SUMMARY_SYSTEM_PROMPT,
+            user_prompt=user_prompt,
+            max_tokens=max_tokens,
+        )
+        if summary:
+            return summary
+    except LlamaRuntimeError:
+        pass
+
+    # Deterministic fallback when local llama-server is offline: format clean bullet list from sources.
+    bullets = [
+        f"- **{src.title}** (`{src.domain}`): {src.snippet}"
+        for src in sources
+    ]
+    return "Tổng hợp nhanh từ các nguồn học thuật bên ngoài (AI cục bộ đang tắt):\n\n" + "\n".join(bullets)
 
 
 def _validate_non_empty_subject(subject: str) -> str:
@@ -387,8 +638,38 @@ class GroundedQAEngine:
         top_k: int | None = None,
         history: Sequence[tuple[str, str]] | None = None,
         agentic: bool = False,
+        mode: QAMode = "strict",
     ) -> QAResult:
         """Execute search-before-answer grounded Q&A; fail closed to REFUSED on any gate failure."""
+        def _finalize_result(
+            *,
+            final_answer: GroundedAnswer,
+            final_trace: QATrace,
+            final_hits: list[RetrievalHit],
+            final_errors: list[str],
+            final_agent_trace: AgentTrace | None,
+        ) -> QAResult:
+            missing = analyze_missing_aspects(
+                question=question,
+                answer=final_answer,
+                hits=final_hits,
+                agent_trace=final_agent_trace,
+                validation_errors=final_errors,
+            )
+            can_local = (mode == "hybrid") and (
+                final_answer.status == "REFUSED" or len(missing) > 0
+            )
+            return QAResult(
+                answer=final_answer,
+                trace=final_trace,
+                retrieved_hits=final_hits,
+                validation_errors=final_errors,
+                agent_trace=final_agent_trace,
+                mode=mode,
+                missing_aspects=missing,
+                can_use_local_supplement=can_local,
+                can_use_web_supplement=False,
+            )
         # Ring-1 Containment re-check before any retrieval or network I/O.
         validate_loopback_url(self.client.base_url)
 
@@ -401,6 +682,7 @@ class GroundedQAEngine:
         events: list[str] = []
         validation_errors: list[str] = []
         agent_trace: AgentTrace | None = None
+        bounded_history = bound_conversation_history(history)
 
         # 1. Mandatory Search-Before-Answer (structurally precedes any synthesis LLM call).
         if agentic:
@@ -414,11 +696,13 @@ class GroundedQAEngine:
                 question,
                 subject=cleaned_subject,
                 top_k=effective_top_k,
+                history=bounded_history,
             )
             hits = agentic_result.hits
             agent_trace = agentic_result.agent_trace
         else:
-            hits = self.retriever.search(question, subject=cleaned_subject, top_k=effective_top_k)
+            search_query = contextualize_followup_query(question, bounded_history)
+            hits = self.retriever.search(search_query, subject=cleaned_subject, top_k=effective_top_k)
 
         events.append("hybrid_search")
         retrieved_chunk_ids = [hit.chunk_id for hit in hits]
@@ -459,12 +743,12 @@ class GroundedQAEngine:
                 cycles_used=0,
                 gate_verdict="REFUSED",
             )
-            return QAResult(
-                answer=refusal,
-                trace=trace,
-                retrieved_hits=list(hits),
-                validation_errors=validation_errors,
-                agent_trace=agent_trace,
+            return _finalize_result(
+                final_answer=refusal,
+                final_trace=trace,
+                final_hits=list(hits),
+                final_errors=validation_errors,
+                final_agent_trace=agent_trace,
             )
 
         # 3. Bounded Loop (max 3 cycles) with GBNF + Pydantic v2 + deterministic citation verifier.
@@ -476,7 +760,7 @@ class GroundedQAEngine:
                 subject=cleaned_subject,
                 question=question,
                 hits=hits,
-                history=history,
+                history=bounded_history or None,
                 retry_diagnostics=validation_errors,
             )
             events.append("llm_complete")
@@ -516,12 +800,12 @@ class GroundedQAEngine:
                     cycles_used=cycles_used,
                     gate_verdict="REFUSED",
                 )
-                return QAResult(
-                    answer=refusal,
-                    trace=trace,
-                    retrieved_hits=list(hits),
-                    validation_errors=validation_errors,
-                    agent_trace=agent_trace,
+                return _finalize_result(
+                    final_answer=refusal,
+                    final_trace=trace,
+                    final_hits=list(hits),
+                    final_errors=validation_errors,
+                    final_agent_trace=agent_trace,
                 )
 
             verified_answer, error = self.gate.verify_answer(
@@ -558,12 +842,12 @@ class GroundedQAEngine:
                     cycles_used=cycles_used,
                     gate_verdict=verified_answer.status,
                 )
-                return QAResult(
-                    answer=verified_answer,
-                    trace=trace,
-                    retrieved_hits=list(hits),
-                    validation_errors=validation_errors,
-                    agent_trace=agent_trace,
+                return _finalize_result(
+                    final_answer=verified_answer,
+                    final_trace=trace,
+                    final_hits=list(hits),
+                    final_errors=validation_errors,
+                    final_agent_trace=agent_trace,
                 )
 
             if error is not None:
@@ -601,10 +885,10 @@ class GroundedQAEngine:
             cycles_used=cycles_used,
             gate_verdict="REFUSED",
         )
-        return QAResult(
-            answer=refusal,
-            trace=trace,
-            retrieved_hits=list(hits),
-            validation_errors=validation_errors,
-            agent_trace=agent_trace,
+        return _finalize_result(
+            final_answer=refusal,
+            final_trace=trace,
+            final_hits=list(hits),
+            final_errors=validation_errors,
+            final_agent_trace=agent_trace,
         )

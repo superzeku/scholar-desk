@@ -19,6 +19,7 @@ export type LeanVerdict = "ALLOW" | "BLOCK";
 export type FileOpStatus = "PENDING" | "COMMITTED" | "ROLLED_BACK" | "BLOCKED" | "FAILED";
 export type TopicSourceStage = "deterministic" | "local_llm" | "fallback";
 export type GroundingStatus = "GROUNDED" | "REFUSED";
+export type QAMode = "strict" | "hybrid";
 export type StudyMessageRole = "user" | "assistant" | "tool" | "compaction_summary";
 export type GateVerdict = "GROUNDED" | "REFUSED" | "NA";
 
@@ -42,6 +43,12 @@ export interface HealthResponse {
   vault_root: string;
   db_path: string;
   lancedb_dir: string;
+  inbox_dir?: string;
+  indexing?: boolean;
+  document_count?: number;
+  chunk_count?: number;
+  web_fetch_enabled?: boolean;
+  max_web_fetches_per_session?: number;
 }
 
 /* ---------- GET /topics ---------- */
@@ -51,12 +58,58 @@ export interface TopicsResponse {
   topics: string[];
 }
 
-/* ---------- POST /index ---------- */
+/* ---------- POST /index, GET /index/status, POST /index/cancel ---------- */
 
 export interface IndexRequest {
   rel_path?: string | null;
   subject?: string | null;
   force?: boolean;
+  async_mode?: boolean;
+}
+
+export interface SkippedFileError {
+  path: string;
+  reason: string;
+}
+
+export type IndexJobStatus = "idle" | "running" | "done" | "cancelled" | "error";
+
+export interface IndexAsyncStartResponse {
+  ok: true;
+  job_id: string;
+  status: "running";
+  running: true;
+  already_running?: boolean;
+}
+
+export interface IndexStatusResponse {
+  ok: true;
+  job_id: string | null;
+  running: boolean;
+  status: IndexJobStatus;
+  processed_files: number;
+  total_files: number;
+  indexed_files: number;
+  reindexed_files: number;
+  skipped_files: number;
+  empty_files: number;
+  pruned_dirs_count: number;
+  ignored_unsupported_count: number;
+  chunks_created: number;
+  total_chunks: number;
+  subjects: string[];
+  files_per_sec: number;
+  current_file: string;
+  skipped_errors: SkippedFileError[];
+  elapsed_ms: number;
+  error: string | null;
+}
+
+export interface IndexCancelResponse {
+  ok: true;
+  cancelling: boolean;
+  status: IndexJobStatus;
+  job_id: string | null;
 }
 
 export interface IndexResponse {
@@ -68,6 +121,13 @@ export interface IndexResponse {
   chunks_written: number;
   total_chunks: number;
   subjects: string[];
+  elapsed_ms?: number;
+  pruned_dirs_count?: number;
+  ignored_unsupported_count?: number;
+  cancelled?: boolean;
+  job_id?: string;
+  status?: IndexJobStatus;
+  skipped_errors?: SkippedFileError[];
 }
 
 /* ---------- POST /search ---------- */
@@ -105,6 +165,11 @@ export interface SearchResponse {
 
 /* ---------- POST /ask ---------- */
 
+export interface ConversationTurn {
+  question: string;
+  answer: string;
+}
+
 export interface AskRequest {
   question: string;
   subject?: string | null;
@@ -115,6 +180,8 @@ export interface AskRequest {
   save_session?: boolean;
   min_threshold_x1000?: number | null;
   agentic?: boolean;
+  mode?: QAMode;
+  history?: ConversationTurn[];
 }
 
 export interface Citation {
@@ -176,6 +243,84 @@ export interface AskResponse {
   session_id: string | null;
   trace: QATrace;
   agent_trace?: AgentTrace | null;
+  mode?: QAMode;
+  missing_aspects?: string[];
+  can_use_local_supplement?: boolean;
+  can_use_web_supplement?: boolean;
+  remaining_web_quota?: number;
+}
+
+/* ---------- Dual-Mode Local & One-Way Web Supplements ---------- */
+
+export interface LocalSupplementRequest {
+  question: string;
+  missing_aspects: string[];
+  grounded_summary?: string | null;
+  llm_url?: string | null;
+}
+
+export interface LocalSupplementResponse {
+  ok: true;
+  label: "UNVERIFIED_LOCAL_AI";
+  text: string;
+  warning: string;
+  elapsed_ms: number;
+}
+
+export interface WebSource {
+  title: string;
+  domain: string;
+  url: string;
+  snippet: string;
+}
+
+export interface WebPreviewRequest {
+  question: string;
+  missing_aspects: string[];
+  session_id?: string | null;
+  local_satisfied?: boolean;
+}
+
+export interface WebPreviewResponse {
+  ok: true;
+  allowed: boolean;
+  sanitized_query: string;
+  target_domains: string[];
+  remaining_quota: number;
+  reason: string;
+}
+
+export interface WebSupplementRequest {
+  sanitized_query: string;
+  confirmed: boolean;
+  session_id?: string | null;
+  question: string;
+  missing_aspects: string[];
+  llm_url?: string | null;
+}
+
+export interface WebSupplementResponse {
+  ok: true;
+  label: "WEB_EXTERNAL_UNVERIFIED";
+  sanitized_query: string;
+  summary: string;
+  sources: WebSource[];
+  remaining_quota: number;
+  warning: string;
+  elapsed_ms: number;
+}
+
+export interface SaveInboxNoteRequest {
+  title: string;
+  content: string;
+  inbox_dir?: string | null;
+}
+
+export interface SaveInboxNoteResponse {
+  ok: true;
+  filename: string;
+  saved_path: string;
+  inbox_dir: string;
 }
 
 /* ---------- GET /sessions & GET /sessions/{id} ---------- */
@@ -210,6 +355,12 @@ export interface SessionDetailResponse {
   session_id: string;
   session: StudySessionRecord;
   messages: StudyMessageRecord[];
+}
+
+export interface DeleteSessionResponse {
+  ok: true;
+  deleted: true;
+  session_id: string;
 }
 
 /* ---------- GET /evals & GET /evals/latest ---------- */
@@ -253,9 +404,11 @@ export interface TriagePreviewRequest {
   op_type?: SafeOpType;
   rename?: boolean;
   source_dir?: string | null;
+  inbox_dir?: string | null;
   use_llm?: boolean;
   llm_url?: string | null;
   taxonomy?: Record<string, Record<string, number> | string[]> | null;
+  max_files?: number;
 }
 
 export interface MoveDiff {
@@ -282,6 +435,8 @@ export interface TopicProposalItem {
   source_stage: TopicSourceStage;
   src_rel_path: string;
   topic_slug: string;
+  external_source?: boolean;
+  inbox_dir?: string;
 }
 
 export interface TriageTopicPreviewResponse {
@@ -291,6 +446,12 @@ export interface TriageTopicPreviewResponse {
   rename: boolean;
   proposals: TopicProposalItem[];
   preview?: MoveDiffPreview;
+  skipped_errors?: SkippedFileError[];
+  warnings?: SkippedFileError[];
+  total_candidates?: number;
+  truncated?: boolean;
+  pruned_dirs_count?: number;
+  ignored_unsupported_count?: number;
 }
 
 export interface TriageDirectPreviewResponse {
@@ -307,6 +468,7 @@ export interface TriageExecuteRequest {
   op_type?: SafeOpType;
   mode?: "direct" | "course" | "topic";
   rename?: boolean;
+  inbox_dir?: string | null;
 }
 
 export interface FileOpResult {
@@ -331,6 +493,7 @@ export interface TriageApproveRequest {
   file_sha256: string;
   op_type?: SafeOpType;
   human_confirmed: boolean;
+  inbox_dir?: string | null;
 }
 
 export interface TriageApproveResponse {

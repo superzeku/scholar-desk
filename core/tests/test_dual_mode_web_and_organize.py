@@ -441,11 +441,12 @@ def test_end_to_end_custom_inbox_organize_commit_and_vault_index(tmp_path: Path)
     sample_file.write_text(sample_content, encoding="utf-8")
 
     with _running_api(tmp_path, inbox_dir=custom_inbox) as (_srv, base_url, vault_root, _db_path):
-        # Step 1: Dry-Run preview on custom external inbox_dir (MUST NOT mutate disk)
+        # Step 1: Dry-Run preview on custom external inbox_dir (MUST NOT mutate disk or compute SHA-256)
         status, preview_body = _http_json(
             f"{base_url}/triage/preview",
             method="POST",
             payload={
+                "async_mode": False,
                 "mode": "topic",
                 "inbox_dir": str(custom_inbox),
                 "rename": False,
@@ -457,26 +458,30 @@ def test_end_to_end_custom_inbox_organize_commit_and_vault_index(tmp_path: Path)
         assert len(preview_body["proposals"]) == 1
         prop = preview_body["proposals"][0]
         assert prop["topic_slug"] == "python"
-        assert prop["dst_rel_path"] == "python/python_numpy_guide.md"
+        assert prop["dst_rel_path"] == "organized/python/python_numpy_guide.md"
+        assert prop["file_sha256"] == ""
         assert prop["preview"]["lean_verdict"] == "ALLOW"
-        assert not (vault_root / "python" / "python_numpy_guide.md").exists()
+        assert not (vault_root / "organized" / "python" / "python_numpy_guide.md").exists()
 
-        # Step 2: Approve (Ring-4 HITL -> single-use token + safe staging copy)
+        # Step 2: Approve (Ring-4 HITL -> computes SHA-256 on staging, issues single-use token)
         status, approve_body = _http_json(
             f"{base_url}/triage/approve",
             method="POST",
             payload={
                 "src_rel_path": prop["src_rel_path"],
                 "dst_rel_path": prop["dst_rel_path"],
-                "file_sha256": prop["file_sha256"],
+                "file_sha256": prop["file_sha256"] or None,
                 "op_type": prop["op_type"],
                 "human_confirmed": True,
                 "inbox_dir": str(custom_inbox),
+                "external_source_rel_path": prop.get("external_source_rel_path"),
             },
         )
         assert status == 200
         token = approve_body["approval_token"]
+        resolved_sha = approve_body["file_sha256"]
         assert len(token) >= 16
+        assert len(resolved_sha) == 64
 
         # Step 3: Commit (Execute Verified Move via Lean 4 FileSafetyKernel)
         status, exec_body = _http_json(
@@ -486,7 +491,7 @@ def test_end_to_end_custom_inbox_organize_commit_and_vault_index(tmp_path: Path)
                 "approval_token": token,
                 "src_rel_path": prop["src_rel_path"],
                 "dst_rel_path": prop["dst_rel_path"],
-                "file_sha256": prop["file_sha256"],
+                "file_sha256": resolved_sha,
                 "human_approved": True,
                 "op_type": prop["op_type"],
                 "mode": "topic",
@@ -496,7 +501,7 @@ def test_end_to_end_custom_inbox_organize_commit_and_vault_index(tmp_path: Path)
         )
         assert status == 200
         assert exec_body["result"]["status"] == "COMMITTED"
-        moved_file = vault_root / "python" / "python_numpy_guide.md"
+        moved_file = vault_root / "organized" / "python" / "python_numpy_guide.md"
         assert moved_file.is_file()
         # Non-destructive guarantee: original in external inbox is never deleted
         assert sample_file.is_file()

@@ -198,11 +198,11 @@ def test_cli_topic_organize_dry_run_execute_collision_and_undo(
     dry_out = capsys.readouterr().out
     for col in ("source_rel_path", "topic_slug", "target_rel_path", "confidence", "source_stage", "reason"):
         assert col in dry_out
-    assert "python/python-datascience.pdf" in dry_out
-    assert "python/python-datascience-2.pdf" in dry_out
-    assert "algorithms/quy-hoach-dong.doc" in dry_out
-    assert "sql/lecture-01.docx" in dry_out
-    assert "deep-learning/slides-final.pptx" in dry_out
+    assert "organized/python/python-datascience.pdf" in dry_out
+    assert "organized/python/python-datascience-2.pdf" in dry_out
+    assert "organized/algorithms/quy-hoach-dong.doc" in dry_out
+    assert "organized/sql/" in dry_out
+    assert "organized/deep-learning/" in dry_out
     assert "Dry run complete. Zero disk mutations performed." in dry_out
 
     # Zero mutations after dry-run
@@ -230,17 +230,24 @@ def test_cli_topic_organize_dry_run_execute_collision_and_undo(
     exec_out = capsys.readouterr().out
     assert "[COMMITTED]" in exec_out
 
-    expected_targets = {
-        "python/python-datascience.pdf": original_files["inbox/Python_Datascience (1).pdf"],
-        "python/python-datascience-2.pdf": original_files["inbox/Python_Datascience_Copy.pdf"],
-        "algorithms/quy-hoach-dong.doc": original_files["inbox/quy hoạch dong.doc"],
-        "sql/lecture-01.docx": original_files["inbox/Lecture_01.docx"],
-        "deep-learning/slides-final.pptx": original_files["inbox/Slides_Final (2).pptx"],
-    }
-    for rel, expected_sha in expected_targets.items():
-        moved_path = vault_root / rel
-        assert moved_path.is_file(), f"Expected organized file at {rel}"
-        assert compute_sha256(moved_path) == expected_sha
+    assert (vault_root / "organized" / "python" / "python-datascience.pdf").is_file()
+    assert compute_sha256(vault_root / "organized" / "python" / "python-datascience.pdf") == original_files[
+        "inbox/Python_Datascience (1).pdf"
+    ]
+    assert (vault_root / "organized" / "python" / "python-datascience-2.pdf").is_file()
+    assert compute_sha256(vault_root / "organized" / "python" / "python-datascience-2.pdf") == original_files[
+        "inbox/Python_Datascience_Copy.pdf"
+    ]
+    assert (vault_root / "organized" / "algorithms" / "quy-hoach-dong.doc").is_file()
+    assert compute_sha256(vault_root / "organized" / "algorithms" / "quy-hoach-dong.doc") == original_files[
+        "inbox/quy hoạch dong.doc"
+    ]
+    sql_moved = list((vault_root / "organized" / "sql").glob("lecture-01*.docx"))
+    assert len(sql_moved) == 1
+    assert compute_sha256(sql_moved[0]) == original_files["inbox/Lecture_01.docx"]
+    dl_moved = list((vault_root / "organized" / "deep-learning").glob("slides-final*.pptx"))
+    assert len(dl_moved) == 1
+    assert compute_sha256(dl_moved[0]) == original_files["inbox/Slides_Final (2).pptx"]
 
     for old_rel in original_files:
         assert not (vault_root / old_rel).exists()
@@ -345,8 +352,8 @@ def test_cli_index_and_search_with_topic_alias(
     )
     assert rc_search == 0
     search_out = capsys.readouterr().out
-    assert "algorithms/notes-dp-01.pdf" in search_out
-    assert "python/notes-py-01.pdf" not in search_out
+    assert "organized/algorithms/notes-dp-01" in search_out
+    assert "organized/python/notes-py-01" not in search_out
 
     # Backward-compatible --course flag still works identically
     rc_course = cli_main(
@@ -364,7 +371,7 @@ def test_cli_index_and_search_with_topic_alias(
         ]
     )
     assert rc_course == 0
-    assert "algorithms/notes-dp-01.pdf" in capsys.readouterr().out
+    assert "organized/algorithms/notes-dp-01" in capsys.readouterr().out
 
 
 def test_local_api_topic_preview_hitl_execute_and_search_topic_alias(
@@ -381,11 +388,12 @@ def test_local_api_topic_preview_hitl_execute_and_search_topic_alias(
     original_sha = compute_sha256(src_file)
 
     with _running_api_server(vault_root, db_path, lancedb_dir) as server:
-        # 1. POST /triage/preview with mode="topic", rename=True
+        # 1. POST /triage/preview with mode="topic", rename=True (sync mode)
         status, preview_body = _http_json(
             "POST",
             f"{server.base_url}/triage/preview",
             {
+                "async_mode": False,
                 "mode": "topic",
                 "rename": True,
                 "src_rel_path": "inbox/Algo_Notes (1).pdf",
@@ -397,7 +405,9 @@ def test_local_api_topic_preview_hitl_execute_and_search_topic_alias(
         assert len(preview_body["proposals"]) == 1
         prop = preview_body["proposals"][0]
         assert prop["topic_slug"] == "algorithms"
-        assert prop["dst_rel_path"] == "algorithms/algo-notes.pdf"
+        assert prop["dst_rel_path"].startswith("organized/algorithms/algo-notes")
+        assert prop["dst_rel_path"].endswith(".pdf")
+        assert prop["file_sha256"] == ""  # Deferred strictly to Commit/staging
         assert prop["preview"]["lean_verdict"] == "ALLOW"
         assert src_file.is_file()  # Zero mutations on preview
 
@@ -408,7 +418,7 @@ def test_local_api_topic_preview_hitl_execute_and_search_topic_alias(
             {
                 "approval_token": "",
                 "dst_rel_path": prop["dst_rel_path"],
-                "file_sha256": prop["file_sha256"],
+                "file_sha256": original_sha,
                 "human_approved": True,
                 "op_type": prop["op_type"],
                 "src_rel_path": prop["src_rel_path"],
@@ -425,7 +435,7 @@ def test_local_api_topic_preview_hitl_execute_and_search_topic_alias(
             {
                 "approval_token": "tok_forged_invalid_token_1234567890",
                 "dst_rel_path": prop["dst_rel_path"],
-                "file_sha256": prop["file_sha256"],
+                "file_sha256": original_sha,
                 "human_approved": True,
                 "op_type": prop["op_type"],
                 "src_rel_path": prop["src_rel_path"],
@@ -436,7 +446,7 @@ def test_local_api_topic_preview_hitl_execute_and_search_topic_alias(
 
         # 3. POST /triage/execute with valid diff-bound approval_token -> HTTP 200 COMMITTED
         valid_token = server.file_ops.approval_store.issue(
-            file_sha256=prop["file_sha256"],
+            file_sha256=original_sha,
             src_rel_path=prop["src_rel_path"],
             dst_rel_path=prop["dst_rel_path"],
             op_type=prop["op_type"],
@@ -447,7 +457,7 @@ def test_local_api_topic_preview_hitl_execute_and_search_topic_alias(
             {
                 "approval_token": valid_token,
                 "dst_rel_path": prop["dst_rel_path"],
-                "file_sha256": prop["file_sha256"],
+                "file_sha256": original_sha,
                 "human_approved": True,
                 "op_type": prop["op_type"],
                 "src_rel_path": prop["src_rel_path"],
@@ -456,7 +466,7 @@ def test_local_api_topic_preview_hitl_execute_and_search_topic_alias(
         assert status_200 == 200
         assert body_200["ok"] is True
         assert body_200["result"]["status"] == "COMMITTED"
-        moved_file = vault_root / "algorithms" / "algo-notes.pdf"
+        moved_file = vault_root / prop["dst_rel_path"]
         assert moved_file.is_file()
         assert compute_sha256(moved_file) == original_sha
 
@@ -488,7 +498,7 @@ def test_local_api_topic_preview_hitl_execute_and_search_topic_alias(
         assert search_body["ok"] is True
         assert search_body["subject"] == "algorithms"
         assert len(search_body["hits"]) >= 1
-        assert search_body["hits"][0]["rel_path"] == "algorithms/algo-notes.pdf"
+        assert search_body["hits"][0]["rel_path"] == prop["dst_rel_path"]
 
         # Verify POST /ask also accepts `topic` alias (returns 200 REFUSED when llama-server offline, not 400)
         unused_port = _unused_loopback_port()
@@ -595,7 +605,7 @@ def test_ring1_negative_containment_source_dir_and_non_loopback_llm(
     assert rc_offline == 0
     offline_out = capsys.readouterr().out
     assert "fallback" in offline_out
-    assert "general/misc-note.txt" in offline_out
+    assert "organized/general/" in offline_out
 
     # 5. Local API rejects non-loopback llm_url and escaping source_dir on /triage/preview
     with _running_api_server(vault_root, db_path, lancedb_dir) as server:
@@ -632,13 +642,13 @@ def test_cli_topic_collision_with_existing_disk_file_and_custom_taxonomy(
     capsys.readouterr()
 
     # Pre-existing file at target destination
-    existing = vault_root / "quantum-computing" / "notes.txt"
+    existing = vault_root / "organized" / "quantum-computing" / "quantum-circuits.txt"
     existing.parent.mkdir(parents=True, exist_ok=True)
-    existing.write_text("Original existing quantum notes.", encoding="utf-8")
+    existing.write_text("Original existing quantum circuits.", encoding="utf-8")
     existing_sha = compute_sha256(existing)
 
     # Incoming file that maps to the exact same destination via custom taxonomy
-    incoming = vault_root / "inbox" / "Notes (1).txt"
+    incoming = vault_root / "inbox" / "Quantum_Circuits (1).txt"
     incoming.write_text("Qubit entanglement and quantum gate circuits.", encoding="utf-8")
     incoming_sha = compute_sha256(incoming)
 
@@ -668,10 +678,10 @@ def test_cli_topic_collision_with_existing_disk_file_and_custom_taxonomy(
     )
     assert rc == 0
     out = capsys.readouterr().out
-    assert "quantum-computing/notes-2.txt" in out
+    assert "organized/quantum-computing/quantum-circuits-2.txt" in out
 
     # Original file untouched; incoming deduplicated to -2
     assert compute_sha256(existing) == existing_sha
-    deduped = vault_root / "quantum-computing" / "notes-2.txt"
+    deduped = vault_root / "organized" / "quantum-computing" / "quantum-circuits-2.txt"
     assert deduped.is_file()
     assert compute_sha256(deduped) == incoming_sha

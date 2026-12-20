@@ -3,9 +3,11 @@ import {
   ApiClientError,
   getFileOpsHistory,
   getIndexStatus,
+  getTriageStatus,
   postIndex,
   postIndexCancel,
   postTriageApprove,
+  postTriageCancel,
   postTriageExecute,
   postTriageTopicPreview,
   postTriageUndo,
@@ -27,6 +29,8 @@ import type {
   IndexStatusResponse,
   SkippedFileError,
   TopicProposalItem,
+  TriageStatusResponse,
+  TriageTopicPreviewResponse,
 } from "../api/types";
 import { LeanVerdictBadge } from "../components/Badge";
 import {
@@ -116,6 +120,8 @@ export function OrganizeView({
   const [autoIndexAfterCommit, setAutoIndexAfterCommit] = useState(true);
 
   const [loadingPreview, setLoadingPreview] = useState(false);
+  const [cancellingPreview, setCancellingPreview] = useState(false);
+  const [triageStatus, setTriageStatus] = useState<TriageStatusResponse | null>(null);
   const [previewError, setPreviewError] = useState<string | null>(null);
   const [previewWarnings, setPreviewWarnings] = useState<SkippedFileError[]>([]);
   const [proposals, setProposals] = useState<TopicProposalItem[]>([]);
@@ -124,6 +130,7 @@ export function OrganizeView({
   const [previewTruncated, setPreviewTruncated] = useState(false);
   const [previewPrunedDirs, setPreviewPrunedDirs] = useState<number>(0);
   const [hasLoadedPreview, setHasLoadedPreview] = useState(false);
+  const lastHandledTriageJobKeyRef = useRef<string | null>(null);
 
   // Inbox drag-and-drop & ingestion state
   const [isDragging, setIsDragging] = useState(false);
@@ -352,8 +359,153 @@ export function OrganizeView({
     }
   }, [apiBase, cancellingIndex, indexing]);
 
+  const applyTriagePreviewResult = useCallback((res: TriageTopicPreviewResponse) => {
+    setProposals(res.proposals);
+    setAlreadyOrganized(res.already_organized);
+    setPreviewTotalCandidates(
+      typeof res.total_candidates === "number" ? res.total_candidates : res.proposals.length
+    );
+    setPreviewTruncated(Boolean(res.truncated));
+    setPreviewPrunedDirs(typeof res.pruned_dirs_count === "number" ? res.pruned_dirs_count : 0);
+    const combinedWarnings: SkippedFileError[] = [];
+    const seenWarnPaths = new Set<string>();
+    for (const item of [...(res.skipped_errors ?? []), ...(res.warnings ?? [])]) {
+      const warnKey = `${item.path}:${item.reason}`;
+      if (!seenWarnPaths.has(warnKey)) {
+        seenWarnPaths.add(warnKey);
+        combinedWarnings.push(item);
+      }
+    }
+    setPreviewWarnings(combinedWarnings);
+    setHasLoadedPreview(true);
+  }, []);
+
+  const applyTriageStatusSnapshot = useCallback(
+    (snap: TriageStatusResponse, notifyTerminal: boolean) => {
+      setTriageStatus(snap);
+      if (snap.running || snap.status === "running") {
+        setLoadingPreview(true);
+        return;
+      }
+
+      setLoadingPreview(false);
+      setCancellingPreview(false);
+
+      const terminalKey = `${snap.job_id ?? "none"}:${snap.status}`;
+      if (!notifyTerminal) {
+        if (snap.status === "done" && snap.result && !hasLoadedPreview) {
+          applyTriagePreviewResult(snap.result);
+        }
+        return;
+      }
+      if (lastHandledTriageJobKeyRef.current === terminalKey) {
+        return;
+      }
+      lastHandledTriageJobKeyRef.current = terminalKey;
+
+      if (snap.status === "done" && snap.result) {
+        setPreviewError(null);
+        applyTriagePreviewResult(snap.result);
+      } else if (snap.status === "cancelled") {
+        setPreviewError(null);
+        if (snap.result) {
+          applyTriagePreviewResult(snap.result);
+        }
+        setStatusNotice(
+          `Đã dừng quét Dry-Run sau ${(snap.elapsed_ms / 1000).toFixed(2)}s (${snap.processed_files}/${snap.total_files} tệp).`
+        );
+      } else if (snap.status === "error") {
+        setProposals([]);
+        setAlreadyOrganized(null);
+        setPreviewError(
+          snap.error
+            ? `Quét Dry-Run thất bại: ${snap.error}`
+            : "Không thể quét đề xuất sắp xếp tệp từ máy chủ cục bộ."
+        );
+      }
+    },
+    [applyTriagePreviewResult, hasLoadedPreview]
+  );
+
+  // Auto-resume polling if a background Dry-Run preview job is active when returning to this tab.
+  useEffect(() => {
+    let active = true;
+    const controller = new AbortController();
+    void getTriageStatus(apiBase, controller.signal)
+      .then((snap) => {
+        if (!active) {
+          return;
+        }
+        applyTriageStatusSnapshot(snap, false);
+      })
+      .catch(() => {
+        // Ignore initial status probe failure if backend is still starting.
+      });
+    return () => {
+      active = false;
+      controller.abort();
+    };
+  }, [apiBase, applyTriageStatusSnapshot]);
+
+  // Poll GET /triage/status every 1s while async Dry-Run preview is active.
+  useEffect(() => {
+    if (!loadingPreview) {
+      return;
+    }
+    let active = true;
+    let inFlight = false;
+    const poll = async () => {
+      if (!active || inFlight) {
+        return;
+      }
+      inFlight = true;
+      try {
+        const snap = await getTriageStatus(apiBase);
+        if (!active) {
+          return;
+        }
+        applyTriageStatusSnapshot(snap, true);
+      } catch (err: unknown) {
+        if (!active) {
+          return;
+        }
+        if (err instanceof ApiClientError && err.isOffline) {
+          setLoadingPreview(false);
+          setCancellingPreview(false);
+          setPreviewError(err.userMessageVi);
+        }
+      } finally {
+        inFlight = false;
+      }
+    };
+
+    const intervalId = window.setInterval(() => {
+      void poll();
+    }, 1000);
+
+    return () => {
+      active = false;
+      window.clearInterval(intervalId);
+    };
+  }, [apiBase, applyTriageStatusSnapshot, loadingPreview]);
+
+  const handleCancelPreview = useCallback(async () => {
+    if (!loadingPreview || cancellingPreview) {
+      return;
+    }
+    setCancellingPreview(true);
+    try {
+      await postTriageCancel(apiBase);
+    } catch {
+      setCancellingPreview(false);
+    }
+  }, [apiBase, cancellingPreview, loadingPreview]);
+
   const runPreview = useCallback(
     async (opts?: { overrideSourceDir?: string; overrideInboxDir?: string; useInbox?: boolean }) => {
+      if (loadingPreview) {
+        return;
+      }
       const useInbox = opts?.useInbox !== undefined ? opts.useInbox : scanInboxMode;
       const activeInboxDir =
         opts?.overrideInboxDir !== undefined ? opts.overrideInboxDir : effectiveInboxDir;
@@ -361,49 +513,47 @@ export function OrganizeView({
         opts?.overrideSourceDir !== undefined ? opts.overrideSourceDir : sourceDir;
 
       setLoadingPreview(true);
+      setCancellingPreview(false);
       setPreviewError(null);
       setPreviewWarnings([]);
       setStatusNotice(null);
+      lastHandledTriageJobKeyRef.current = null;
       try {
         const payload: {
+          scope?: "inbox" | "vault" | "dir";
           source_dir?: string | null;
           inbox_dir?: string | null;
           rename: boolean;
           use_llm: boolean;
           llm_url: string | null;
           max_files: number;
+          async_mode: boolean;
         } = {
           rename: renameFiles,
           use_llm: useLlm,
           llm_url: useLlm && llmUrl.trim() ? llmUrl.trim() : null,
           max_files: 200,
+          async_mode: true,
         };
 
         if (useInbox && activeInboxDir.trim()) {
+          payload.scope = "inbox";
           payload.inbox_dir = activeInboxDir.trim();
         } else {
           payload.source_dir = activeSourceDir.trim() || null;
         }
 
-        const res = await postTriageTopicPreview(payload, apiBase);
-        setProposals(res.proposals);
-        setAlreadyOrganized(res.already_organized);
-        setPreviewTotalCandidates(
-          typeof res.total_candidates === "number" ? res.total_candidates : res.proposals.length
-        );
-        setPreviewTruncated(Boolean(res.truncated));
-        setPreviewPrunedDirs(typeof res.pruned_dirs_count === "number" ? res.pruned_dirs_count : 0);
-        const combinedWarnings: SkippedFileError[] = [];
-        const seenWarnPaths = new Set<string>();
-        for (const item of [...(res.skipped_errors ?? []), ...(res.warnings ?? [])]) {
-          if (!seenWarnPaths.has(item.path)) {
-            seenWarnPaths.add(item.path);
-            combinedWarnings.push(item);
-          }
+        const startRes = await postTriageTopicPreview(payload, apiBase);
+        if ("proposals" in startRes) {
+          applyTriagePreviewResult(startRes);
+          setLoadingPreview(false);
+          return;
         }
-        setPreviewWarnings(combinedWarnings);
-        setHasLoadedPreview(true);
+        const snap = await getTriageStatus(apiBase);
+        applyTriageStatusSnapshot(snap, true);
       } catch (err: unknown) {
+        setLoadingPreview(false);
+        setCancellingPreview(false);
         setProposals([]);
         setAlreadyOrganized(null);
         if (err instanceof ApiClientError) {
@@ -411,11 +561,20 @@ export function OrganizeView({
         } else {
           setPreviewError("Không thể quét đề xuất sắp xếp tệp từ máy chủ cục bộ.");
         }
-      } finally {
-        setLoadingPreview(false);
       }
     },
-    [apiBase, effectiveInboxDir, llmUrl, renameFiles, scanInboxMode, sourceDir, useLlm]
+    [
+      apiBase,
+      applyTriagePreviewResult,
+      applyTriageStatusSnapshot,
+      effectiveInboxDir,
+      llmUrl,
+      loadingPreview,
+      renameFiles,
+      scanInboxMode,
+      sourceDir,
+      useLlm,
+    ]
   );
 
   const runIngest = useCallback(
@@ -600,18 +759,21 @@ export function OrganizeView({
     try {
       for (const item of pendingCommitItems) {
         const activeItemInbox = item.inbox_dir || (scanInboxMode && effectiveInboxDir ? effectiveInboxDir : null);
-        // Step 1: Request single-use Ring-4 approval token bound to the exact verified diff.
+        // Step 1: Request single-use Ring-4 approval token bound to the exact verified diff
+        // (SHA-256 is computed/verified strictly at Commit/staging time).
         const approved = await postTriageApprove(
           {
             src_rel_path: item.src_rel_path,
             dst_rel_path: item.dst_rel_path,
-            file_sha256: item.file_sha256,
+            file_sha256: item.file_sha256 || null,
             op_type: item.op_type,
             human_confirmed: true,
             inbox_dir: activeItemInbox,
+            external_source_rel_path: item.external_source_rel_path ?? null,
           },
           apiBase
         );
+        const verifiedSha256 = approved.file_sha256 || item.file_sha256;
 
         // Step 2: Execute verified move with the server-issued single-use token.
         const res = await postTriageExecute(
@@ -619,7 +781,7 @@ export function OrganizeView({
             approval_token: approved.approval_token,
             src_rel_path: item.src_rel_path,
             dst_rel_path: item.dst_rel_path,
-            file_sha256: item.file_sha256,
+            file_sha256: verifiedSha256,
             human_approved: true,
             op_type: item.op_type,
             mode: "topic",
@@ -693,10 +855,11 @@ export function OrganizeView({
     <div className="workspace-inner">
       <div className="page-header">
         <div>
-          <h1 className="page-title">Sắp xếp file & Lập chỉ mục</h1>
+          <h1 className="page-title">Sắp xếp thư viện & Cập nhật chỉ mục</h1>
           <p className="page-subtitle">
-            Kéo-thả tài liệu vào Inbox, xem trước kế hoạch (Dry-Run), xác nhận thực thi (Commit) qua
-            Lean 4 FileSafetyKernel và lập chỉ mục ngay vào SQLite + LanceDB.
+            Thêm tài liệu vào Inbox, xem trước kế hoạch phân loại gọn gàng vào{" "}
+            <code className="mono">vault/organized/&lt;chủ-đề&gt;/</code> theo ~200 chuyên ngành đại
+            học, áp dụng sắp xếp an toàn (kiểm chứng Lean 4) và cập nhật thư viện cho Hỏi đáp AI.
           </p>
         </div>
 
@@ -719,15 +882,15 @@ export function OrganizeView({
       <section className="card field-stack" aria-label="Lập chỉ mục Vault">
         <div className="row-between" style={{ flexWrap: "wrap", gap: 10 }}>
           <div>
-            <div className="card-title">Lập chỉ mục Vault (SQLite + LanceDB)</div>
+            <div className="card-title">Cập nhật thư viện tài liệu</div>
             <div className="card-muted mono">
               {indexStatus && indexStatus.status !== "idle"
                 ? `Tổng ${indexStatus.total_chunks} đoạn · Chủ đề: ${
                     indexStatus.subjects.join(", ") || "chưa có"
                   }`
                 : healthDocumentCount !== null || healthChunkCount !== null
-                  ? `Hiện có ${healthDocumentCount ?? 0} tài liệu · ${healthChunkCount ?? 0} đoạn đã lập chỉ mục`
-                  : "Nhấn Lập chỉ mục Vault để cập nhật tài liệu mới cho Hỏi đáp AI & Tìm kiếm."}
+                  ? `Hiện có ${healthDocumentCount ?? 0} tài liệu · ${healthChunkCount ?? 0} đoạn đã sẵn sàng (SQLite + LanceDB)`
+                  : "Nhấn Cập nhật thư viện để đồng bộ tài liệu mới cho Hỏi đáp & Tìm kiếm."}
             </div>
           </div>
 
@@ -751,16 +914,16 @@ export function OrganizeView({
                   onClick={() => void runVaultIndex(false)}
                 >
                   <RefreshIcon size={14} />
-                  Lập chỉ mục Vault
+                  Cập nhật thư viện
                 </button>
                 <button
                   type="button"
                   className="btn btn-sm"
                   disabled={executing}
                   onClick={() => void runVaultIndex(true)}
-                  title="Đọc và lập chỉ mục lại toàn bộ tài liệu trong Vault"
+                  title="Đọc và lập chỉ mục lại toàn bộ tài liệu trong thư viện"
                 >
-                  Lập chỉ mục lại (Force)
+                  Quét lại toàn bộ (Force)
                 </button>
               </>
             )}
@@ -1028,16 +1191,85 @@ export function OrganizeView({
             </button>
           </div>
 
-          <button
-            type="button"
-            className="btn btn-primary"
-            onClick={() => void runPreview()}
-            disabled={loadingPreview}
-          >
-            <RefreshIcon size={15} />
-            {loadingPreview ? "Đang tạo kế hoạch..." : "Xem trước kế hoạch sắp xếp (Dry-Run)"}
-          </button>
+          {loadingPreview ? (
+            <button
+              type="button"
+              className="btn btn-danger"
+              disabled={cancellingPreview}
+              onClick={() => void handleCancelPreview()}
+            >
+              <StopCircleIcon size={15} />
+              {cancellingPreview ? "Đang dừng quét..." : "Dừng quét"}
+            </button>
+          ) : (
+            <button
+              type="button"
+              className="btn btn-primary"
+              onClick={() => void runPreview()}
+              disabled={executing}
+            >
+              <RefreshIcon size={15} />
+              Xem trước kế hoạch sắp xếp
+            </button>
+          )}
         </div>
+
+        {loadingPreview && (
+          <div className="field-stack" style={{ gap: 6 }} role="status" aria-live="polite">
+            <div className="row-between" style={{ flexWrap: "wrap", gap: 6 }}>
+              <span className="mono" style={{ fontSize: 12.5 }}>
+                Đang quét Dry-Run:{" "}
+                <strong>
+                  {triageStatus?.processed_files ?? 0} / {triageStatus?.total_files ?? 0} tệp
+                </strong>
+                {triageStatus && (triageStatus.llm_batches_total > 0 || triageStatus.llm_escalated_count > 0)
+                  ? ` · LLM tinh chỉnh: batch ${triageStatus.llm_batches_done}/${triageStatus.llm_batches_total} (${triageStatus.llm_escalated_count} tệp mơ hồ, ${triageStatus.llm_cached_hits} cache hit)`
+                  : ""}
+              </span>
+              <span className="card-muted mono">
+                {triageStatus && triageStatus.total_files > 0
+                  ? `${Math.min(
+                      100,
+                      Math.round((triageStatus.processed_files / triageStatus.total_files) * 100)
+                    )}%`
+                  : "Đang quét..."}
+              </span>
+            </div>
+            <div className="progress-track" aria-hidden="true">
+              <div
+                className="progress-fill"
+                style={{
+                  width:
+                    triageStatus && triageStatus.total_files > 0
+                      ? `${Math.min(
+                          100,
+                          Math.max(
+                            5,
+                            Math.round(
+                              (triageStatus.processed_files / triageStatus.total_files) * 100
+                            )
+                          )
+                        )}%`
+                      : "15%",
+                }}
+              />
+            </div>
+            {triageStatus?.current_file && (
+              <div
+                className="card-muted mono"
+                style={{
+                  fontSize: 11.5,
+                  overflow: "hidden",
+                  textOverflow: "ellipsis",
+                  whiteSpace: "nowrap",
+                }}
+                title={triageStatus.current_file}
+              >
+                Tệp hiện tại: {triageStatus.current_file}
+              </div>
+            )}
+          </div>
+        )}
 
         {!scanInboxMode && (
           <div className="field">
@@ -1063,7 +1295,7 @@ export function OrganizeView({
               onChange={(e) => setRenameFiles(e.target.checked)}
               disabled={loadingPreview}
             />
-            Đề xuất chuẩn hóa tên tệp (rename)
+            Đề xuất chuẩn hóa & đặt lại tên thông minh theo tiêu đề tài liệu (rename)
           </label>
           <label className="checkbox-label">
             <input
@@ -1079,7 +1311,7 @@ export function OrganizeView({
               type="checkbox"
               checked={autoIndexAfterCommit}
               onChange={(e) => setAutoIndexAfterCommit(e.target.checked)}
-              disabled={executing}
+              disabled={loadingPreview || executing}
             />
             Tự động lập chỉ mục Vault sau khi sắp xếp (Commit)
           </label>
@@ -1127,7 +1359,7 @@ export function OrganizeView({
               disabled={executing}
               onClick={() => openConfirmModal(allowedProposals)}
             >
-              Thực thi sắp xếp tất cả ({allowedProposals.length} tệp · Commit)
+              Áp dụng sắp xếp tất cả ({allowedProposals.length} tệp)
             </button>
           )}
         </div>
@@ -1136,8 +1368,8 @@ export function OrganizeView({
       {!hasLoadedPreview && !loadingPreview && !previewError && (
         <div className="empty-state">
           Kéo-thả tài liệu vào Inbox ở trên hoặc nhấn{" "}
-          <strong>"Xem trước kế hoạch sắp xếp (Dry-Run)"</strong> để kiểm tra đề xuất phân loại
-          qua <code className="mono">POST /triage/preview</code> và Lean 4 FileSafetyKernel.
+          <strong>"Xem trước kế hoạch sắp xếp"</strong> để phân loại tự động theo chuyên ngành mà
+          chưa di chuyển bất kỳ tệp nào (kiểm chứng an toàn qua Lean 4).
         </div>
       )}
 
@@ -1168,12 +1400,28 @@ export function OrganizeView({
                     <td className="mono" style={{ fontSize: 12 }}>
                       <div>{item.src_rel_path}</div>
                       <div className="card-muted" style={{ fontSize: 11 }}>
-                        SHA256: {item.file_sha256.slice(0, 12)} · {item.op_type}
+                        {item.file_sha256
+                          ? `SHA256: ${item.file_sha256.slice(0, 12)}`
+                          : "SHA256: tính khi Commit"}{" "}
+                        · {item.op_type}
                         {item.external_source ? " · Inbox ngoài Vault" : ""}
                       </div>
                     </td>
                     <td className="mono" style={{ fontSize: 12 }}>
-                      <div>{item.dst_rel_path}</div>
+                      {(() => {
+                        const lastSlash = item.dst_rel_path.lastIndexOf("/");
+                        if (lastSlash > 0) {
+                          const dirPart = item.dst_rel_path.slice(0, lastSlash + 1);
+                          const filePart = item.dst_rel_path.slice(lastSlash + 1);
+                          return (
+                            <div>
+                              <span className="dest-path-dir">{dirPart}</span>
+                              <span className="dest-path-file">{filePart}</span>
+                            </div>
+                          );
+                        }
+                        return <div>{item.dst_rel_path}</div>;
+                      })()}
                       {item.preview.error && (
                         <div style={{ color: "var(--badge-negative-text)", fontSize: 11.5 }}>
                           {item.preview.error}
@@ -1181,7 +1429,19 @@ export function OrganizeView({
                       )}
                     </td>
                     <td>
-                      <span className="badge mono">{item.topic_slug}</span>
+                      <div className="topic-cell">
+                        <span
+                          className="badge badge-topic"
+                          title={
+                            item.topic_label_en
+                              ? `${item.topic_label_en}${item.topic_domain ? ` · ${item.topic_domain}` : ""}`
+                              : item.topic_slug
+                          }
+                        >
+                          {item.topic_label_vi ?? item.topic_slug}
+                        </span>
+                        <span className="mono topic-slug-sub">{item.topic_slug}</span>
+                      </div>
                     </td>
                     <td className="mono">{Math.round(item.confidence * 100)}%</td>
                     <td>
@@ -1194,7 +1454,7 @@ export function OrganizeView({
                         disabled={!allowed || executing}
                         onClick={() => openConfirmModal([item])}
                       >
-                        Thực thi (Commit)
+                        Áp dụng sắp xếp
                       </button>
                     </td>
                   </tr>
@@ -1210,7 +1470,7 @@ export function OrganizeView({
           <div className="modal-card">
             <div className="row-between">
               <h2 id="hitl-title" className="card-title" style={{ fontSize: 16 }}>
-                Xác nhận thực thi sắp xếp ({pendingCommitItems.length} tệp · Ring-4 HITL)
+                Xác nhận áp dụng sắp xếp ({pendingCommitItems.length} tệp)
               </h2>
               <LeanVerdictBadge verdict="ALLOW" />
             </div>
@@ -1226,7 +1486,9 @@ export function OrganizeView({
                 >
                   <div>
                     <strong>Loại:</strong> {item.op_type} · <strong>SHA-256:</strong>{" "}
-                    {item.file_sha256.slice(0, 16)}…
+                    {item.file_sha256
+                      ? `${item.file_sha256.slice(0, 16)}…`
+                      : "tính & kiểm chứng khi Commit"}
                   </div>
                   <div>
                     <strong>Trước:</strong> {item.preview.diff?.before ?? item.src_rel_path}
@@ -1262,7 +1524,7 @@ export function OrganizeView({
                 onClick={() => void handleConfirmExecute()}
                 disabled={executing}
               >
-                {executing ? "Đang xác nhận & di chuyển..." : "Xác nhận Commit"}
+                {executing ? "Đang xác nhận & di chuyển..." : "Xác nhận áp dụng"}
               </button>
             </div>
           </div>

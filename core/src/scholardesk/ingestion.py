@@ -117,7 +117,7 @@ _DOC_TYPE_PATTERNS: tuple[tuple[DocType, re.Pattern[str]], ...] = (
 
 
 def infer_subject_from_rel_path(rel_path: str, *, explicit_subject: str | None = None) -> str:
-    """Derive subject from explicit override, top-level Vault folder, or 'general' fallback."""
+    """Derive subject from explicit override, `organized/<topic>/...`, legacy top-level folder, or 'general'."""
     if explicit_subject is not None and explicit_subject.strip():
         return explicit_subject.strip()[:64]
 
@@ -129,6 +129,13 @@ def infer_subject_from_rel_path(rel_path: str, *, explicit_subject: str | None =
     top_folder = parts[0].strip()
     if not top_folder or top_folder.startswith(".") or top_folder.lower() in ("inbox", "_archive"):
         return DEFAULT_FALLBACK_SUBJECT
+    if top_folder.lower() == "organized":
+        if len(parts) <= 2:
+            return DEFAULT_FALLBACK_SUBJECT
+        nested_topic = parts[1].strip()
+        if not nested_topic or nested_topic.startswith("."):
+            return DEFAULT_FALLBACK_SUBJECT
+        return nested_topic[:64]
     return top_folder[:64]
 
 

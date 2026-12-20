@@ -51,11 +51,31 @@ export interface HealthResponse {
   max_web_fetches_per_session?: number;
 }
 
-/* ---------- GET /topics ---------- */
+/* ---------- GET /topics & GET /taxonomy ---------- */
 
 export interface TopicsResponse {
   ok: true;
   topics: string[];
+}
+
+export interface TaxonomyTopicItem {
+  slug: string;
+  label_en: string;
+  label_vi: string;
+}
+
+export interface TaxonomyDomainGroup {
+  domain: string;
+  label_en: string;
+  label_vi: string;
+  topics: TaxonomyTopicItem[];
+}
+
+export interface TaxonomyResponse {
+  ok: true;
+  version: string;
+  total_topics: number;
+  domains: TaxonomyDomainGroup[];
 }
 
 /* ---------- POST /index, GET /index/status, POST /index/cancel ---------- */
@@ -396,8 +416,11 @@ export interface LatestEvalResponse {
 
 /* ---------- POST /triage/preview & POST /triage/execute ---------- */
 
+export type TriageJobStatus = "idle" | "running" | "done" | "cancelled" | "error";
+
 export interface TriagePreviewRequest {
   mode?: "direct" | "course" | "topic";
+  scope?: "inbox" | "vault" | "dir" | null;
   src_rel_path?: string | null;
   dst_rel_path?: string | null;
   file_sha256?: string | null;
@@ -409,6 +432,39 @@ export interface TriagePreviewRequest {
   llm_url?: string | null;
   taxonomy?: Record<string, Record<string, number> | string[]> | null;
   max_files?: number;
+  async_mode?: boolean;
+}
+
+export interface TriagePreviewAsyncStartResponse {
+  ok: true;
+  job_id: string;
+  status: "running";
+  running: true;
+  already_running?: boolean;
+}
+
+export interface TriageStatusResponse {
+  ok: true;
+  job_id: string | null;
+  running: boolean;
+  status: TriageJobStatus;
+  processed_files: number;
+  total_files: number;
+  llm_escalated_count: number;
+  llm_cached_hits: number;
+  llm_batches_done: number;
+  llm_batches_total: number;
+  current_file: string;
+  result: TriageTopicPreviewResponse | null;
+  error: string | null;
+  elapsed_ms: number;
+}
+
+export interface TriageCancelResponse {
+  ok: true;
+  cancelling: boolean;
+  status: TriageJobStatus;
+  job_id: string | null;
 }
 
 export interface MoveDiff {
@@ -435,7 +491,11 @@ export interface TopicProposalItem {
   source_stage: TopicSourceStage;
   src_rel_path: string;
   topic_slug: string;
+  topic_domain?: string;
+  topic_label_en?: string;
+  topic_label_vi?: string;
   external_source?: boolean;
+  external_source_rel_path?: string;
   inbox_dir?: string;
 }
 
@@ -452,6 +512,12 @@ export interface TriageTopicPreviewResponse {
   truncated?: boolean;
   pruned_dirs_count?: number;
   ignored_unsupported_count?: number;
+  llm_escalated_count?: number;
+  llm_cached_hits?: number;
+  llm_batches_done?: number;
+  llm_batches_total?: number;
+  elapsed_ms?: number;
+  cancelled?: boolean;
 }
 
 export interface TriageDirectPreviewResponse {
@@ -490,15 +556,17 @@ export interface TriageExecuteResponse {
 export interface TriageApproveRequest {
   src_rel_path: string;
   dst_rel_path: string;
-  file_sha256: string;
+  file_sha256?: string | null;
   op_type?: SafeOpType;
   human_confirmed: boolean;
   inbox_dir?: string | null;
+  external_source_rel_path?: string | null;
 }
 
 export interface TriageApproveResponse {
   ok: true;
   approval_token: string;
+  file_sha256: string;
   preview: MoveDiffPreview;
 }
 

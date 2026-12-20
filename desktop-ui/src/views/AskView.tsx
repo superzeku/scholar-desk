@@ -115,10 +115,10 @@ export function AskView() {
     <div className="workspace-inner">
       <div className="page-header">
         <div>
-          <h1 className="page-title">Hỏi đáp AI</h1>
+          <h1 className="page-title">Hỏi đáp từ tài liệu của bạn</h1>
           <p className="page-subtitle">
-            Mọi câu trả lời luôn ưu tiên kiểm chứng tài liệu cục bộ trong Vault qua Lean 4 trước.
-            Chế độ Mở rộng tách riêng phần xác minh, phần còn thiếu và phần bổ sung tùy chọn.
+            Đặt câu hỏi trực tiếp trên giáo trình, bài giảng và ghi chú của bạn. Mọi câu trả lời
+            luôn ưu tiên trích dẫn nguồn cụ thể và kiểm chứng nội bộ trước.
           </p>
         </div>
 
@@ -237,7 +237,7 @@ export function AskView() {
               onClick={() => setQaMode("strict")}
               disabled={inFlight}
             >
-              Nghiêm ngặt (Vault · Lean 4)
+              Chỉ từ tài liệu của bạn
             </button>
             <button
               type="button"
@@ -251,8 +251,8 @@ export function AskView() {
 
           <span className="card-muted" style={{ fontSize: 12 }}>
             {qaMode === "strict"
-              ? "Chỉ trả lời từ tài liệu trong Vault, từ chối an toàn nếu thiếu bằng chứng."
-              : "Luôn kiểm chứng Vault trước; cho phép chọn bổ sung bằng AI Local hoặc Web 1 chiều khi thiếu."}
+              ? "Chỉ trả lời từ tài liệu trong thư viện (kiểm chứng Lean 4), từ chối an toàn nếu thiếu bằng chứng."
+              : "Luôn ưu tiên trích dẫn từ thư viện trước; cho phép chọn bổ sung bằng AI Local hoặc Web 1 chiều khi thiếu."}
           </span>
         </div>
 
@@ -264,7 +264,7 @@ export function AskView() {
             value={draftQuestion}
             onChange={(e) => setDraftQuestion(e.target.value)}
             onKeyDown={handleTextareaKeyDown}
-            placeholder="Nhập câu hỏi dựa trên tài liệu học tập của bạn..."
+            placeholder="Nhập câu hỏi về khái niệm, bài giảng, định lý, án lệ hoặc tài liệu học tập của bạn..."
             disabled={inFlight}
             required
           />

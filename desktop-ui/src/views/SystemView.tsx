@@ -618,22 +618,7 @@ export function SystemView({
 
             {downloadProgress && (
               <div className="field-stack" style={{ gap: 6 }}>
-                <div className="notice" style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-          <label className="checkbox-label" style={{ color: "var(--text-primary)", fontWeight: 600 }}>
-            <input
-              type="checkbox"
-              checked={draft.allowWebFetch}
-              onChange={(e) => setDraft({ ...draft, allowWebFetch: e.target.checked })}
-            />
-            Bật Tra cứu Web 1 chiều cho chế độ Mở rộng (Tùy chọn)
-          </label>
-          <span className="card-muted">
-            Mặc định tắt · Chỉ gửi tối đa 8 từ khóa học thuật qua HTTP GET sau khi bạn xác nhận;
-            không bao giờ đẩy file/nội dung Vault ra ngoài
-          </span>
-        </div>
-
-        <div className="row-between">
+                <div className="row-between">
                   <span className="card-muted">{downloadProgress.message}</span>
                   <span className="mono" style={{ fontSize: 12 }}>
                     {formatBytesMB(downloadProgress.downloaded_bytes)}
@@ -818,22 +803,7 @@ export function SystemView({
                     borderTop: "1px solid var(--border-hairline)",
                   }}
                 >
-                  <div className="notice" style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-          <label className="checkbox-label" style={{ color: "var(--text-primary)", fontWeight: 600 }}>
-            <input
-              type="checkbox"
-              checked={draft.allowWebFetch}
-              onChange={(e) => setDraft({ ...draft, allowWebFetch: e.target.checked })}
-            />
-            Bật Tra cứu Web 1 chiều cho chế độ Mở rộng (Tùy chọn)
-          </label>
-          <span className="card-muted">
-            Mặc định tắt · Chỉ gửi tối đa 8 từ khóa học thuật qua HTTP GET sau khi bạn xác nhận;
-            không bao giờ đẩy file/nội dung Vault ra ngoài
-          </span>
-        </div>
-
-        <div className="row-between">
+                  <div className="row-between">
                     <strong className="mono">{msg.role}</strong>
                     {msg.gate_verdict !== "NA" && <GroundingBadge status={msg.gate_verdict} />}
                   </div>

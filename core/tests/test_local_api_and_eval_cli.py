@@ -1255,11 +1255,11 @@ def test_index_and_triage_preview_skip_zero_byte_and_corrupted_pdfs_without_http
             "CS201/garbage_corrupted.pdf"
         ]
 
-        # 4. POST /triage/preview (topic mode) on folder containing bad PDFs -> HTTP 200 + warnings
+        # 4. POST /triage/preview (topic mode, sync) on folder containing bad PDFs -> HTTP 200 + warnings
         status_prev, body_prev = _http_json(
             f"{base_url}/triage/preview",
             method="POST",
-            payload={"mode": "topic", "source_dir": "CS201"},
+            payload={"async_mode": False, "mode": "topic", "source_dir": "CS201"},
         )
         assert status_prev == 200
         assert body_prev["ok"] is True

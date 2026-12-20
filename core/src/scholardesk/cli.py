@@ -66,6 +66,7 @@ from scholardesk.sessions import SessionNotFoundError, StudySessionStore, Subjec
 from scholardesk.topic_classifier import (
     DEFAULT_MAX_FILENAME_LENGTH,
     TopicTaxonomyInput,
+    build_organized_rel_path,
     classify_file_topic,
 )
 from scholardesk.triage_filter import DeterministicTriageFilter
@@ -224,7 +225,7 @@ def _deduplicate_topic_target(
 ) -> tuple[str, str]:
     """Deterministically append -2, -3, ... when a target collides on disk or within a batch."""
     candidate_filename = filename
-    candidate_rel = f"{topic_slug}/{candidate_filename}"
+    candidate_rel = build_organized_rel_path(topic_slug, candidate_filename)
 
     def _has_collision(rel_path: str) -> bool:
         if rel_path.lower() in reserved_targets:
@@ -244,7 +245,7 @@ def _deduplicate_topic_target(
             max_stem_len = max(1, max_filename_length - len(suffix))
             trimmed_stem = stem[:max_stem_len].rstrip("-") or "doc"
             candidate_filename = f"{trimmed_stem}{suffix}"
-            candidate_rel = f"{topic_slug}/{candidate_filename}"
+            candidate_rel = build_organized_rel_path(topic_slug, candidate_filename)
             if not _has_collision(candidate_rel):
                 break
             counter += 1
@@ -298,9 +299,9 @@ def _print_topic_diff_table(planned: Sequence[_PlannedTopicMove]) -> None:
     fixed_width = idx_width + topic_width + conf_width + stage_width + verdict_width + separators_width
 
     term_width = shutil.get_terminal_size(fallback=(160, 24)).columns
-    available = max(54, term_width - fixed_width)
-    src_max = min(40, max(18, int(available * 0.36)))
-    dst_max = min(40, max(18, int(available * 0.36)))
+    available = max(64, term_width - fixed_width)
+    src_max = min(40, max(18, int(available * 0.34)))
+    dst_max = min(72, max(56, int(available * 0.48)))
     reason_max = min(40, max(16, available - src_max - dst_max))
 
     rows: list[tuple[str, str, str, str, str, str, str, str]] = []
@@ -427,6 +428,7 @@ def _cmd_organize_topic(
                 rel,
                 taxonomy=custom_taxonomy,
                 llm_url=validated_llm_url,
+                rename=bool(args.rename),
             )
         except (LoopbackOnlyError, VaultJailViolation) as exc:
             print(f"[BLOCKED] {exc.code}: {exc}", file=sys.stderr)
@@ -440,7 +442,7 @@ def _cmd_organize_topic(
             if args.rename
             else PurePosixPath(proposal.source_rel_path).name
         )
-        desired_target = f"{proposal.topic_slug}/{desired_filename}"
+        desired_target = build_organized_rel_path(proposal.topic_slug, desired_filename)
         if desired_target == proposal.source_rel_path:
             reserved_targets.add(desired_target.lower())
             already_organized += 1

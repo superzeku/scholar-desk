@@ -18,7 +18,7 @@ import {
 } from "../api/tauriBridge";
 import type { HealthResponse } from "../api/types";
 import { StatusBadge } from "../components/Badge";
-import { RefreshIcon } from "../components/Icons";
+import { BrandLogoMark, RefreshIcon } from "../components/Icons";
 import type { LocalSettings } from "../utils/storage";
 
 interface OnboardingViewProps {
@@ -237,7 +237,9 @@ export function OnboardingView({
       <div className="wizard-card">
         <div>
           <div className="brand-title">
-            <span className="brand-mark">S</span>
+            <span className="brand-mark">
+              <BrandLogoMark size={28} />
+            </span>
             <span>ScholarDesk — Thiết lập lần đầu</span>
           </div>
           <p className="page-subtitle">

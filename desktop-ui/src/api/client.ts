@@ -31,12 +31,16 @@ import type {
   SearchResponse,
   SessionDetailResponse,
   SessionsListResponse,
+  TaxonomyResponse,
   TopicsResponse,
   TriageApproveRequest,
   TriageApproveResponse,
+  TriageCancelResponse,
   TriageExecuteRequest,
   TriageExecuteResponse,
+  TriagePreviewAsyncStartResponse,
   TriagePreviewRequest,
+  TriageStatusResponse,
   TriageTopicPreviewResponse,
   TriageUndoRequest,
   TriageUndoResponse,
@@ -510,15 +514,45 @@ export function postTriageTopicPreview(
   payload: Omit<TriagePreviewRequest, "mode">,
   apiBase?: string,
   signal?: AbortSignal
-): Promise<TriageTopicPreviewResponse> {
+): Promise<TriagePreviewAsyncStartResponse | TriageTopicPreviewResponse> {
+  const asyncMode = payload.async_mode ?? true;
   const usesLlm = Boolean(payload.use_llm);
-  return requestJson<TriageTopicPreviewResponse>({
+  return requestJson<TriagePreviewAsyncStartResponse | TriageTopicPreviewResponse>({
     apiBase,
     method: "POST",
     path: "/triage/preview",
-    body: { ...payload, mode: "topic" },
-    timeoutMs: usesLlm ? LLM_TIMEOUT_MS : 30_000,
-    isLlmRequest: usesLlm,
+    body: { ...payload, mode: "topic", async_mode: asyncMode },
+    timeoutMs: asyncMode ? FAST_READ_TIMEOUT_MS : usesLlm ? LLM_TIMEOUT_MS : 30_000,
+    isLlmRequest: !asyncMode && usesLlm,
+    signal,
+  });
+}
+
+export function getTriageStatus(
+  apiBase?: string,
+  signal?: AbortSignal
+): Promise<TriageStatusResponse> {
+  return requestJson<TriageStatusResponse>({
+    apiBase,
+    method: "GET",
+    path: "/triage/status",
+    timeoutMs: FAST_READ_TIMEOUT_MS,
+    isLlmRequest: false,
+    signal,
+  });
+}
+
+export function postTriageCancel(
+  apiBase?: string,
+  signal?: AbortSignal
+): Promise<TriageCancelResponse> {
+  return requestJson<TriageCancelResponse>({
+    apiBase,
+    method: "POST",
+    path: "/triage/cancel",
+    body: {},
+    timeoutMs: FAST_READ_TIMEOUT_MS,
+    isLlmRequest: false,
     signal,
   });
 }
@@ -543,6 +577,16 @@ export function getTopics(apiBase?: string, signal?: AbortSignal): Promise<Topic
     apiBase,
     method: "GET",
     path: "/topics",
+    timeoutMs: FAST_READ_TIMEOUT_MS,
+    signal,
+  });
+}
+
+export function getTaxonomy(apiBase?: string, signal?: AbortSignal): Promise<TaxonomyResponse> {
+  return requestJson<TaxonomyResponse>({
+    apiBase,
+    method: "GET",
+    path: "/taxonomy",
     timeoutMs: FAST_READ_TIMEOUT_MS,
     signal,
   });

@@ -37,10 +37,14 @@ _ARCHIVE_PREFIX = "_archive/"
 
 def _infer_subject(rel_path: str) -> str:
     """Infer a non-empty subject label from a normalized POSIX vault-relative path."""
-    first_segment = rel_path.split("/", 1)[0].strip()
-    if not first_segment or first_segment in ("inbox", "_archive"):
+    parts = [part.strip() for part in rel_path.replace("\\", "/").split("/") if part.strip()]
+    if not parts or parts[0] in ("inbox", "_archive"):
         return "UNCLASSIFIED"
-    return first_segment[:64]
+    if parts[0].lower() == "organized":
+        if len(parts) >= 3:
+            return parts[1][:64]
+        return "UNCLASSIFIED"
+    return parts[0][:64]
 
 
 def _ensure_document_row(

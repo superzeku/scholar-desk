@@ -12,7 +12,9 @@
   "app": {
     "windows": [
       {
+        "label": "main",
         "title": "ScholarDesk — Trợ lý Học tập Ngoại tuyến",
+        "theme": "Light",
         "width": 1240,
         "height": 820,
         "minWidth": 960,

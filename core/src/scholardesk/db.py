@@ -122,6 +122,164 @@ def ensure_documents_stat_columns(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE documents ADD COLUMN mtime_ns INTEGER NOT NULL DEFAULT 0;")
 
 
+LLM_TOPIC_CACHE_DDL = """
+CREATE TABLE IF NOT EXISTS llm_topic_cache (
+    rel_path         TEXT NOT NULL,
+    mtime_ns         INTEGER NOT NULL CHECK (mtime_ns >= 0),
+    file_size_bytes  INTEGER NOT NULL CHECK (file_size_bytes >= 0),
+    topic_slug       TEXT NOT NULL,
+    confidence       REAL NOT NULL CHECK (confidence >= 0.0 AND confidence <= 1.0),
+    reason           TEXT NOT NULL,
+    suggested_title  TEXT NOT NULL DEFAULT '',
+    updated_at       TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+    PRIMARY KEY (rel_path, mtime_ns, file_size_bytes)
+);
+"""
+
+
+def ensure_llm_topic_cache_table(conn: sqlite3.Connection) -> None:
+    """Lazily create/migrate the auxiliary `llm_topic_cache` table without altering `init_db` core DDL."""
+    conn.execute(LLM_TOPIC_CACHE_DDL)
+    cols = {
+        str(row[1]).lower()
+        for row in conn.execute("PRAGMA table_info(llm_topic_cache);").fetchall()
+    }
+    if cols and "suggested_title" not in cols:
+        conn.execute("ALTER TABLE llm_topic_cache ADD COLUMN suggested_title TEXT NOT NULL DEFAULT '';")
+
+
+DEFAULT_LLM_CACHE_TAXONOMY_VERSION = "v3-200-smart"
+
+
+def _namespace_llm_cache_rel_path(rel_path: str, taxonomy_version: str) -> str:
+    """Prefix cache key with taxonomy version so old taxonomy entries never shadow newer versions."""
+    cleaned_ver = taxonomy_version.strip()
+    if not cleaned_ver:
+        return rel_path
+    return f"tax:{cleaned_ver}::{rel_path}"
+
+
+def get_llm_topic_cache_smart_entries(
+    db_path: Path | str,
+    keys: list[tuple[str, int, int]],
+    *,
+    taxonomy_version: str = DEFAULT_LLM_CACHE_TAXONOMY_VERSION,
+) -> dict[tuple[str, int, int], tuple[str, float, str, str]]:
+    """Read cached LLM topic + suggested_title entries via `connect_ro` (namespaced by taxonomy version)."""
+    resolved = Path(db_path).resolve()
+    if not keys or not resolved.is_file():
+        return {}
+    results: dict[tuple[str, int, int], tuple[str, float, str, str]] = {}
+    conn = connect_ro(resolved)
+    try:
+        table_exists = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'llm_topic_cache';"
+        ).fetchone()
+        if table_exists is None:
+            return {}
+        cols = {
+            str(row[1]).lower()
+            for row in conn.execute("PRAGMA table_info(llm_topic_cache);").fetchall()
+        }
+        has_title = "suggested_title" in cols
+        query = (
+            """
+            SELECT topic_slug, confidence, reason, suggested_title
+            FROM llm_topic_cache
+            WHERE rel_path = ? AND mtime_ns = ? AND file_size_bytes = ?
+            """
+            if has_title
+            else """
+            SELECT topic_slug, confidence, reason, '' AS suggested_title
+            FROM llm_topic_cache
+            WHERE rel_path = ? AND mtime_ns = ? AND file_size_bytes = ?
+            """
+        )
+        for rel_path, mtime_ns, file_size_bytes in keys:
+            namespaced_rel = _namespace_llm_cache_rel_path(rel_path, taxonomy_version)
+            row = conn.execute(
+                query,
+                (namespaced_rel, int(mtime_ns), int(file_size_bytes)),
+            ).fetchone()
+            if row is not None:
+                results[(rel_path, int(mtime_ns), int(file_size_bytes))] = (
+                    str(row["topic_slug"]),
+                    float(row["confidence"]),
+                    str(row["reason"]),
+                    str(row["suggested_title"] or ""),
+                )
+    except sqlite3.Error:
+        return {}
+    finally:
+        conn.close()
+    return results
+
+
+def get_llm_topic_cache_entries(
+    db_path: Path | str,
+    keys: list[tuple[str, int, int]],
+    *,
+    taxonomy_version: str = DEFAULT_LLM_CACHE_TAXONOMY_VERSION,
+) -> dict[tuple[str, int, int], tuple[str, float, str]]:
+    """Read cached LLM topic classifications via `connect_ro` (namespaced by taxonomy version)."""
+    smart = get_llm_topic_cache_smart_entries(db_path, keys, taxonomy_version=taxonomy_version)
+    return {key: (slug, conf, reason) for key, (slug, conf, reason, _title) in smart.items()}
+
+
+def put_llm_topic_cache_entries(
+    db_path: Path | str,
+    entries: list[tuple[str, int, int, str, float, str] | tuple[str, int, int, str, float, str, str]],
+    *,
+    taxonomy_version: str = DEFAULT_LLM_CACHE_TAXONOMY_VERSION,
+) -> int:
+    """Persist LLM topic + optional suggested_title entries keyed by `(taxonomy_version, rel_path, mtime_ns, size)`."""
+    if not entries:
+        return 0
+    resolved = Path(db_path).resolve()
+    conn = connect_rw(resolved)
+    try:
+        ensure_llm_topic_cache_table(conn)
+        params: list[tuple[str, int, int, str, float, str, str]] = []
+        for entry in entries:
+            if len(entry) == 7:
+                rel_path, mtime_ns, file_size_bytes, topic_slug, confidence, reason, suggested_title = entry
+            else:
+                rel_path, mtime_ns, file_size_bytes, topic_slug, confidence, reason = entry
+                suggested_title = ""
+            params.append(
+                (
+                    _namespace_llm_cache_rel_path(str(rel_path), taxonomy_version),
+                    max(0, int(mtime_ns)),
+                    max(0, int(file_size_bytes)),
+                    str(topic_slug),
+                    float(confidence),
+                    str(reason)[:500],
+                    str(suggested_title)[:128],
+                )
+            )
+        conn.executemany(
+            """
+            INSERT OR REPLACE INTO llm_topic_cache (
+                rel_path,
+                mtime_ns,
+                file_size_bytes,
+                topic_slug,
+                confidence,
+                reason,
+                suggested_title,
+                updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+            """,
+            params,
+        )
+        conn.commit()
+        return len(entries)
+    except sqlite3.Error:
+        return 0
+    finally:
+        conn.close()
+
+
 def connect_rw(db_path: Path | str, *, bulk: bool = False) -> sqlite3.Connection:
     """Open SQLite in isolated read-write-create mode (mode=rwc) with foreign keys enabled."""
     resolved = Path(db_path).resolve()

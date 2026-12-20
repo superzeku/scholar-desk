@@ -21,11 +21,12 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path, PurePosixPath
 from typing import Any, Literal
 
-from pydantic import Field, ValidationError
+from pydantic import Field, ValidationError, field_validator
 
 from scholardesk.agentic_rag import bound_conversation_history
 from scholardesk.db import connect_ro
@@ -86,16 +87,28 @@ from scholardesk.retrieval import (
 from scholardesk.schemas import (
     DocType,
     ExecuteVerifiedMoveInput,
+    FileSafetyVerdict,
     MoveDiff,
     MoveDiffPreview,
     SafeOpType,
     StrictSchema,
 )
 from scholardesk.sessions import SessionNotFoundError, StudySessionStore, SubjectMismatchError
-from scholardesk.topic_classifier import DEFAULT_MAX_FILENAME_LENGTH, classify_file_topic
+from scholardesk.topic_classifier import (
+    DEFAULT_MAX_FILENAME_LENGTH,
+    build_organized_rel_path,
+    classify_files_batch,
+)
+from scholardesk.topic_taxonomy import (
+    TAXONOMY_VERSION,
+    UNIVERSAL_TOPIC_DEFINITIONS,
+    export_grouped_taxonomy,
+    get_topic_label,
+)
 from scholardesk.vault import (
     SUPPORTED_STUDY_EXTENSIONS,
     DirectoryScanResult,
+    ScannedFileEntry,
     VaultJail,
     VaultJailViolation,
     compute_sha256,
@@ -113,7 +126,9 @@ DEFAULT_API_HOST = "127.0.0.1"
 DEFAULT_API_PORT = 8765
 DEFAULT_LLM_URL = f"http://{DEFAULT_LLM_HOST}:{DEFAULT_LLM_PORT}"
 MAX_REQUEST_BODY_BYTES = 1024 * 1024  # 1 MiB hard ceiling
-LLM_HEALTH_PROBE_TIMEOUT_SECONDS = 1.2
+LLM_HEALTH_PROBE_TIMEOUT_SECONDS = 0.35
+LLM_HEALTH_IDLE_CACHE_TTL_SECONDS = 5.0
+LLM_HEALTH_BUSY_CACHE_TTL_SECONDS = 15.0
 ALLOWED_CORS_ORIGINS: frozenset[str] = frozenset(
     {
         "http://localhost:5173",
@@ -166,10 +181,23 @@ class TriageApproveRequest(StrictSchema):
 
     src_rel_path: str = Field(min_length=1)
     dst_rel_path: str = Field(min_length=1)
-    file_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    file_sha256: str | None = None
     op_type: SafeOpType = "move"
     human_confirmed: bool = False
     inbox_dir: str | None = None
+    external_source_rel_path: str | None = None
+
+    @field_validator("file_sha256")
+    @classmethod
+    def _validate_optional_sha256(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        if not cleaned:
+            return None
+        if not re.fullmatch(r"[0-9a-f]{64}", cleaned):
+            raise ValueError("file_sha256 must be a 64-character lowercase hex SHA-256 digest.")
+        return cleaned
 
 
 class TriageUndoRequest(StrictSchema):
@@ -182,6 +210,7 @@ class TriagePreviewRequest(StrictSchema):
     """Strict JSON request schema for `POST /triage/preview` (read-only diff + Lean verdict)."""
 
     mode: Literal["direct", "course", "topic"] = "direct"
+    scope: Literal["inbox", "vault", "dir"] | None = None
     src_rel_path: str | None = None
     dst_rel_path: str | None = None
     file_sha256: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
@@ -193,6 +222,18 @@ class TriagePreviewRequest(StrictSchema):
     llm_url: str | None = None
     taxonomy: dict[str, dict[str, float] | list[str]] | None = None
     max_files: int = Field(default=200, ge=1, le=5000)
+    async_mode: bool = True
+
+
+@dataclass(frozen=True)
+class _TriageTopicPlan:
+    """Validated read-only execution plan prepared before launching sync/async Dry-Run preview."""
+
+    kind: Literal["external_inbox", "vault_dir", "vault_root", "single_file", "empty"]
+    validated_llm_url: str | None
+    target_dir: Path | None = None
+    single_file_rel: str | None = None
+    inbox_dir_label: str | None = None
 
 
 class TriageExecuteRequest(StrictSchema):
@@ -342,10 +383,15 @@ def _deduplicate_api_topic_target(
     source_rel_path: str,
     reserved_targets: set[str],
     max_filename_length: int = DEFAULT_MAX_FILENAME_LENGTH,
+    nested_organized: bool = True,
 ) -> tuple[str, str]:
     """Deterministically append -2, -3, ... when a target collides on disk or within a batch."""
+
+    def _build_rel(name: str) -> str:
+        return build_organized_rel_path(topic_slug, name) if nested_organized else f"{topic_slug}/{name}"
+
     candidate_filename = filename
-    candidate_rel = f"{topic_slug}/{candidate_filename}"
+    candidate_rel = _build_rel(candidate_filename)
 
     def _has_collision(rel_path: str) -> bool:
         if rel_path.lower() in reserved_targets:
@@ -364,7 +410,7 @@ def _deduplicate_api_topic_target(
             max_stem_len = max(1, max_filename_length - len(suffix))
             trimmed_stem = stem[:max_stem_len].rstrip("-") or "doc"
             candidate_filename = f"{trimmed_stem}{suffix}"
-            candidate_rel = f"{topic_slug}/{candidate_filename}"
+            candidate_rel = _build_rel(candidate_filename)
             if not _has_collision(candidate_rel):
                 break
             counter += 1
@@ -481,11 +527,18 @@ class LocalAPIServer(ThreadingHTTPServer):
         self._index_cancel_event = threading.Event()
         self._index_thread: threading.Thread | None = None
         self._index_job: dict[str, Any] = self._make_idle_index_state()
+        self._triage_lock = threading.Lock()
+        self._triage_state_lock = threading.Lock()
+        self._triage_cancel_event = threading.Event()
+        self._triage_thread: threading.Thread | None = None
+        self._triage_job: dict[str, Any] = self._make_idle_triage_state()
         self._staging_lock = threading.Lock()
         self._cached_doc_count: int = 0
         self._cached_chunk_count: int = 0
         self._cached_llm_ready: bool = False
         self._cached_llm_checked_at: float = 0.0
+        self._llm_probe_lock = threading.Lock()
+        self._llm_probe_in_flight: bool = False
         self._warmup_thread: threading.Thread | None = None
         super().__init__(server_address, handler_class)
 
@@ -815,8 +868,518 @@ class LocalAPIServer(ThreadingHTTPServer):
         thread.start()
         return job_id, False
 
+    @staticmethod
+    def _make_idle_triage_state() -> dict[str, Any]:
+        return {
+            "current_file": "",
+            "elapsed_ms": 0,
+            "error": None,
+            "job_id": None,
+            "llm_batches_done": 0,
+            "llm_batches_total": 0,
+            "llm_cached_hits": 0,
+            "llm_escalated_count": 0,
+            "processed_files": 0,
+            "result": None,
+            "running": False,
+            "started_at": None,
+            "status": "idle",
+            "total_files": 0,
+        }
+
+    def is_triage_active(self) -> bool:
+        with self._triage_state_lock:
+            if bool(self._triage_job.get("running")):
+                return True
+        return self._triage_lock.locked()
+
+    def get_triage_status_snapshot(self) -> dict[str, Any]:
+        with self._triage_state_lock:
+            snap = dict(self._triage_job)
+            started_at = snap.pop("started_at", None)
+            running = bool(snap.get("running"))
+            if running and isinstance(started_at, (int, float)):
+                elapsed_ms = int(round(max(0.0, time.perf_counter() - float(started_at)) * 1000.0))
+            else:
+                elapsed_ms = int(snap.get("elapsed_ms", 0))
+            snap["elapsed_ms"] = elapsed_ms
+            snap["ok"] = True
+            return snap
+
+    def request_triage_cancel(self) -> dict[str, Any]:
+        self._triage_cancel_event.set()
+        with self._triage_state_lock:
+            running = bool(self._triage_job.get("running"))
+            status = str(self._triage_job.get("status", "idle"))
+            job_id = self._triage_job.get("job_id")
+        return {
+            "cancelling": running,
+            "job_id": job_id,
+            "ok": True,
+            "status": status,
+        }
+
+    def _update_triage_job(self, updates: dict[str, Any]) -> None:
+        with self._triage_state_lock:
+            self._triage_job.update(updates)
+
+    def _evaluate_dry_run_verdict(
+        self,
+        *,
+        verdict_cache: dict[tuple[bool, bool, bool, str, bool, bool, bool], FileSafetyVerdict],
+        dst_exists: bool,
+        dst_inside_vault: bool,
+        op_type: SafeOpType,
+        src_exists: bool,
+        src_inside_vault: bool,
+    ) -> FileSafetyVerdict:
+        """Invoke compiled Lean 4 FileSafetyKernel once per distinct 7-tuple predicate in a Dry-Run batch."""
+        key = (dst_exists, dst_inside_vault, True, op_type, True, src_exists, src_inside_vault)
+        cached = verdict_cache.get(key)
+        if cached is not None:
+            return cached
+        verdict = self.file_ops.gate.evaluate(
+            {
+                "dst_exists": dst_exists,
+                "dst_inside_vault": dst_inside_vault,
+                "human_approved": True,
+                "op_type": op_type,
+                "rollback_logged": True,
+                "src_exists": src_exists,
+                "src_inside_vault": src_inside_vault,
+            }
+        )
+        verdict_cache[key] = verdict
+        return verdict
+
+    def _run_triage_preview_pipeline(
+        self,
+        req: TriagePreviewRequest,
+        plan: _TriageTopicPlan,
+        *,
+        job_id: str,
+        raise_on_error: bool,
+    ) -> dict[str, Any]:
+        """Run read-only Dry-Run triage preview (zero full-file SHA-256 hashing, concurrent extraction, batched LLM)."""
+        t0 = time.perf_counter()
+        self._triage_cancel_event.clear()
+        self._update_triage_job(
+            {
+                "current_file": "",
+                "elapsed_ms": 0,
+                "error": None,
+                "job_id": job_id,
+                "llm_batches_done": 0,
+                "llm_batches_total": 0,
+                "llm_cached_hits": 0,
+                "llm_escalated_count": 0,
+                "processed_files": 0,
+                "result": None,
+                "running": True,
+                "started_at": t0,
+                "status": "running",
+                "total_files": 0,
+            }
+        )
+
+        with self._triage_lock:
+            vault = self.file_ops.vault
+            verdict_cache: dict[tuple[bool, bool, bool, str, bool, bool, bool], FileSafetyVerdict] = {}
+            try:
+                if plan.kind == "empty":
+                    elapsed_ms = max(0, int(round((time.perf_counter() - t0) * 1000.0)))
+                    empty_payload: dict[str, Any] = {
+                        "already_organized": 0,
+                        "cancelled": False,
+                        "elapsed_ms": elapsed_ms,
+                        "ignored_unsupported_count": 0,
+                        "llm_batches_done": 0,
+                        "llm_batches_total": 0,
+                        "llm_cached_hits": 0,
+                        "llm_escalated_count": 0,
+                        "mode": "topic",
+                        "ok": True,
+                        "proposals": [],
+                        "pruned_dirs_count": 0,
+                        "rename": req.rename,
+                        "skipped_errors": [],
+                        "total_candidates": 0,
+                        "truncated": False,
+                        "warnings": [],
+                    }
+                    if plan.inbox_dir_label is not None:
+                        empty_payload["inbox_dir"] = plan.inbox_dir_label
+                    self._update_triage_job(
+                        {
+                            "current_file": "",
+                            "elapsed_ms": elapsed_ms,
+                            "error": None,
+                            "result": empty_payload,
+                            "running": False,
+                            "status": "done",
+                        }
+                    )
+                    return empty_payload
+
+                if plan.kind == "external_inbox":
+                    assert plan.target_dir is not None
+                    external_inbox = plan.target_dir
+                    external_jail = VaultJail(external_inbox)
+                    scan = _scan_external_inbox_files_with_stats(external_inbox)
+                    total_candidates = len(scan.files)
+                    truncated = total_candidates > req.max_files
+                    target_entries = scan.files[: req.max_files]
+                    pruned_dirs_count = scan.pruned_dirs_count
+                    ignored_unsupported_count = scan.ignored_unsupported_count
+                    active_jail = external_jail
+                    cache_prefix = f"ext:{external_inbox.as_posix().lower()}"
+                elif plan.kind == "single_file":
+                    assert plan.single_file_rel is not None
+                    resolved_single = vault.resolve_path(plan.single_file_rel)
+                    st = resolved_single.stat()
+                    target_entries = [
+                        ScannedFileEntry(
+                            rel_path=plan.single_file_rel,
+                            abs_path=resolved_single,
+                            size_bytes=st.st_size,
+                            mtime_ns=st.st_mtime_ns,
+                        )
+                    ]
+                    total_candidates = 1
+                    truncated = False
+                    pruned_dirs_count = 0
+                    ignored_unsupported_count = 0
+                    active_jail = vault
+                    cache_prefix = ""
+                else:
+                    scan = _scan_api_vault_files_with_stats(
+                        vault,
+                        source_dir=plan.target_dir if plan.kind == "vault_dir" else None,
+                    )
+                    total_candidates = len(scan.files)
+                    truncated = total_candidates > req.max_files
+                    target_entries = scan.files[: req.max_files]
+                    pruned_dirs_count = scan.pruned_dirs_count
+                    ignored_unsupported_count = scan.ignored_unsupported_count
+                    active_jail = vault
+                    cache_prefix = ""
+
+                self._update_triage_job({"total_files": len(target_entries)})
+
+                def _on_triage_progress(progress: dict[str, Any]) -> None:
+                    self._update_triage_job(
+                        {
+                            "current_file": str(progress.get("current_file", "")),
+                            "llm_batches_done": int(progress.get("llm_batches_done", 0)),
+                            "llm_batches_total": int(progress.get("llm_batches_total", 0)),
+                            "llm_cached_hits": int(progress.get("llm_cached_hits", 0)),
+                            "llm_escalated_count": int(progress.get("llm_escalated_count", 0)),
+                            "processed_files": int(progress.get("processed_files", 0)),
+                            "total_files": int(progress.get("total_files", len(target_entries))),
+                        }
+                    )
+
+                batch_res = classify_files_batch(
+                    active_jail,
+                    target_entries,
+                    taxonomy=req.taxonomy,
+                    rename=req.rename,
+                    use_llm=req.use_llm,
+                    llm_url=plan.validated_llm_url if req.use_llm else None,
+                    db_path=self.db_path if self.db_path.is_file() else None,
+                    cache_key_prefix=cache_prefix,
+                    cancel_event=self._triage_cancel_event,
+                    on_progress=_on_triage_progress,
+                )
+
+                proposals: list[dict[str, Any]] = []
+                skipped_errors = list(batch_res.skipped_errors)
+                warnings = list(batch_res.warnings)
+                reserved_targets: set[str] = set()
+                reserved_staged: set[str] = set()
+                already_organized = 0
+
+                if plan.kind == "external_inbox":
+                    assert plan.target_dir is not None
+                    external_inbox_str = str(plan.target_dir)
+                    for item in batch_res.items:
+                        proposal = item.proposal
+                        staged_name, staged_rel = _deduplicate_api_topic_target(
+                            vault,
+                            topic_slug="inbox",
+                            filename=item.entry.abs_path.name,
+                            source_rel_path="",
+                            reserved_targets=reserved_staged,
+                            nested_organized=False,
+                        )
+                        desired_filename = proposal.proposed_filename if req.rename else staged_name
+                        final_filename, final_target = _deduplicate_api_topic_target(
+                            vault,
+                            topic_slug=proposal.topic_slug,
+                            filename=desired_filename,
+                            source_rel_path=staged_rel,
+                            reserved_targets=reserved_targets,
+                            nested_organized=True,
+                        )
+                        dst_resolved = vault.resolve_path(final_target)
+                        collision = dst_resolved.exists() or dst_resolved.is_symlink()
+                        verdict = self._evaluate_dry_run_verdict(
+                            verdict_cache=verdict_cache,
+                            dst_exists=collision,
+                            dst_inside_vault=True,
+                            op_type="move",
+                            src_exists=True,
+                            src_inside_vault=True,
+                        )
+                        if collision:
+                            preview = MoveDiffPreview(
+                                collision=True,
+                                diff=None,
+                                error="Destination already exists; overwrite is forbidden.",
+                                lean_verdict="BLOCK",
+                                requires_human_approval=False,
+                            )
+                        elif verdict.verdict != "ALLOW":
+                            preview = MoveDiffPreview(
+                                collision=False,
+                                diff=None,
+                                error="; ".join(verdict.reasons) or "Mutation blocked by safety kernel.",
+                                lean_verdict="BLOCK",
+                                requires_human_approval=False,
+                            )
+                        else:
+                            preview = MoveDiffPreview(
+                                collision=False,
+                                diff=MoveDiff(before=staged_rel, after=final_target),
+                                lean_verdict="ALLOW",
+                                requires_human_approval=True,
+                            )
+
+                        topic_domain, topic_label_en, topic_label_vi = get_topic_label(proposal.topic_slug)
+                        proposals.append(
+                            {
+                                "confidence": proposal.confidence,
+                                "dst_rel_path": final_target,
+                                "external_source": True,
+                                "external_source_rel_path": item.entry.rel_path,
+                                "file_sha256": "",
+                                "inbox_dir": external_inbox_str,
+                                "op_type": "move",
+                                "preview": preview.model_dump(),
+                                "proposed_filename": final_filename,
+                                "reason": proposal.reason,
+                                "source_stage": proposal.source_stage,
+                                "src_rel_path": staged_rel,
+                                "topic_domain": topic_domain,
+                                "topic_label_en": topic_label_en,
+                                "topic_label_vi": topic_label_vi,
+                                "topic_slug": proposal.topic_slug,
+                            }
+                        )
+                else:
+                    for item in batch_res.items:
+                        proposal = item.proposal
+                        desired_filename = (
+                            proposal.proposed_filename
+                            if req.rename
+                            else PurePosixPath(proposal.source_rel_path).name
+                        )
+                        desired_target = build_organized_rel_path(proposal.topic_slug, desired_filename)
+                        if desired_target == proposal.source_rel_path:
+                            reserved_targets.add(desired_target.lower())
+                            already_organized += 1
+                            continue
+
+                        final_filename, final_target = _deduplicate_api_topic_target(
+                            vault,
+                            topic_slug=proposal.topic_slug,
+                            filename=desired_filename,
+                            source_rel_path=proposal.source_rel_path,
+                            reserved_targets=reserved_targets,
+                            nested_organized=True,
+                        )
+                        src_parent = PurePosixPath(proposal.source_rel_path).parent
+                        dst_parent = PurePosixPath(final_target).parent
+                        safe_op: SafeOpType = "rename" if src_parent == dst_parent else "move"
+
+                        src_resolved = vault.resolve_path(proposal.source_rel_path)
+                        dst_resolved = vault.resolve_path(final_target)
+                        collision = dst_resolved.exists() or dst_resolved.is_symlink()
+                        verdict = self._evaluate_dry_run_verdict(
+                            verdict_cache=verdict_cache,
+                            dst_exists=collision,
+                            dst_inside_vault=True,
+                            op_type=safe_op,
+                            src_exists=src_resolved.is_file(),
+                            src_inside_vault=True,
+                        )
+                        if collision:
+                            preview = MoveDiffPreview(
+                                collision=True,
+                                diff=None,
+                                error="Destination already exists; overwrite is forbidden.",
+                                lean_verdict="BLOCK",
+                                requires_human_approval=False,
+                            )
+                        elif verdict.verdict != "ALLOW":
+                            preview = MoveDiffPreview(
+                                collision=False,
+                                diff=None,
+                                error="; ".join(verdict.reasons) or "Mutation blocked by safety kernel.",
+                                lean_verdict="BLOCK",
+                                requires_human_approval=False,
+                            )
+                        else:
+                            preview = MoveDiffPreview(
+                                collision=False,
+                                diff=MoveDiff(before=proposal.source_rel_path, after=final_target),
+                                lean_verdict="ALLOW",
+                                requires_human_approval=True,
+                            )
+
+                        topic_domain, topic_label_en, topic_label_vi = get_topic_label(proposal.topic_slug)
+                        proposals.append(
+                            {
+                                "confidence": proposal.confidence,
+                                "dst_rel_path": final_target,
+                                "file_sha256": "",
+                                "op_type": safe_op,
+                                "preview": preview.model_dump(),
+                                "proposed_filename": final_filename,
+                                "reason": proposal.reason,
+                                "source_stage": proposal.source_stage,
+                                "src_rel_path": proposal.source_rel_path,
+                                "topic_domain": topic_domain,
+                                "topic_label_en": topic_label_en,
+                                "topic_label_vi": topic_label_vi,
+                                "topic_slug": proposal.topic_slug,
+                            }
+                        )
+
+                cancelled = batch_res.cancelled or self._triage_cancel_event.is_set()
+                elapsed_ms = max(0, int(round((time.perf_counter() - t0) * 1000.0)))
+                payload: dict[str, Any] = {
+                    "already_organized": already_organized,
+                    "cancelled": cancelled,
+                    "elapsed_ms": elapsed_ms,
+                    "ignored_unsupported_count": ignored_unsupported_count,
+                    "llm_batches_done": batch_res.llm_batches_done,
+                    "llm_batches_total": batch_res.llm_batches_total,
+                    "llm_cached_hits": batch_res.llm_cached_hits,
+                    "llm_escalated_count": batch_res.llm_escalated_count,
+                    "mode": "topic",
+                    "ok": True,
+                    "proposals": proposals,
+                    "pruned_dirs_count": pruned_dirs_count,
+                    "rename": req.rename,
+                    "skipped_errors": skipped_errors,
+                    "total_candidates": total_candidates,
+                    "truncated": truncated,
+                    "warnings": warnings,
+                }
+                if plan.inbox_dir_label is not None:
+                    payload["inbox_dir"] = plan.inbox_dir_label
+                if req.src_rel_path is not None and len(proposals) == 1:
+                    payload["preview"] = proposals[0]["preview"]
+
+                final_status = "cancelled" if cancelled else "done"
+                self._update_triage_job(
+                    {
+                        "current_file": "",
+                        "elapsed_ms": elapsed_ms,
+                        "error": None,
+                        "llm_batches_done": batch_res.llm_batches_done,
+                        "llm_batches_total": batch_res.llm_batches_total,
+                        "llm_cached_hits": batch_res.llm_cached_hits,
+                        "llm_escalated_count": batch_res.llm_escalated_count,
+                        "processed_files": len(batch_res.items) + len(skipped_errors),
+                        "result": payload,
+                        "running": False,
+                        "status": final_status,
+                        "total_files": len(target_entries),
+                    }
+                )
+                return payload
+            except Exception as exc:
+                elapsed_ms = max(0, int(round((time.perf_counter() - t0) * 1000.0)))
+                self._update_triage_job(
+                    {
+                        "current_file": "",
+                        "elapsed_ms": elapsed_ms,
+                        "error": str(exc),
+                        "result": None,
+                        "running": False,
+                        "status": "error",
+                    }
+                )
+                if raise_on_error:
+                    raise
+                logger.exception("Background triage preview job '%s' failed", job_id)
+                return self.get_triage_status_snapshot()
+
+    def start_triage_job_async(
+        self,
+        req: TriagePreviewRequest,
+        plan: _TriageTopicPlan,
+    ) -> tuple[str, bool]:
+        """Start a non-blocking background Dry-Run triage thread; returns (job_id, already_running)."""
+        with self._triage_state_lock:
+            is_alive = self._triage_thread is not None and self._triage_thread.is_alive()
+            if bool(self._triage_job.get("running")) and is_alive:
+                return str(self._triage_job.get("job_id") or "trg_active"), True
+
+            job_id = f"trg_{uuid.uuid4().hex[:12]}"
+            self._triage_cancel_event.clear()
+            self._triage_job = self._make_idle_triage_state()
+            self._triage_job.update(
+                {
+                    "job_id": job_id,
+                    "running": True,
+                    "started_at": time.perf_counter(),
+                    "status": "running",
+                }
+            )
+
+        thread = threading.Thread(
+            target=self._run_triage_preview_pipeline,
+            kwargs={"req": req, "plan": plan, "job_id": job_id, "raise_on_error": False},
+            name=f"sdesk-triage-{job_id}",
+            daemon=True,
+        )
+        self._triage_thread = thread
+        thread.start()
+        return job_id, False
+
+    def refresh_llm_ready_async(self, *, ttl_seconds: float) -> bool:
+        """Return cached `llm_ready` immediately and refresh asynchronously in a daemon thread when stale."""
+        now_mono = time.monotonic()
+        with self._llm_probe_lock:
+            cached_ready = self._cached_llm_ready
+            is_stale = self._cached_llm_checked_at <= 0.0 or (now_mono - self._cached_llm_checked_at) >= ttl_seconds
+            if not is_stale or self._llm_probe_in_flight:
+                return cached_ready
+            self._llm_probe_in_flight = True
+
+        def _probe_worker() -> None:
+            try:
+                ready = _probe_llm_ready(self.llm_url, timeout_seconds=LLM_HEALTH_PROBE_TIMEOUT_SECONDS)
+            except Exception:
+                ready = False
+            with self._llm_probe_lock:
+                self._cached_llm_ready = ready
+                self._cached_llm_checked_at = time.monotonic()
+                self._llm_probe_in_flight = False
+
+        threading.Thread(
+            target=_probe_worker,
+            name="sdesk-llm-probe",
+            daemon=True,
+        ).start()
+        return cached_ready
+
     def start_warmup_async(self) -> threading.Thread:
         """Launch a non-blocking daemon thread pre-loading LanceDB, BM25, embedder, and reranker."""
+        self.refresh_llm_ready_async(ttl_seconds=0.0)
         if self._warmup_thread is not None and self._warmup_thread.is_alive():
             return self._warmup_thread
 
@@ -1022,8 +1585,14 @@ class _LocalAPIHandler(BaseHTTPRequestHandler):
         if path == "/index/status":
             self._handle_index_status()
             return
+        if path == "/triage/status":
+            self._handle_triage_status()
+            return
         if path == "/topics":
             self._handle_list_topics()
+            return
+        if path == "/taxonomy":
+            self._handle_get_taxonomy()
             return
         if path == "/file-ops/history":
             self._handle_file_ops_history(params)
@@ -1074,6 +1643,9 @@ class _LocalAPIHandler(BaseHTTPRequestHandler):
         if path == "/triage/preview":
             self._handle_triage_preview()
             return
+        if path == "/triage/cancel":
+            self._handle_triage_cancel()
+            return
         if path == "/triage/approve":
             self._handle_triage_approve()
             return
@@ -1089,24 +1661,18 @@ class _LocalAPIHandler(BaseHTTPRequestHandler):
     def _handle_health(self) -> None:
         srv = self.server
         is_indexing = srv.is_indexing_active()
+        is_triage = srv.is_triage_active()
         vault_ready = srv.vault_root.is_dir()
         lancedb_ready = srv.lancedb_dir.exists()
-        if is_indexing:
-            # Never block /health on SQLite writes, LanceDB mutations, or slow LLM probes during POST /index.
+        if is_indexing or is_triage:
+            # Never block /health on SQLite writes, LanceDB mutations, or LLM probes during background jobs.
             db_ready = srv.db_path.is_file()
             doc_count = srv._cached_doc_count
             chunk_count = srv._cached_chunk_count
-            if (time.monotonic() - srv._cached_llm_checked_at) < 15.0:
-                llm_ready = srv._cached_llm_ready
-            else:
-                llm_ready = _probe_llm_ready(srv.llm_url, timeout_seconds=0.4)
-                srv._cached_llm_ready = llm_ready
-                srv._cached_llm_checked_at = time.monotonic()
+            llm_ready = srv.refresh_llm_ready_async(ttl_seconds=LLM_HEALTH_BUSY_CACHE_TTL_SECONDS)
         else:
             db_ready = _check_db_readable(srv.db_path)
-            llm_ready = _probe_llm_ready(srv.llm_url)
-            srv._cached_llm_ready = llm_ready
-            srv._cached_llm_checked_at = time.monotonic()
+            llm_ready = srv.refresh_llm_ready_async(ttl_seconds=LLM_HEALTH_IDLE_CACHE_TTL_SECONDS)
             doc_count = _count_db_documents(srv.db_path) if db_ready else 0
             if lancedb_ready:
                 try:
@@ -1168,6 +1734,17 @@ class _LocalAPIHandler(BaseHTTPRequestHandler):
             {
                 "ok": True,
                 "topics": sorted(topics),
+            },
+        )
+
+    def _handle_get_taxonomy(self) -> None:
+        self._send_json(
+            200,
+            {
+                "domains": export_grouped_taxonomy(),
+                "ok": True,
+                "total_topics": len(UNIVERSAL_TOPIC_DEFINITIONS),
+                "version": TAXONOMY_VERSION,
             },
         )
 
@@ -1750,11 +2327,13 @@ class _LocalAPIHandler(BaseHTTPRequestHandler):
         self,
         *,
         src_rel_path: str,
-        file_sha256: str,
+        file_sha256: str | None,
         external_inbox: Path,
-    ) -> None:
+        external_source_rel_path: str | None = None,
+    ) -> str | None:
         """Safely stage-copy an SHA-256-verified file from custom external inbox_dir into vault/inbox.
 
+        Computes SHA-256 strictly at Commit/staging time when omitted during Dry-Run preview.
         Non-destructive: copies only (zero hard deletes / zero overwrites), enabling standard
         VaultJail + Lean 4 FileSafetyKernel + atomic WAL rollback enforcement.
         """
@@ -1762,187 +2341,61 @@ class _LocalAPIHandler(BaseHTTPRequestHandler):
         resolved_staged = vault.resolve_path(src_rel_path)
         norm_staged = vault.to_rel_path(resolved_staged)
         if not norm_staged.startswith("inbox/"):
-            return
+            return file_sha256
 
         with self.server._staging_lock:
-            if resolved_staged.is_file() and compute_sha256(resolved_staged) == file_sha256:
-                return
+            if resolved_staged.is_file():
+                staged_sha = compute_sha256(resolved_staged)
+                if file_sha256 is None or staged_sha == file_sha256:
+                    return staged_sha
+                return file_sha256
             if resolved_staged.exists() or resolved_staged.is_symlink():
-                return
+                return file_sha256
             if not external_inbox.is_dir():
-                return
+                return file_sha256
 
             matched_source: Path | None = None
-            target_name = resolved_staged.name.lower()
-            for candidate in _scan_external_inbox_files(external_inbox):
-                if candidate.name.lower() == target_name and compute_sha256(candidate) == file_sha256:
-                    matched_source = candidate
-                    break
+            resolved_sha: str | None = file_sha256
+
+            if external_source_rel_path and external_source_rel_path.strip():
+                ext_jail = VaultJail(external_inbox)
+                candidate = ext_jail.resolve_path(external_source_rel_path.strip())
+                if candidate.is_file():
+                    cand_sha = compute_sha256(candidate)
+                    if file_sha256 is None or cand_sha == file_sha256:
+                        matched_source = candidate
+                        resolved_sha = cand_sha
+
             if matched_source is None:
+                target_name = resolved_staged.name.lower()
+                for candidate in _scan_external_inbox_files(external_inbox):
+                    if candidate.name.lower() == target_name:
+                        cand_sha = compute_sha256(candidate)
+                        if file_sha256 is None or cand_sha == file_sha256:
+                            matched_source = candidate
+                            resolved_sha = cand_sha
+                            break
+            if matched_source is None and file_sha256 is not None:
                 for candidate in _scan_external_inbox_files(external_inbox):
                     if compute_sha256(candidate) == file_sha256:
                         matched_source = candidate
+                        resolved_sha = file_sha256
                         break
+
             if matched_source is not None:
                 resolved_staged.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(matched_source, resolved_staged)
+                return resolved_sha
+            return file_sha256
 
-    def _handle_triage_preview_external_inbox(
-        self,
-        req: TriagePreviewRequest,
-        *,
-        external_inbox: Path,
-        validated_llm_url: str | None,
-    ) -> None:
-        """Read-only Dry-Run preview for files inside a custom inbox_dir outside Vault root."""
-        vault = self.server.file_ops.vault
-        if not external_inbox.is_dir():
-            self._send_json(
-                200,
-                {
-                    "already_organized": 0,
-                    "ignored_unsupported_count": 0,
-                    "inbox_dir": str(external_inbox),
-                    "mode": "topic",
-                    "ok": True,
-                    "proposals": [],
-                    "pruned_dirs_count": 0,
-                    "rename": req.rename,
-                    "skipped_errors": [],
-                    "total_candidates": 0,
-                    "truncated": False,
-                    "warnings": [],
-                },
-            )
-            return
+    def _handle_triage_status(self) -> None:
+        self._send_json(200, self.server.get_triage_status_snapshot())
 
-        external_jail = VaultJail(external_inbox)
-        scan = _scan_external_inbox_files_with_stats(external_inbox)
-        total_candidates = len(scan.files)
-        truncated = total_candidates > req.max_files
-        ext_files = [entry.abs_path for entry in scan.files[: req.max_files]]
-        proposals: list[dict[str, Any]] = []
-        skipped_errors: list[dict[str, str]] = []
-        warnings: list[dict[str, str]] = []
-        reserved_targets: set[str] = set()
-        reserved_staged: set[str] = set()
+    def _handle_triage_cancel(self) -> None:
+        self._send_json(200, self.server.request_triage_cancel())
 
-        for file_path in ext_files:
-            try:
-                ext_rel = external_jail.to_rel_path(file_path)
-            except VaultJailViolation:
-                continue
-            parse_warnings: list[str] = []
-            try:
-                file_sha256 = compute_sha256(file_path)
-                proposal = classify_file_topic(
-                    external_jail,
-                    ext_rel,
-                    taxonomy=req.taxonomy,
-                    llm_url=validated_llm_url if req.use_llm else None,
-                    parse_warnings=parse_warnings,
-                )
-            except LoopbackOnlyError as exc:
-                self._send_error_json(400, exc.code, str(exc))
-                return
-            except (VaultJailViolation, *UNREADABLE_DOCUMENT_ERRORS) as exc:
-                reason = format_unreadable_file_reason(exc)
-                logger.warning("Skipping external inbox file '%s' during preview: %s", file_path, reason)
-                skipped_errors.append({"path": ext_rel, "reason": reason})
-                continue
-            if parse_warnings:
-                warnings.append({"path": ext_rel, "reason": parse_warnings[0]})
-
-            # Reserve a collision-free staged path inside vault/inbox/ (read-only during preview).
-            staged_name, staged_rel = _deduplicate_api_topic_target(
-                vault,
-                topic_slug="inbox",
-                filename=file_path.name,
-                source_rel_path="",
-                reserved_targets=reserved_staged,
-            )
-            desired_filename = proposal.proposed_filename if req.rename else staged_name
-            final_filename, final_target = _deduplicate_api_topic_target(
-                vault,
-                topic_slug=proposal.topic_slug,
-                filename=desired_filename,
-                source_rel_path=staged_rel,
-                reserved_targets=reserved_targets,
-            )
-
-            dst_resolved = vault.resolve_path(final_target)
-            collision = dst_resolved.exists() or dst_resolved.is_symlink()
-            verdict = self.server.file_ops.gate.evaluate(
-                {
-                    "dst_exists": collision,
-                    "dst_inside_vault": True,
-                    "human_approved": True,
-                    "op_type": "move",
-                    "rollback_logged": True,
-                    "src_exists": True,
-                    "src_inside_vault": True,
-                }
-            )
-            if collision:
-                preview = MoveDiffPreview(
-                    collision=True,
-                    diff=None,
-                    error="Destination already exists; overwrite is forbidden.",
-                    lean_verdict="BLOCK",
-                    requires_human_approval=False,
-                )
-            elif verdict.verdict != "ALLOW":
-                preview = MoveDiffPreview(
-                    collision=False,
-                    diff=None,
-                    error="; ".join(verdict.reasons) or "Mutation blocked by safety kernel.",
-                    lean_verdict="BLOCK",
-                    requires_human_approval=False,
-                )
-            else:
-                preview = MoveDiffPreview(
-                    collision=False,
-                    diff=MoveDiff(before=staged_rel, after=final_target),
-                    lean_verdict="ALLOW",
-                    requires_human_approval=True,
-                )
-
-            proposals.append(
-                {
-                    "confidence": proposal.confidence,
-                    "dst_rel_path": final_target,
-                    "external_source": True,
-                    "file_sha256": file_sha256,
-                    "inbox_dir": str(external_inbox),
-                    "op_type": "move",
-                    "preview": preview.model_dump(),
-                    "proposed_filename": final_filename,
-                    "reason": proposal.reason,
-                    "source_stage": proposal.source_stage,
-                    "src_rel_path": staged_rel,
-                    "topic_slug": proposal.topic_slug,
-                }
-            )
-
-        self._send_json(
-            200,
-            {
-                "already_organized": 0,
-                "ignored_unsupported_count": scan.ignored_unsupported_count,
-                "inbox_dir": str(external_inbox),
-                "mode": "topic",
-                "ok": True,
-                "proposals": proposals,
-                "pruned_dirs_count": scan.pruned_dirs_count,
-                "rename": req.rename,
-                "skipped_errors": skipped_errors,
-                "total_candidates": total_candidates,
-                "truncated": truncated,
-                "warnings": warnings,
-            },
-        )
-
-    def _handle_triage_preview_topic(self, req: TriagePreviewRequest) -> None:
+    def _prepare_triage_topic_plan(self, req: TriagePreviewRequest) -> _TriageTopicPlan | None:
+        """Validate Ring-1 URL/VaultJail constraints synchronously and build a read-only preview plan."""
         validated_llm_url: str | None = None
         if req.use_llm or req.llm_url is not None:
             raw_llm_url = req.llm_url if req.llm_url is not None else self.server.llm_url
@@ -1950,7 +2403,7 @@ class _LocalAPIHandler(BaseHTTPRequestHandler):
                 validated_llm_url = validate_loopback_url(raw_llm_url)
             except LoopbackOnlyError as exc:
                 self._send_error_json(400, exc.code, str(exc))
-                return
+                return None
 
         vault = self.server.file_ops.vault
         if req.src_rel_path is not None and req.source_dir is not None:
@@ -1959,202 +2412,133 @@ class _LocalAPIHandler(BaseHTTPRequestHandler):
                 "INVALID_REQUEST",
                 "Cannot combine 'src_rel_path' and 'source_dir' in the same preview request.",
             )
-            return
+            return None
 
-        # Handle explicit custom inbox_dir (inside OR outside Vault) or default external server inbox_dir.
-        if req.src_rel_path is None and (
+        wants_inbox = (
             (req.inbox_dir is not None and req.inbox_dir.strip())
+            or req.scope == "inbox"
             or (
                 req.source_dir is not None
                 and req.source_dir.strip().lower() == "inbox"
                 and self._resolve_external_inbox_dir(None) is not None
             )
-        ):
+        )
+
+        if req.src_rel_path is None and wants_inbox:
             target_inbox = (
                 Path(req.inbox_dir.strip()).expanduser().resolve(strict=False)
                 if req.inbox_dir and req.inbox_dir.strip()
                 else self.server.inbox_dir
             )
             if not target_inbox.is_relative_to(vault.vault_root):
-                self._handle_triage_preview_external_inbox(
-                    req,
-                    external_inbox=target_inbox,
+                if not target_inbox.is_dir():
+                    return _TriageTopicPlan(
+                        kind="empty",
+                        validated_llm_url=validated_llm_url,
+                        inbox_dir_label=str(target_inbox),
+                    )
+                return _TriageTopicPlan(
+                    kind="external_inbox",
                     validated_llm_url=validated_llm_url,
+                    target_dir=target_inbox,
+                    inbox_dir_label=str(target_inbox),
                 )
-                return
             if not target_inbox.is_dir():
-                self._send_json(
-                    200,
-                    {
-                        "already_organized": 0,
-                        "ignored_unsupported_count": 0,
-                        "inbox_dir": str(target_inbox),
-                        "mode": "topic",
-                        "ok": True,
-                        "proposals": [],
-                        "pruned_dirs_count": 0,
-                        "rename": req.rename,
-                        "skipped_errors": [],
-                        "total_candidates": 0,
-                        "truncated": False,
-                        "warnings": [],
-                    },
+                return _TriageTopicPlan(
+                    kind="empty",
+                    validated_llm_url=validated_llm_url,
+                    inbox_dir_label=str(target_inbox),
                 )
-                return
-            scan = _scan_api_vault_files_with_stats(vault, source_dir=target_inbox)
-            all_target_files = [entry.rel_path for entry in scan.files]
-            pruned_dirs_count = scan.pruned_dirs_count
-            ignored_unsupported_count = scan.ignored_unsupported_count
-        elif req.src_rel_path is not None:
+            return _TriageTopicPlan(
+                kind="vault_dir",
+                validated_llm_url=validated_llm_url,
+                target_dir=target_inbox,
+                inbox_dir_label=str(target_inbox),
+            )
+
+        if req.src_rel_path is not None:
             if not req.src_rel_path.strip():
                 self._send_error_json(400, "INVALID_REQUEST", "Field 'src_rel_path' must be non-empty.")
-                return
+                return None
             try:
                 resolved = vault.resolve_path(req.src_rel_path)
             except VaultJailViolation as exc:
                 self._send_error_json(403, exc.code, str(exc))
-                return
+                return None
             if not resolved.is_file():
                 self._send_error_json(404, "FILE_NOT_FOUND", f"Vault file not found: {req.src_rel_path}")
-                return
-            all_target_files = [vault.to_rel_path(resolved)]
-            pruned_dirs_count = 0
-            ignored_unsupported_count = 0
-        elif req.source_dir is not None:
+                return None
+            return _TriageTopicPlan(
+                kind="single_file",
+                validated_llm_url=validated_llm_url,
+                single_file_rel=vault.to_rel_path(resolved),
+            )
+
+        if req.source_dir is not None:
             if not req.source_dir.strip():
                 self._send_error_json(400, "INVALID_REQUEST", "Field 'source_dir' must be non-empty.")
-                return
+                return None
             try:
                 resolved_dir = vault.resolve_path(req.source_dir)
             except VaultJailViolation as exc:
                 self._send_error_json(403, exc.code, str(exc))
-                return
+                return None
             if not resolved_dir.is_dir():
                 if req.source_dir.strip().lower() == "inbox":
-                    self._send_json(
-                        200,
-                        {
-                            "already_organized": 0,
-                            "ignored_unsupported_count": 0,
-                            "mode": "topic",
-                            "ok": True,
-                            "proposals": [],
-                            "pruned_dirs_count": 0,
-                            "rename": req.rename,
-                            "skipped_errors": [],
-                            "total_candidates": 0,
-                            "truncated": False,
-                            "warnings": [],
-                        },
+                    return _TriageTopicPlan(
+                        kind="empty",
+                        validated_llm_url=validated_llm_url,
                     )
-                    return
                 self._send_error_json(404, "DIR_NOT_FOUND", f"Vault directory not found: {req.source_dir}")
-                return
-            scan = _scan_api_vault_files_with_stats(vault, source_dir=resolved_dir)
-            all_target_files = [entry.rel_path for entry in scan.files]
-            pruned_dirs_count = scan.pruned_dirs_count
-            ignored_unsupported_count = scan.ignored_unsupported_count
-        else:
-            scan = _scan_api_vault_files_with_stats(vault)
-            all_target_files = [entry.rel_path for entry in scan.files]
-            pruned_dirs_count = scan.pruned_dirs_count
-            ignored_unsupported_count = scan.ignored_unsupported_count
-
-        total_candidates = len(all_target_files)
-        truncated = total_candidates > req.max_files
-        target_files = all_target_files[: req.max_files]
-
-        proposals: list[dict[str, Any]] = []
-        skipped_errors: list[dict[str, str]] = []
-        warnings: list[dict[str, str]] = []
-        reserved_targets: set[str] = set()
-        already_organized = 0
-
-        for rel in target_files:
-            resolved = vault.resolve_path(rel)
-            parse_warnings: list[str] = []
-            try:
-                file_sha256 = compute_sha256(resolved)
-                proposal = classify_file_topic(
-                    vault,
-                    rel,
-                    taxonomy=req.taxonomy,
-                    llm_url=validated_llm_url if req.use_llm else None,
-                    parse_warnings=parse_warnings,
-                )
-            except LoopbackOnlyError as exc:
-                self._send_error_json(400, exc.code, str(exc))
-                return
-            except VaultJailViolation as exc:
-                self._send_error_json(403, exc.code, str(exc))
-                return
-            except UNREADABLE_DOCUMENT_ERRORS as exc:
-                reason = format_unreadable_file_reason(exc)
-                logger.warning("Skipping unreadable vault file '%s' during preview: %s", rel, reason)
-                skipped_errors.append({"path": rel, "reason": reason})
-                continue
-            if parse_warnings:
-                warnings.append({"path": rel, "reason": parse_warnings[0]})
-
-            desired_filename = (
-                proposal.proposed_filename
-                if req.rename
-                else PurePosixPath(proposal.source_rel_path).name
-            )
-            desired_target = f"{proposal.topic_slug}/{desired_filename}"
-            if desired_target == proposal.source_rel_path:
-                reserved_targets.add(desired_target.lower())
-                already_organized += 1
-                continue
-
-            final_filename, final_target = _deduplicate_api_topic_target(
-                vault,
-                topic_slug=proposal.topic_slug,
-                filename=desired_filename,
-                source_rel_path=proposal.source_rel_path,
-                reserved_targets=reserved_targets,
-            )
-            src_parent = PurePosixPath(proposal.source_rel_path).parent
-            dst_parent = PurePosixPath(final_target).parent
-            safe_op: SafeOpType = "rename" if src_parent == dst_parent else "move"
-
-            preview = self.server.file_ops.preview_move_diff(
-                src_rel_path=proposal.source_rel_path,
-                dst_rel_path=final_target,
-                file_sha256=file_sha256,
-                op_type=safe_op,
-            )
-            proposals.append(
-                {
-                    "confidence": proposal.confidence,
-                    "dst_rel_path": final_target,
-                    "file_sha256": file_sha256,
-                    "op_type": safe_op,
-                    "preview": preview.model_dump(),
-                    "proposed_filename": final_filename,
-                    "reason": proposal.reason,
-                    "source_stage": proposal.source_stage,
-                    "src_rel_path": proposal.source_rel_path,
-                    "topic_slug": proposal.topic_slug,
-                }
+                return None
+            return _TriageTopicPlan(
+                kind="vault_dir",
+                validated_llm_url=validated_llm_url,
+                target_dir=resolved_dir,
             )
 
-        payload: dict[str, Any] = {
-            "already_organized": already_organized,
-            "ignored_unsupported_count": ignored_unsupported_count,
-            "mode": "topic",
-            "ok": True,
-            "proposals": proposals,
-            "pruned_dirs_count": pruned_dirs_count,
-            "rename": req.rename,
-            "skipped_errors": skipped_errors,
-            "total_candidates": total_candidates,
-            "truncated": truncated,
-            "warnings": warnings,
-        }
-        if req.src_rel_path is not None and len(proposals) == 1:
-            payload["preview"] = proposals[0]["preview"]
-        self._send_json(200, payload)
+        return _TriageTopicPlan(
+            kind="vault_root",
+            validated_llm_url=validated_llm_url,
+        )
+
+    def _handle_triage_preview_topic(self, req: TriagePreviewRequest) -> None:
+        plan = self._prepare_triage_topic_plan(req)
+        if plan is None:
+            return
+
+        if req.async_mode:
+            job_id, already_running = self.server.start_triage_job_async(req, plan)
+            payload: dict[str, Any] = {
+                "job_id": job_id,
+                "ok": True,
+                "running": True,
+                "status": "running",
+            }
+            if already_running:
+                payload["already_running"] = True
+            self._send_json(202, payload)
+            return
+
+        sync_job_id = f"trg_{uuid.uuid4().hex[:12]}"
+        try:
+            result = self.server._run_triage_preview_pipeline(
+                req,
+                plan,
+                job_id=sync_job_id,
+                raise_on_error=True,
+            )
+        except LoopbackOnlyError as exc:
+            self._send_error_json(400, exc.code, str(exc))
+            return
+        except VaultJailViolation as exc:
+            self._send_error_json(403, exc.code, str(exc))
+            return
+        except FileNotFoundError as exc:
+            self._send_error_json(404, "FILE_NOT_FOUND", str(exc))
+            return
+
+        self._send_json(200, result)
 
     def _handle_triage_preview(self) -> None:
         body = self._read_json_body()
@@ -2166,7 +2550,12 @@ class _LocalAPIHandler(BaseHTTPRequestHandler):
             self._send_error_json(400, "INVALID_REQUEST", _format_validation_error(exc))
             return
 
-        if req.mode == "topic":
+        is_topic_preview = (
+            req.mode == "topic"
+            or req.scope is not None
+            or (req.inbox_dir is not None and req.dst_rel_path is None)
+        )
+        if is_topic_preview:
             self._handle_triage_preview_topic(req)
             return
 
@@ -2211,24 +2600,42 @@ class _LocalAPIHandler(BaseHTTPRequestHandler):
             )
             return
 
+        resolved_sha256: str | None = req.file_sha256
+
         # If approving a file from a custom external inbox_dir, safely stage-copy it into vault/inbox
-        # (non-destructive, SHA-256 verified) before running VaultJail + Lean 4 FileSafetyKernel.
+        # (non-destructive, SHA-256 computed/verified on Commit/staging) before VaultJail + Lean 4.
         external_inbox = self._resolve_external_inbox_dir(req.inbox_dir)
         if external_inbox is not None:
             try:
-                self._stage_external_inbox_file_for_approval(
+                resolved_sha256 = self._stage_external_inbox_file_for_approval(
                     src_rel_path=req.src_rel_path,
-                    file_sha256=req.file_sha256,
+                    file_sha256=resolved_sha256,
                     external_inbox=external_inbox,
+                    external_source_rel_path=req.external_source_rel_path,
                 )
             except VaultJailViolation as exc:
                 self._send_error_json(403, exc.code, str(exc))
                 return
 
+        if resolved_sha256 is None:
+            try:
+                src_resolved = self.server.file_ops.vault.resolve_path(req.src_rel_path)
+            except VaultJailViolation as exc:
+                self._send_error_json(403, exc.code, str(exc))
+                return
+            if not src_resolved.is_file():
+                self._send_error_json(
+                    404,
+                    "FILE_NOT_FOUND",
+                    f"Source file not found in Vault: {req.src_rel_path}",
+                )
+                return
+            resolved_sha256 = compute_sha256(src_resolved)
+
         preview = self.server.file_ops.preview_move_diff(
             src_rel_path=req.src_rel_path,
             dst_rel_path=req.dst_rel_path,
-            file_sha256=req.file_sha256,
+            file_sha256=resolved_sha256,
             op_type=req.op_type,
         )
         if preview.lean_verdict != "ALLOW" or preview.collision or preview.diff is None:
@@ -2241,7 +2648,7 @@ class _LocalAPIHandler(BaseHTTPRequestHandler):
             return
 
         token = self.server.file_ops.approval_store.issue(
-            file_sha256=req.file_sha256,
+            file_sha256=resolved_sha256,
             src_rel_path=preview.diff.before,
             dst_rel_path=preview.diff.after,
             op_type=req.op_type,
@@ -2250,6 +2657,7 @@ class _LocalAPIHandler(BaseHTTPRequestHandler):
             200,
             {
                 "approval_token": token,
+                "file_sha256": resolved_sha256,
                 "ok": True,
                 "preview": preview.model_dump(),
             },

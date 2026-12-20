@@ -89,10 +89,10 @@ export function SearchView({ apiBase }: SearchViewProps) {
     <div className="workspace-inner">
       <div className="page-header">
         <div>
-          <h1 className="page-title">Tìm kiếm</h1>
+          <h1 className="page-title">Tìm kiếm trong thư viện</h1>
           <p className="page-subtitle">
-            Tìm kiếm lai (Vector + BM25 + RRF) mặc định trên toàn bộ Vault hoặc thu hẹp theo từng
-            chủ đề trong LanceDB cục bộ.
+            Tra cứu nhanh khái niệm, đoạn trích, thuật ngữ hoặc số trang trên toàn bộ tài liệu học
+            tập ngoại tuyến của bạn (Vector + BM25 cục bộ).
           </p>
         </div>
       </div>
@@ -106,7 +106,7 @@ export function SearchView({ apiBase }: SearchViewProps) {
               className="input"
               value={query}
               onChange={(e) => setQuery(e.target.value)}
-              placeholder="Nhập khái niệm, định lý, công thức cần tìm..."
+              placeholder="Nhập từ khóa, khái niệm, định lý, tác giả hoặc nội dung cần tìm..."
               required
             />
             <button

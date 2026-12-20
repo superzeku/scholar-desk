@@ -10,6 +10,7 @@ import {
 } from "./api/tauriBridge";
 import type { HealthResponse } from "./api/types";
 import {
+  BrandLogoMark,
   FolderSyncIcon,
   MessageSquareIcon,
   SearchIcon,
@@ -31,12 +32,70 @@ import { SystemView } from "./views/SystemView";
 
 type ActiveTab = "ask" | "search" | "organize" | "system";
 
+const ACTIVE_TAB_STORAGE_KEY = "scholardesk.active_tab";
+const VALID_ACTIVE_TABS: readonly ActiveTab[] = ["ask", "search", "organize", "system"];
+
+function parseActiveTab(raw: string | null | undefined): ActiveTab | null {
+  if (!raw) {
+    return null;
+  }
+  const normalized = raw.replace(/^#\/?/, "").trim().toLowerCase();
+  return (VALID_ACTIVE_TABS as readonly string[]).includes(normalized)
+    ? (normalized as ActiveTab)
+    : null;
+}
+
+function resolveInitialActiveTab(): ActiveTab {
+  if (typeof window !== "undefined") {
+    const fromHash = parseActiveTab(window.location.hash);
+    if (fromHash) {
+      return fromHash;
+    }
+    try {
+      const fromStorage = parseActiveTab(window.localStorage.getItem(ACTIVE_TAB_STORAGE_KEY));
+      if (fromStorage) {
+        return fromStorage;
+      }
+    } catch {
+      // Ignore storage access errors in restricted contexts.
+    }
+  }
+  return "ask";
+}
+
 export function App() {
   const [settings, setSettings] = useState<LocalSettings>(() => loadLocalSettings());
   const [showOnboarding, setShowOnboarding] = useState<boolean>(() => !isOnboardingCompleted());
-  const [activeTab, setActiveTab] = useState<ActiveTab>("ask");
+  const [activeTab, setActiveTab] = useState<ActiveTab>(() => resolveInitialActiveTab());
   const [health, setHealth] = useState<HealthResponse | null>(null);
   const [vaultVersion, setVaultVersion] = useState(0);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(ACTIVE_TAB_STORAGE_KEY, activeTab);
+    } catch {
+      // Ignore storage write errors.
+    }
+    const targetHash = `#${activeTab}`;
+    if (window.location.hash !== targetHash) {
+      try {
+        window.history.replaceState(null, "", targetHash);
+      } catch {
+        window.location.hash = targetHash;
+      }
+    }
+  }, [activeTab]);
+
+  useEffect(() => {
+    const handleHashChange = () => {
+      const parsed = parseActiveTab(window.location.hash);
+      if (parsed) {
+        setActiveTab(parsed);
+      }
+    };
+    window.addEventListener("hashchange", handleHashChange);
+    return () => window.removeEventListener("hashchange", handleHashChange);
+  }, []);
 
   const handleVaultChanged = () => {
     setVaultVersion((v) => v + 1);
@@ -128,12 +187,12 @@ export function App() {
       ? "online"
       : "degraded";
   const statusLabel = !health
-    ? "Backend ngoại tuyến"
+    ? "Dịch vụ nền ngoại tuyến"
     : health.indexing
-      ? "Đang lập chỉ mục..."
+      ? "Đang cập nhật thư viện..."
       : health.status === "ok"
-        ? "Cục bộ sẵn sàng"
-        : "Cần kiểm tra Vault/DB";
+        ? "Sẵn sàng ngoại tuyến"
+        : "Cần kiểm tra thư mục";
 
   const effectiveVaultRoot = settings.vaultPath.trim() || health?.vault_root || "";
   const effectiveInboxDir =
@@ -157,10 +216,12 @@ export function App() {
           <div className="sidebar-top">
             <div className="brand">
               <div className="brand-title">
-                <span className="brand-mark">S</span>
+                <span className="brand-mark">
+                  <BrandLogoMark size={28} />
+                </span>
                 <span>ScholarDesk</span>
               </div>
-              <div className="brand-sub">100% Ngoại tuyến · Trợ lý Học tập</div>
+              <div className="brand-sub">Trợ lý học tập ngoại tuyến · Mọi ngành học</div>
             </div>
 
             <nav className="nav-list">
@@ -170,7 +231,7 @@ export function App() {
                 onClick={() => setActiveTab("ask")}
               >
                 <MessageSquareIcon size={16} />
-                <span>Hỏi đáp AI</span>
+                <span>Hỏi đáp tài liệu</span>
               </button>
               <button
                 type="button"
@@ -186,7 +247,7 @@ export function App() {
                 onClick={() => setActiveTab("organize")}
               >
                 <FolderSyncIcon size={16} />
-                <span>Sắp xếp file</span>
+                <span>Sắp xếp thư viện</span>
               </button>
               <button
                 type="button"

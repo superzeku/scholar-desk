@@ -469,6 +469,7 @@ def test_triage_preview_scans_recursively_prunes_dirs_and_respects_max_files(tmp
             f"{base_url}/triage/preview",
             method="POST",
             payload={
+                "async_mode": False,
                 "mode": "topic",
                 "inbox_dir": str(custom_inbox),
                 "max_files": 5,
@@ -481,3 +482,121 @@ def test_triage_preview_scans_recursively_prunes_dirs_and_respects_max_files(tmp
         assert body["truncated"] is True
         assert body["pruned_dirs_count"] == 3
         assert len(body["proposals"]) == 5
+
+
+def test_async_triage_preview_status_polling_and_cooperative_cancel(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Async POST /triage/preview returns 202 immediately, polls to done, defers SHA-256, and supports cancel."""
+    import scholardesk.topic_classifier as tc_mod
+
+    vault_root = tmp_path / "vault"
+    inbox_dir = vault_root / "inbox"
+    inbox_dir.mkdir(parents=True)
+
+    # Mix of fast-path obvious filenames + ambiguous filenames
+    (inbox_dir / "DeepLearning_Book.pdf").write_bytes(b"NOT_EVEN_OPENED_FAST_PATH")
+    (inbox_dir / "Statistics_101.pdf").write_bytes(b"NOT_EVEN_OPENED_FAST_PATH")
+    (inbox_dir / "Python_Notes.md").write_text("# Notes", encoding="utf-8")
+    (inbox_dir / "mystery_doc_1.txt").write_text(
+        "SELECT id FROM orders INNER JOIN users WHERE active = 1; PostgreSQL SQL.",
+        encoding="utf-8",
+    )
+    (inbox_dir / "mystery_doc_2.txt").write_text(
+        "Unclassified personal draft note with no strong domain keywords.",
+        encoding="utf-8",
+    )
+
+    db_path = init_db(tmp_path / "state" / "scholardesk.db")
+    lancedb_dir = tmp_path / "state" / "lancedb"
+
+    with _running_api(vault_root=vault_root, db_path=db_path, lancedb_dir=lancedb_dir) as (_srv, base_url):
+        # 1. Start async Dry-Run via scope="inbox", async_mode=True -> immediate HTTP 202
+        st, start_body = _http_json(
+            f"{base_url}/triage/preview",
+            method="POST",
+            payload={
+                "async_mode": True,
+                "inbox_dir": str(inbox_dir),
+                "max_files": 200,
+                "scope": "inbox",
+                "use_llm": False,
+            },
+        )
+        assert st == 202
+        assert start_body["ok"] is True
+        assert start_body["status"] == "running"
+        assert str(start_body["job_id"]).startswith("trg_")
+
+        # 2. Poll GET /triage/status until done
+        deadline = time.perf_counter() + 15.0
+        final_snap: dict[str, Any] = {}
+        while time.perf_counter() < deadline:
+            s_code, snap = _http_json(f"{base_url}/triage/status", method="GET")
+            assert s_code == 200
+            assert snap["ok"] is True
+            final_snap = snap
+            if not snap["running"] and snap["status"] != "running":
+                break
+            time.sleep(0.05)
+
+        assert final_snap["status"] == "done"
+        assert final_snap["running"] is False
+        assert final_snap["error"] is None
+        result = final_snap["result"]
+        assert isinstance(result, dict)
+        proposals = result["proposals"]
+        assert len(proposals) == 5
+        by_src = {p["src_rel_path"]: p for p in proposals}
+        assert by_src["inbox/DeepLearning_Book.pdf"]["topic_slug"] == "deep-learning"
+        assert by_src["inbox/Statistics_101.pdf"]["topic_slug"] == "statistics"
+        assert by_src["inbox/Python_Notes.md"]["topic_slug"] == "python"
+        assert by_src["inbox/mystery_doc_1.txt"]["topic_slug"] == "sql"
+        # Dry-Run defers SHA-256 computation strictly to Commit/staging
+        assert all(p["file_sha256"] == "" for p in proposals)
+
+        # 3. Verify cooperative cancellation via POST /triage/cancel
+        for i in range(25):
+            (inbox_dir / f"ambiguous_batch_{i:02d}.txt").write_text(f"Generic document {i}.", encoding="utf-8")
+
+        entered = threading.Event()
+        orig_extract = tc_mod.extract_content_snippet
+
+        def _slow_extract(*args: Any, **kwargs: Any) -> str:
+            entered.set()
+            time.sleep(0.25)
+            return orig_extract(*args, **kwargs)
+
+        monkeypatch.setattr(tc_mod, "extract_content_snippet", _slow_extract)
+
+        st2, start2 = _http_json(
+            f"{base_url}/triage/preview",
+            method="POST",
+            payload={
+                "async_mode": True,
+                "inbox_dir": str(inbox_dir),
+                "max_files": 200,
+                "scope": "inbox",
+                "use_llm": False,
+            },
+        )
+        assert st2 == 202
+        assert start2["status"] == "running"
+        assert entered.wait(timeout=5.0), "Background triage worker did not start in time"
+
+        c_code, c_body = _http_json(f"{base_url}/triage/cancel", method="POST", payload={})
+        assert c_code == 200
+        assert c_body["ok"] is True
+
+        deadline = time.perf_counter() + 10.0
+        cancelled_snap: dict[str, Any] = {}
+        while time.perf_counter() < deadline:
+            _, snap = _http_json(f"{base_url}/triage/status", method="GET")
+            cancelled_snap = snap
+            if not snap["running"]:
+                break
+            time.sleep(0.05)
+
+        assert cancelled_snap["status"] == "cancelled"
+        assert cancelled_snap["running"] is False

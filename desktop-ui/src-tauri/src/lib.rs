@@ -142,10 +142,86 @@ fn shutdown_background_services(app: &AppHandle) {
     }
 }
 
+#[cfg(target_os = "windows")]
+fn apply_indigo_light_window_chrome(window: &tauri::WebviewWindow) {
+    use std::ffi::c_void;
+
+    const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
+    const DWMWA_BORDER_COLOR: u32 = 34;
+    const DWMWA_CAPTION_COLOR: u32 = 35;
+    const DWMWA_TEXT_COLOR: u32 = 36;
+
+    // Windows COLORREF uses 0x00BBGGRR byte order:
+    // Caption: #F6F7FB -> 0x00FBF7F6 | Text: #1E2235 -> 0x0035221E | Border: #C7D2FE -> 0x00FED2C7
+    const CAPTION_COLOR_BGR: u32 = 0x00FB_F7F6;
+    const TEXT_COLOR_BGR: u32 = 0x0035_221E;
+    const BORDER_COLOR_BGR: u32 = 0x00FE_D2C7;
+    const LIGHT_MODE_FLAG: i32 = 0;
+
+    type DwmSetWindowAttributeFn = unsafe extern "system" fn(
+        hwnd: *mut c_void,
+        dw_attribute: u32,
+        pv_attribute: *const c_void,
+        cb_attribute: u32,
+    ) -> i32;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn LoadLibraryA(lp_lib_file_name: *const u8) -> *mut c_void;
+        fn GetProcAddress(h_module: *mut c_void, lp_proc_name: *const u8) -> *const c_void;
+    }
+
+    if let Ok(hwnd) = window.hwnd() {
+        let raw_hwnd = hwnd.0 as *mut c_void;
+        // Dynamically resolve DwmSetWindowAttribute from dwmapi.dll (zero extra link libs / crates)
+        // and gracefully ignore unsupported attributes on older Windows 10 builds.
+        unsafe {
+            let dwmapi = LoadLibraryA(b"dwmapi.dll\0".as_ptr());
+            if dwmapi.is_null() {
+                return;
+            }
+            let proc_ptr = GetProcAddress(dwmapi, b"DwmSetWindowAttribute\0".as_ptr());
+            if proc_ptr.is_null() {
+                return;
+            }
+            let set_attr: DwmSetWindowAttributeFn = std::mem::transmute(proc_ptr);
+            let _ = set_attr(
+                raw_hwnd,
+                DWMWA_USE_IMMERSIVE_DARK_MODE,
+                &LIGHT_MODE_FLAG as *const i32 as *const c_void,
+                std::mem::size_of::<i32>() as u32,
+            );
+            let _ = set_attr(
+                raw_hwnd,
+                DWMWA_CAPTION_COLOR,
+                &CAPTION_COLOR_BGR as *const u32 as *const c_void,
+                std::mem::size_of::<u32>() as u32,
+            );
+            let _ = set_attr(
+                raw_hwnd,
+                DWMWA_TEXT_COLOR,
+                &TEXT_COLOR_BGR as *const u32 as *const c_void,
+                std::mem::size_of::<u32>() as u32,
+            );
+            let _ = set_attr(
+                raw_hwnd,
+                DWMWA_BORDER_COLOR,
+                &BORDER_COLOR_BGR as *const u32 as *const c_void,
+                std::mem::size_of::<u32>() as u32,
+            );
+        }
+    }
+}
+
 pub fn run() {
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
+            #[cfg(target_os = "windows")]
+            if let Some(main_window) = app.get_webview_window("main") {
+                apply_indigo_light_window_chrome(&main_window);
+            }
+
             let handle = app.handle();
             let cfg = load_or_create_config(handle);
             let bundle_root = resolve_bundle_root(handle);

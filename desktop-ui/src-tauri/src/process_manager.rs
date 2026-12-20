@@ -44,6 +44,199 @@ fn apply_hidden_window(cmd: &mut Command) {
 }
 
 const NVIDIA_SMI_PROBE_TIMEOUT_SECS: u64 = 5;
+const LLAMA_DEVICE_PROBE_TIMEOUT_SECS: u64 = 3;
+
+fn score_llama_device(device_id: &str, description: &str) -> Option<u32> {
+    let id = device_id.trim();
+    if id.is_empty() || id.chars().any(char::is_whitespace) {
+        return None;
+    }
+    let id_lower = id.to_ascii_lowercase();
+    let desc_lower = description.to_ascii_lowercase();
+
+    // Ignore CPU / software rasterizer entries
+    if id_lower == "cpu"
+        || id_lower == "none"
+        || id_lower.starts_with("blas")
+        || desc_lower.contains("microsoft basic render")
+        || desc_lower.contains("llvmpipe")
+        || desc_lower.contains("lavapipe")
+        || desc_lower.contains("swiftshader")
+    {
+        return None;
+    }
+
+    let is_nvidia = desc_lower.contains("nvidia")
+        || desc_lower.contains("geforce")
+        || desc_lower.contains("rtx")
+        || desc_lower.contains("gtx")
+        || desc_lower.contains("quadro")
+        || desc_lower.contains("tesla");
+    let is_amd = desc_lower.contains("amd") || desc_lower.contains("radeon");
+    let is_amd_discrete = is_amd
+        && (desc_lower.contains(" rx ")
+            || desc_lower.contains("rx ")
+            || desc_lower.contains(" pro ")
+            || desc_lower.contains("radeon pro")
+            || desc_lower.contains(" xt")
+            || (!desc_lower.contains("integrated")
+                && !desc_lower.contains("apu")
+                && !desc_lower.ends_with("graphics")));
+    let is_intel = desc_lower.contains("intel")
+        || desc_lower.contains("uhd graphics")
+        || desc_lower.contains("iris");
+
+    // Precedence: CUDA* NVIDIA > Vulkan* NVIDIA/AMD discrete > Vulkan* Intel/integrated > other GPU
+    if id_lower.starts_with("cuda") {
+        return Some(if is_nvidia { 400 } else { 380 });
+    }
+    if id_lower.starts_with("vulkan") {
+        if is_nvidia {
+            return Some(300);
+        }
+        if is_amd_discrete {
+            return Some(280);
+        }
+        if is_amd {
+            return Some(240);
+        }
+        if is_intel {
+            return Some(100);
+        }
+        return Some(120);
+    }
+    if id_lower.starts_with("rocm") || id_lower.starts_with("hip") {
+        return Some(290);
+    }
+    if id_lower.starts_with("metal") || id_lower.starts_with("sycl") || id_lower.starts_with("opencl")
+    {
+        return Some(80);
+    }
+
+    None
+}
+
+/// Parse `llama-server --list-devices` output and select the highest-priority GPU device ID.
+///
+/// Precedence: `CUDA*` NVIDIA > `Vulkan*` NVIDIA/AMD discrete (`Vulkan1`) > `Vulkan*` Intel/integrated (`Vulkan0`) > `None`.
+pub fn select_preferred_llama_device(list_devices_output: &str) -> Option<String> {
+    let mut best: Option<(u32, String)> = None;
+
+    for raw_line in list_devices_output.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let Some((left, right)) = line.split_once(':') else {
+            continue;
+        };
+        let id = left.trim();
+        let desc = right.trim();
+        // Skip header lines such as "Available devices:"
+        if desc.is_empty() && id.eq_ignore_ascii_case("available devices") {
+            continue;
+        }
+        let Some(score) = score_llama_device(id, desc) else {
+            continue;
+        };
+        match &best {
+            Some((best_score, _)) if score <= *best_score => {}
+            _ => best = Some((score, id.to_string())),
+        }
+    }
+
+    best.map(|(_, id)| id)
+}
+
+/// Probe `<llama-server> --list-devices` once with a hard 3s timeout and hidden console window.
+pub fn probe_preferred_llama_device(llama_exe: &Path) -> Option<String> {
+    let mut cmd = Command::new(llama_exe);
+    cmd.arg("--list-devices")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if let Some(parent) = llama_exe.parent() {
+        cmd.current_dir(parent);
+    }
+    apply_hidden_window(&mut cmd);
+
+    let mut child = cmd.spawn().ok()?;
+    let deadline = Instant::now() + Duration::from_secs(LLAMA_DEVICE_PROBE_TIMEOUT_SECS);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_status)) => {
+                let output = child.wait_with_output().ok()?;
+                let mut combined = String::from_utf8_lossy(&output.stdout).into_owned();
+                if !output.stderr.is_empty() {
+                    combined.push('\n');
+                    combined.push_str(&String::from_utf8_lossy(&output.stderr));
+                }
+                return select_preferred_llama_device(&combined);
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                thread::sleep(Duration::from_millis(40));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+}
+
+/// Build CLI arguments for `llama-server`, pinning `-dev <id>` when a GPU device is detected.
+pub fn build_llama_server_args(
+    config: &AppConfig,
+    gpu_detected: bool,
+    preferred_device: Option<&str>,
+) -> Vec<String> {
+    let mut args = vec![
+        "-m".to_string(),
+        config.model_path.clone(),
+        "--host".to_string(),
+        "127.0.0.1".to_string(),
+        "--port".to_string(),
+        config.llm_port.to_string(),
+    ];
+
+    if gpu_detected {
+        if let Some(dev) = preferred_device.map(str::trim).filter(|s| !s.is_empty()) {
+            args.push("-dev".to_string());
+            args.push(dev.to_string());
+        }
+        args.extend([
+            "-ngl".to_string(),
+            "99".to_string(),
+            "-np".to_string(),
+            "1".to_string(),
+            "-c".to_string(),
+            "8192".to_string(),
+            "-fa".to_string(),
+            "on".to_string(),
+            "-ctk".to_string(),
+            "q8_0".to_string(),
+            "-ctv".to_string(),
+            "q8_0".to_string(),
+        ]);
+    } else {
+        args.extend([
+            "-ngl".to_string(),
+            "0".to_string(),
+            "-np".to_string(),
+            "1".to_string(),
+            "-c".to_string(),
+            "4096".to_string(),
+        ]);
+    }
+
+    args
+}
 
 fn probe_nvidia_smi_binary(exe: &str) -> Option<GpuInfo> {
     let mut cmd = Command::new(exe);
@@ -209,6 +402,8 @@ pub struct ProcessManager {
     bundle_root: Option<PathBuf>,
     default_models_dir: PathBuf,
     gpu: GpuInfo,
+    preferred_llama_device: Option<String>,
+    device_probed: bool,
     config: AppConfig,
     backend_child: Option<Child>,
     llama_child: Option<Child>,
@@ -225,6 +420,8 @@ impl ProcessManager {
             bundle_root,
             default_models_dir,
             gpu,
+            preferred_llama_device: None,
+            device_probed: false,
             config,
             backend_child: None,
             llama_child: None,
@@ -324,24 +521,18 @@ impl ProcessManager {
         let model_path = PathBuf::from(&self.config.model_path);
         if !self.config.model_path.is_empty() && model_path.is_file() {
             if let Some(llama_exe) = find_llama_server(self.bin_dir().as_deref()) {
-                let mut cmd = Command::new(&llama_exe);
-                cmd.args([
-                    "-m",
-                    &self.config.model_path,
-                    "--host",
-                    "127.0.0.1",
-                    "--port",
-                    &self.config.llm_port.to_string(),
-                ]);
-
-                if self.gpu.detected {
-                    cmd.args([
-                        "-ngl", "99", "-np", "1", "-c", "8192", "-fa", "on", "-ctk", "q8_0",
-                        "-ctv", "q8_0",
-                    ]);
-                } else {
-                    cmd.args(["-ngl", "0", "-np", "1", "-c", "4096"]);
+                if !self.device_probed {
+                    self.preferred_llama_device = probe_preferred_llama_device(&llama_exe);
+                    self.device_probed = true;
                 }
+                let use_gpu = self.gpu.detected || self.preferred_llama_device.is_some();
+                let llama_args = build_llama_server_args(
+                    &self.config,
+                    use_gpu,
+                    self.preferred_llama_device.as_deref(),
+                );
+                let mut cmd = Command::new(&llama_exe);
+                cmd.args(&llama_args);
 
                 cmd.stdin(Stdio::null())
                     .stdout(Stdio::null())
@@ -382,5 +573,87 @@ impl ProcessManager {
 impl Drop for ProcessManager {
     fn drop(&mut self) {
         self.stop_all();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn select_preferred_llama_device_prefers_cuda_over_vulkan_discrete_over_intel() {
+        let output = "\
+Available devices:
+  Vulkan0: Intel(R) Iris(R) Xe Graphics (8042 MiB, 7384 MiB free)
+  Vulkan1: NVIDIA GeForce RTX 5060 Laptop GPU (7810 MiB, 7042 MiB free)
+  CUDA0: NVIDIA GeForce RTX 5060 Laptop GPU (8188 MiB, 7200 MiB free)
+";
+        assert_eq!(
+            select_preferred_llama_device(output),
+            Some("CUDA0".to_string())
+        );
+    }
+
+    #[test]
+    fn select_preferred_llama_device_prefers_vulkan_nvidia_over_intel_igpu() {
+        let output = "\
+Available devices:
+  Vulkan0: Intel(R) UHD Graphics (8042 MiB, 7384 MiB free)
+  Vulkan1: NVIDIA GeForce RTX 5060 Laptop GPU (7810 MiB, 7042 MiB free)
+";
+        assert_eq!(
+            select_preferred_llama_device(output),
+            Some("Vulkan1".to_string())
+        );
+    }
+
+    #[test]
+    fn select_preferred_llama_device_prefers_vulkan_amd_discrete_over_intel_igpu() {
+        let output = "\
+Available devices:
+  Vulkan0: Intel(R) UHD Graphics (4096 MiB, 3500 MiB free)
+  Vulkan1: AMD Radeon RX 7700S (8192 MiB, 7800 MiB free)
+";
+        assert_eq!(
+            select_preferred_llama_device(output),
+            Some("Vulkan1".to_string())
+        );
+    }
+
+    #[test]
+    fn select_preferred_llama_device_falls_back_to_intel_vulkan_when_only_gpu() {
+        let output = "\
+Available devices:
+  Vulkan0: Intel(R) UHD Graphics (8042 MiB, 7384 MiB free)
+";
+        assert_eq!(
+            select_preferred_llama_device(output),
+            Some("Vulkan0".to_string())
+        );
+    }
+
+    #[test]
+    fn select_preferred_llama_device_returns_none_when_empty_or_no_gpu() {
+        assert_eq!(select_preferred_llama_device(""), None);
+        assert_eq!(select_preferred_llama_device("Available devices:\n"), None);
+        assert_eq!(
+            select_preferred_llama_device("Available devices:\n  CPU: Intel Core i7\n"),
+            None
+        );
+    }
+
+    #[test]
+    fn build_llama_server_args_includes_dev_flag_when_gpu_and_device_present() {
+        let cfg = AppConfig::default_for_dir(Path::new(r"D:\StudyVault"));
+        let args = build_llama_server_args(&cfg, true, Some("Vulkan1"));
+        assert!(args.windows(2).any(|w| w == ["-dev", "Vulkan1"]));
+        assert!(args.windows(2).any(|w| w == ["-ngl", "99"]));
+        assert!(args.windows(2).any(|w| w == ["-fa", "on"]));
+        assert!(args.windows(2).any(|w| w == ["-ctk", "q8_0"]));
+        assert!(args.windows(2).any(|w| w == ["-ctv", "q8_0"]));
+
+        let cpu_args = build_llama_server_args(&cfg, false, None);
+        assert!(!cpu_args.iter().any(|a| a == "-dev"));
+        assert!(cpu_args.windows(2).any(|w| w == ["-ngl", "0"]));
     }
 }

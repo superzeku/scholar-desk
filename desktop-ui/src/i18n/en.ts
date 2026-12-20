@@ -48,6 +48,7 @@ export const en = {
     emptyState:
       "No questions in this session yet. Ask across All Documents or reopen a saved session from Sessions.",
     scopeMeta: "Scope",
+    interpretedAsLabel: "Interpreted as:",
     modeHybridShort: "Hybrid",
     modeStrictShort: "Vault Only",
     runningBg: "Running in background",

@@ -403,6 +403,12 @@ export function AskView() {
             turn.subjectLabel === "Tất cả tài liệu" || turn.subjectLabel.toLowerCase() === "all"
               ? t.ask.allDocuments
               : turn.subjectLabel;
+          const rawQuestionTitle = turn.response?.raw_question?.trim() || turn.question;
+          const normalizedQuestion = turn.response?.normalized_question?.trim() || "";
+          const showInterpretedCaption =
+            Boolean(turn.response?.query_rewritten) &&
+            normalizedQuestion.length > 0 &&
+            normalizedQuestion.toLowerCase() !== rawQuestionTitle.trim().toLowerCase();
 
           const renderRetrievalTraceBody = () =>
             turn.response?.agent_trace ? (
@@ -486,7 +492,12 @@ export function AskView() {
               {/* Compact Question Header */}
               <div className="ask-turn-header">
                 <div style={{ flex: "1 1 360px", minWidth: 0 }}>
-                  <div className="turn-question-title">{turn.question}</div>
+                  <div className="turn-question-title">{rawQuestionTitle}</div>
+                  {showInterpretedCaption && (
+                    <div className="turn-interpreted-caption">
+                      {t.ask.interpretedAsLabel} <span>{normalizedQuestion}</span>
+                    </div>
+                  )}
                   <div className="card-muted ask-turn-meta">
                     {t.ask.scopeMeta}: <code className="mono">{displaySubject}</code>
                     {" · "}

@@ -53,6 +53,8 @@ DEEP_FETCH_MIN_READABLE_CHARS = 120
 DEEP_FETCH_MAX_REDIRECTS = 3
 DEEP_FETCH_CACHE_TTL_SECONDS = 15 * 60.0  # 15 minutes
 DEEP_FETCH_CACHE_MAX_ENTRIES = 128
+LEGACY_FALLBACK_BUDGET_SECONDS = 3.0
+LEGACY_FALLBACK_PER_CALL_TIMEOUT_SECONDS = 2.5
 
 _ALLOWED_PAGE_CONTENT_TYPES: frozenset[str] = frozenset(
     {
@@ -214,8 +216,6 @@ _QUERY_STOPWORDS: frozenset[str] = frozenset(
         "theo",
         "hay",
         "nêu",
-        "so",
-        "sánh",
         "phân",
         "tích",
         "tóm",
@@ -258,8 +258,48 @@ _QUERY_STOPWORDS: frozenset[str] = frozenset(
         "those",
         "and",
         "or",
+    }
+)
+
+# Aspect / comparative intent tokens & bigrams preserved inside the outbound keyword budget
+# so topic tokens NEVER crowd out "điểm yếu", "nhược điểm", "hạn chế", "disadvantages", etc.
+_INTENT_SINGLE_TOKENS: frozenset[str] = frozenset(
+    {
+        "disadvantages",
+        "disadvantage",
+        "limitations",
+        "limitation",
+        "weaknesses",
+        "weakness",
+        "drawbacks",
+        "drawback",
+        "advantages",
+        "advantage",
+        "comparison",
+        "compare",
+        "pros",
+        "cons",
         "vs",
         "versus",
+        "nhược",
+        "ưu",
+    }
+)
+_INTENT_BIGRAMS: frozenset[tuple[str, str]] = frozenset(
+    {
+        ("điểm", "yếu"),
+        ("nhược", "điểm"),
+        ("hạn", "chế"),
+        ("ưu", "điểm"),
+        ("so", "sánh"),
+        ("khác", "nhau"),
+        ("độ", "phức"),
+        ("diem", "yeu"),
+        ("nhuoc", "diem"),
+        ("han", "che"),
+        ("uu", "diem"),
+        ("so", "sanh"),
+        ("khac", "nhau"),
     }
 )
 
@@ -744,7 +784,7 @@ def sanitize_outbound_query(
     cleaned = _LOCAL_META_RE.sub(" ", cleaned)
 
     tokens = _TOKEN_RE.findall(cleaned)
-    keywords: list[str] = []
+    filtered_tokens: list[str] = []
     seen: set[str] = set()
 
     for tok in tokens:
@@ -760,21 +800,64 @@ def sanitize_outbound_query(
         if key in _QUERY_STOPWORDS or key in seen:
             continue
         seen.add(key)
-        keywords.append(tok)
-        if len(keywords) >= MAX_OUTBOUND_KEYWORDS:
-            break
+        filtered_tokens.append(tok)
 
-    # Assemble within MAX_OUTBOUND_QUERY_CHARS at clean word boundaries.
+    # Identify aspect/comparative intent tokens (single words or bigrams like "điểm yếu", "hạn chế", "so sánh")
+    intent_indices: set[int] = set()
+    lowered = [tok.casefold() for tok in filtered_tokens]
+    for idx, key in enumerate(lowered):
+        if key in _INTENT_SINGLE_TOKENS:
+            intent_indices.add(idx)
+        if idx + 1 < len(lowered) and (key, lowered[idx + 1]) in _INTENT_BIGRAMS:
+            intent_indices.add(idx)
+            intent_indices.add(idx + 1)
+
+    # Budget <= MAX_OUTBOUND_KEYWORDS while guaranteeing intent words are NEVER truncated off the tail.
+    if len(filtered_tokens) <= MAX_OUTBOUND_KEYWORDS:
+        keywords = list(filtered_tokens)
+    else:
+        ordered_intent_idx = sorted(intent_indices)[: MAX_OUTBOUND_KEYWORDS - 1]
+        reserved_set = set(ordered_intent_idx)
+        topic_budget = max(1, MAX_OUTBOUND_KEYWORDS - len(reserved_set))
+        chosen_idx: set[int] = set(reserved_set)
+        topic_added = 0
+        for idx in range(len(filtered_tokens)):
+            if idx in reserved_set:
+                continue
+            if topic_added < topic_budget:
+                chosen_idx.add(idx)
+                topic_added += 1
+        keywords = [filtered_tokens[idx] for idx in sorted(chosen_idx)]
+
+    # Assemble within MAX_OUTBOUND_QUERY_CHARS at clean word boundaries, reserving space for intent tokens.
+    kw_lower_set = {filtered_tokens[idx].casefold() for idx in intent_indices}
+    intent_kws = [kw for kw in keywords if kw.casefold() in kw_lower_set]
+    intent_chars_needed = sum(len(kw) for kw in intent_kws) + max(0, len(intent_kws) - 1)
     selected: list[str] = []
     total_len = 0
+    remaining_intent_chars = intent_chars_needed
+    remaining_intent_count = len(intent_kws)
+
     for kw in keywords:
+        is_intent = kw.casefold() in kw_lower_set
         added_len = len(kw) + (1 if selected else 0)
-        if total_len + added_len > MAX_OUTBOUND_QUERY_CHARS:
-            if not selected:
+        if is_intent:
+            if total_len + added_len <= MAX_OUTBOUND_QUERY_CHARS:
+                selected.append(kw)
+                total_len += added_len
+            elif not selected:
                 selected.append(kw[:MAX_OUTBOUND_QUERY_CHARS])
-            break
-        selected.append(kw)
-        total_len += added_len
+                total_len = len(selected[0])
+            remaining_intent_count = max(0, remaining_intent_count - 1)
+            remaining_intent_chars = max(0, remaining_intent_chars - len(kw) - (1 if remaining_intent_count > 0 else 0))
+        else:
+            reserve = (remaining_intent_chars + 1) if remaining_intent_count > 0 else 0
+            if total_len + added_len + reserve <= MAX_OUTBOUND_QUERY_CHARS:
+                selected.append(kw)
+                total_len += added_len
+            elif not selected and remaining_intent_count == 0:
+                selected.append(kw[:MAX_OUTBOUND_QUERY_CHARS])
+                total_len = len(selected[0])
 
     result = " ".join(selected).strip()
     if len(result) < 2:
@@ -1266,35 +1349,82 @@ class WebFetchClient:
             return ["vi.wikipedia.org", "en.wikipedia.org", "export.arxiv.org", "lite.duckduckgo.com"]
         return ["en.wikipedia.org", "export.arxiv.org", "lite.duckduckgo.com"]
 
-    def _run_legacy_allowlisted_search(self, clean_query: str, *, limit: int = 5) -> list[WebSource]:
-        sources: list[WebSource] = []
-        offline_errors: list[str] = []
+    def _run_legacy_allowlisted_search(
+        self,
+        clean_query: str,
+        *,
+        limit: int = 5,
+        budget_seconds: float = LEGACY_FALLBACK_BUDGET_SECONDS,
+    ) -> list[WebSource]:
+        """Run allowlisted fallback APIs concurrently under a hard wall-clock budget (<= 3.0s)."""
+        t_start = time.perf_counter()
+        bounded_budget = max(0.5, min(float(budget_seconds), LEGACY_FALLBACK_BUDGET_SECONDS))
+        per_call_timeout = min(LEGACY_FALLBACK_PER_CALL_TIMEOUT_SECONDS, bounded_budget)
+
+        def _bounded_get(url: str, _timeout: float, max_bytes: int) -> bytes:
+            return self._get_fn(url, min(_timeout, per_call_timeout), max_bytes)
 
         prefer_vi = bool(_VIETNAMESE_DIACRITIC_RE.search(clean_query))
         wiki_langs = ("vi", "en") if prefer_vi else ("en",)
 
-        for lang in wiki_langs:
-            try:
-                sources.extend(_fetch_wikipedia_sources(clean_query, lang=lang, get_fn=self._get_fn, limit=2))
-            except WebOfflineError as exc:
-                offline_errors.append(str(exc))
-            except WebFetchError:
-                pass
+        tasks: list[Callable[[], list[WebSource]]] = [
+            (lambda lg=lang: _fetch_wikipedia_sources(clean_query, lang=lg, get_fn=_bounded_get, limit=2))
+            for lang in wiki_langs
+        ]
+        tasks.append(lambda: _fetch_arxiv_sources(clean_query, get_fn=_bounded_get, limit=2))
 
+        sources_by_idx: dict[int, list[WebSource]] = {}
+        offline_errors: list[str] = []
+
+        executor = concurrent.futures.ThreadPoolExecutor(
+            max_workers=len(tasks),
+            thread_name_prefix="sdesk-legacy-web",
+        )
         try:
-            sources.extend(_fetch_arxiv_sources(clean_query, get_fn=self._get_fn, limit=2))
-        except WebOfflineError as exc:
-            offline_errors.append(str(exc))
-        except WebFetchError:
-            pass
+            future_map = {executor.submit(fn): idx for idx, fn in enumerate(tasks)}
+            done, not_done = concurrent.futures.wait(
+                future_map.keys(),
+                timeout=bounded_budget,
+                return_when=concurrent.futures.ALL_COMPLETED,
+            )
+            for fut in not_done:
+                fut.cancel()
+            for fut in done:
+                idx = future_map[fut]
+                try:
+                    sources_by_idx[idx] = fut.result(timeout=0.05)
+                except WebOfflineError as exc:
+                    offline_errors.append(str(exc))
+                except WebFetchError:
+                    pass
+                except Exception:
+                    pass
+        finally:
+            executor.shutdown(wait=False, cancel_futures=True)
 
-        if len(sources) < 2:
+        sources: list[WebSource] = []
+        for idx in range(len(tasks)):
+            sources.extend(sources_by_idx.get(idx, []))
+
+        remaining = bounded_budget - (time.perf_counter() - t_start)
+        if len(sources) < 2 and remaining > 0.35:
+            ddg_exec = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix="sdesk-ddg-lite")
+            ddg_fut = ddg_exec.submit(
+                _fetch_duckduckgo_lite_sources,
+                clean_query,
+                get_fn=_bounded_get,
+                limit=2,
+            )
             try:
-                sources.extend(_fetch_duckduckgo_lite_sources(clean_query, get_fn=self._get_fn, limit=2))
+                sources.extend(ddg_fut.result(timeout=remaining))
             except WebOfflineError as exc:
                 offline_errors.append(str(exc))
-            except WebFetchError:
+            except (WebFetchError, concurrent.futures.TimeoutError, TimeoutError):
+                ddg_fut.cancel()
+            except Exception:
                 pass
+            finally:
+                ddg_exec.shutdown(wait=False, cancel_futures=True)
 
         if not sources and offline_errors:
             raise WebOfflineError(offline_errors[0])
@@ -1310,10 +1440,18 @@ class WebFetchClient:
                 break
         return deduped
 
-    def _execute_search(self, clean_query: str, *, max_results: int = DEFAULT_DDGS_MAX_RESULTS) -> list[WebSource]:
+    def _execute_search_with_timings(
+        self,
+        clean_query: str,
+        *,
+        max_results: int = DEFAULT_DDGS_MAX_RESULTS,
+    ) -> tuple[list[WebSource], dict[str, int]]:
+        t_search0 = time.perf_counter()
         # Legacy test path: explicit `get_fn` injected without `ddgs_search_fn`
         if self._explicit_get_fn is not None and self._ddgs_search_fn is None:
-            return self._run_legacy_allowlisted_search(clean_query, limit=max_results)
+            sources = self._run_legacy_allowlisted_search(clean_query, limit=max_results)
+            search_ms = max(0, int(round((time.perf_counter() - t_search0) * 1000.0)))
+            return sources, {"search_ms": search_ms, "deep_fetch_ms": 0, "deep_fetched_count": 0}
 
         search_fn = self._ddgs_search_fn if self._ddgs_search_fn is not None else _default_ddgs_search
         try:
@@ -1326,24 +1464,61 @@ class WebFetchClient:
             raise WebOfflineError(f"Tìm kiếm Web thất bại ({type(exc).__name__}: {exc}).") from exc
 
         sources = _normalize_ddgs_results(raw_results, limit=max_results)
-        # If live ddgs was reachable but returned 0 hits, fall back to official Wikipedia/arXiv REST APIs.
+        # If live ddgs was reachable but returned 0 hits, fall back concurrently to official Wikipedia/arXiv REST APIs.
         if not sources and self._ddgs_search_fn is None:
             try:
-                sources = self._run_legacy_allowlisted_search(clean_query, limit=max_results)
+                sources = self._run_legacy_allowlisted_search(
+                    clean_query,
+                    limit=max_results,
+                    budget_seconds=LEGACY_FALLBACK_BUDGET_SECONDS,
+                )
             except WebFetchError:
                 pass
-        # Stage 2: Deep-fetch clean page bodies concurrently when enabled on live search or with injected fetcher.
+        search_ms = max(0, int(round((time.perf_counter() - t_search0) * 1000.0)))
+
+        # Stage 2: Deep-fetch clean page bodies concurrently under hard wall budget (<= 3.5s)
+        deep_fetch_ms = 0
+        deep_count = 0
         should_deep_fetch = (
             self.deep_fetch
             and bool(sources)
             and (self._page_fetch_fn is not None or self._ddgs_search_fn is None)
         )
         if should_deep_fetch:
-            sources, _deep_count = fetch_clean_pages(
+            t_deep0 = time.perf_counter()
+            sources, deep_count = fetch_clean_pages(
                 sources,
                 fetch_fn=self._page_fetch_fn,
             )
+            deep_fetch_ms = max(0, int(round((time.perf_counter() - t_deep0) * 1000.0)))
+
+        return sources, {
+            "search_ms": search_ms,
+            "deep_fetch_ms": deep_fetch_ms,
+            "deep_fetched_count": deep_count,
+        }
+
+    def _execute_search(self, clean_query: str, *, max_results: int = DEFAULT_DDGS_MAX_RESULTS) -> list[WebSource]:
+        sources, _timings = self._execute_search_with_timings(clean_query, max_results=max_results)
         return sources
+
+    def search_auto_with_timings(
+        self,
+        *,
+        question: str,
+        missing_aspects: Sequence[str] = (),
+        session_id: str | None = None,
+        max_results: int = DEFAULT_DDGS_MAX_RESULTS,
+        precomputed_query: str | None = None,
+    ) -> tuple[list[WebSource], str, dict[str, int]]:
+        """Automatic Web-First search returning `(sources, clean_query, stage_timings)`."""
+        if not self.enabled:
+            raise WebFetchDisabledError()
+        raw_outbound = precomputed_query if (precomputed_query and precomputed_query.strip()) else question
+        clean_query = sanitize_outbound_query(raw_outbound, missing_aspects)
+        self.quota.consume(session_id)
+        sources, timings = self._execute_search_with_timings(clean_query, max_results=max_results)
+        return sources, clean_query, timings
 
     def search_auto(
         self,
@@ -1354,12 +1529,32 @@ class WebFetchClient:
         max_results: int = DEFAULT_DDGS_MAX_RESULTS,
     ) -> tuple[list[WebSource], str]:
         """Automatic Web-First search for Zone 3 (sanitized, unlimited, <= 4s bounded timeout)."""
+        sources, clean_query, _timings = self.search_auto_with_timings(
+            question=question,
+            missing_aspects=missing_aspects,
+            session_id=session_id,
+            max_results=max_results,
+        )
+        return sources, clean_query
+
+    def fetch_with_timings(
+        self,
+        *,
+        sanitized_query: str,
+        confirmed: bool,
+        session_id: str | None = None,
+        max_results: int = DEFAULT_DDGS_MAX_RESULTS,
+    ) -> tuple[list[WebSource], int | None, str, dict[str, int]]:
+        """Execute confirmed outbound-sanitized web search returning per-stage timings."""
         if not self.enabled:
             raise WebFetchDisabledError()
-        clean_query = sanitize_outbound_query(question, missing_aspects)
-        self.quota.consume(session_id)
-        sources = self._execute_search(clean_query, max_results=max_results)
-        return sources, clean_query
+        if confirmed is not True:
+            raise WebConfirmationRequiredError()
+
+        clean_query = sanitize_outbound_query(sanitized_query)
+        remaining_after = self.quota.consume(session_id)
+        sources, timings = self._execute_search_with_timings(clean_query, max_results=max_results)
+        return sources, remaining_after, clean_query, timings
 
     def fetch(
         self,
@@ -1370,12 +1565,10 @@ class WebFetchClient:
         max_results: int = DEFAULT_DDGS_MAX_RESULTS,
     ) -> tuple[list[WebSource], int | None, str]:
         """Execute outbound-sanitized web search after explicit confirmation (unlimited quota)."""
-        if not self.enabled:
-            raise WebFetchDisabledError()
-        if confirmed is not True:
-            raise WebConfirmationRequiredError()
-
-        clean_query = sanitize_outbound_query(sanitized_query)
-        remaining_after = self.quota.consume(session_id)
-        sources = self._execute_search(clean_query, max_results=max_results)
+        sources, remaining_after, clean_query, _timings = self.fetch_with_timings(
+            sanitized_query=sanitized_query,
+            confirmed=confirmed,
+            session_id=session_id,
+            max_results=max_results,
+        )
         return sources, remaining_after, clean_query

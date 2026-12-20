@@ -841,6 +841,17 @@ input[type="radio"]:disabled {
   margin-bottom: 4px;
 }
 
+.turn-interpreted-caption {
+  font-size: 12.5px;
+  line-height: 1.4;
+  color: var(--text-muted);
+  margin: -1px 0 5px;
+}
+
+.turn-interpreted-caption span {
+  color: var(--text-secondary);
+}
+
 .ask-turn-meta {
   font-size: 13px;
 }

@@ -322,6 +322,11 @@ export interface AskResponse {
   zone3_fallback_reason?: string | null;
   cache_hit?: boolean;
   elapsed_ms?: number;
+  raw_question?: string | null;
+  normalized_question?: string | null;
+  query_rewritten?: boolean;
+  normalize_ms?: number;
+  stage_timings?: Record<string, number> | null;
 }
 
 /* ---------- Dual-Mode Local & One-Way Web Supplements ---------- */
@@ -385,6 +390,9 @@ export interface WebSupplementResponse {
   remaining_quota: number | null;
   warning: string;
   elapsed_ms: number;
+  search_ms?: number | null;
+  deep_fetch_ms?: number | null;
+  llm_ms?: number | null;
 }
 
 /* ---------- GET /documents/page ---------- */

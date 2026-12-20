@@ -320,6 +320,11 @@ class QAResponse(StrictSchema):
     zone3_fallback_reason: str | None = None
     cache_hit: bool = False
     elapsed_ms: int = Field(default=0, ge=0)
+    raw_question: str | None = None
+    normalized_question: str | None = None
+    query_rewritten: bool = False
+    normalize_ms: int = Field(default=0, ge=0)
+    stage_timings: dict[str, int] | None = None
 
 
 class LocalSupplementRequest(StrictSchema):
@@ -395,6 +400,9 @@ class WebSupplementResponse(StrictSchema):
     remaining_quota: int | None = Field(default=None, ge=0)
     warning: str = Field(min_length=1)
     elapsed_ms: int = Field(ge=0)
+    search_ms: int | None = Field(default=None, ge=0)
+    deep_fetch_ms: int | None = Field(default=None, ge=0)
+    llm_ms: int | None = Field(default=None, ge=0)
 
 
 class SaveInboxNoteRequest(StrictSchema):

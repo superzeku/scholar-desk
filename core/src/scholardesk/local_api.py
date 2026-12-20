@@ -69,6 +69,7 @@ from scholardesk.qa_engine import (
     is_high_confidence_grounded,
     summarize_web_sources_locally,
 )
+from scholardesk.query_normalizer import normalize_query
 from scholardesk.rag_schemas import (
     MAX_HISTORY_TURNS,
     ConversationTurn,
@@ -1588,9 +1589,20 @@ class LocalAPIServer(ThreadingHTTPServer):
         if on_stage is not None:
             on_stage("retrieving")
 
+        # 1. 2-Layer Smart Input Preprocessor (0ms fast-path for clear queries; conditional <=2.5s Qwen rewrite)
+        norm_result = normalize_query(
+            req.question,
+            llm_url=target_llm_url,
+            enable_llm=True,
+        )
+        effective_question = norm_result.normalized_question or req.question
+        outbound_web_query = norm_result.web_search_query or effective_question
+        normalize_ms = norm_result.normalize_ms
+        _check_cancel()
+
         # Speculative parallel ddgs search in Hybrid mode when Vault evidence is missing/weak.
         spec_executor: concurrent.futures.ThreadPoolExecutor | None = None
-        spec_web_future: concurrent.futures.Future[tuple[list[Any], str]] | None = None
+        spec_web_future: concurrent.futures.Future[tuple[list[Any], str, dict[str, int]]] | None = None
         spec_web_started_at: float = 0.0
 
         def _on_retrieval_complete(hits: list[RetrievalHit], retrieval_ok: bool, _top_score: float) -> None:
@@ -1609,8 +1621,9 @@ class LocalAPIServer(ThreadingHTTPServer):
                     thread_name_prefix="sdesk-spec-web",
                 )
                 spec_web_future = spec_executor.submit(
-                    self.web_fetcher.search_auto,
-                    question=req.question,
+                    self.web_fetcher.search_auto_with_timings,
+                    question=effective_question,
+                    precomputed_query=outbound_web_query,
                     session_id=target_session_id,
                 )
 
@@ -1626,9 +1639,15 @@ class LocalAPIServer(ThreadingHTTPServer):
             top_k=req.top_k,
         )
 
+        vault_ms = 0
+        search_ms = 0
+        deep_fetch_ms = 0
+        llm_ms = 0
+
         try:
+            t_vault0 = time.perf_counter()
             qa_result = qa_engine.ask(
-                req.question,
+                effective_question,
                 subject=cleaned_subject,
                 top_k=req.top_k,
                 history=history,
@@ -1636,6 +1655,7 @@ class LocalAPIServer(ThreadingHTTPServer):
                 mode=req.mode,
                 on_retrieval_complete=_on_retrieval_complete,
             )
+            vault_ms = max(0, int(round((time.perf_counter() - t_vault0) * 1000.0)))
             _check_cancel()
 
             high_conf_grounded = is_high_confidence_grounded(
@@ -1661,15 +1681,17 @@ class LocalAPIServer(ThreadingHTTPServer):
                 # Step 1 (Online Priority): Automatic ddgs Web-First search
                 if self.web_fetcher.enabled:
                     t_web = spec_web_started_at if spec_web_started_at > 0 else time.perf_counter()
+                    web_timings: dict[str, int] = {"search_ms": 0, "deep_fetch_ms": 0, "deep_fetched_count": 0}
                     try:
                         if spec_web_future is not None:
-                            sources, clean_query = spec_web_future.result(
-                                timeout=self.web_fetcher.timeout_seconds + 1.0
+                            sources, clean_query, web_timings = spec_web_future.result(
+                                timeout=max(self.web_fetcher.timeout_seconds + 4.5, 8.5)
                             )
                         else:
-                            sources, clean_query = self.web_fetcher.search_auto(
-                                question=req.question,
+                            sources, clean_query, web_timings = self.web_fetcher.search_auto_with_timings(
+                                question=effective_question,
                                 missing_aspects=qa_result.missing_aspects,
+                                precomputed_query=outbound_web_query,
                                 session_id=target_session_id,
                             )
                     except (WebOfflineError, WebFetchError, concurrent.futures.TimeoutError, TimeoutError) as exc:
@@ -1686,14 +1708,18 @@ class LocalAPIServer(ThreadingHTTPServer):
                             "tự động chuyển sang AI Local (Qwen · Offline)."
                         )
 
+                    search_ms = int(web_timings.get("search_ms", 0))
+                    deep_fetch_ms = int(web_timings.get("deep_fetch_ms", 0))
                     _check_cancel()
                     if sources:
+                        t_llm0 = time.perf_counter()
                         summary = summarize_web_sources_locally(
-                            question=req.question,
+                            question=effective_question,
                             missing_aspects=qa_result.missing_aspects,
                             sources=sources,
                             llm_url=target_llm_url,
                         )
+                        llm_ms = max(0, int(round((time.perf_counter() - t_llm0) * 1000.0)))
                         web_elapsed_ms = max(0, int(round((time.perf_counter() - t_web) * 1000.0)))
                         remaining_quota = self.web_fetcher.quota.remaining(target_session_id)
                         deep_count = sum(1 for src in sources if src.deep_fetched)
@@ -1706,6 +1732,9 @@ class LocalAPIServer(ThreadingHTTPServer):
                             remaining_quota=remaining_quota,
                             warning=WEB_EXTERNAL_WARNING_VI,
                             elapsed_ms=web_elapsed_ms,
+                            search_ms=search_ms,
+                            deep_fetch_ms=deep_fetch_ms,
+                            llm_ms=llm_ms,
                         )
                         zone3_source = "web"
                     elif fallback_reason is None:
@@ -1722,8 +1751,9 @@ class LocalAPIServer(ThreadingHTTPServer):
                 if web_supplement is None:
                     _check_cancel()
                     try:
+                        t_llm0 = time.perf_counter()
                         local_supplement = generate_local_unverified_supplement(
-                            question=req.question,
+                            question=effective_question,
                             missing_aspects=qa_result.missing_aspects,
                             grounded_summary=(
                                 qa_result.answer.answer_markdown
@@ -1732,6 +1762,7 @@ class LocalAPIServer(ThreadingHTTPServer):
                             ),
                             llm_url=target_llm_url,
                         )
+                        llm_ms = max(0, int(round((time.perf_counter() - t_llm0) * 1000.0)))
                         zone3_source = "local_offline_fallback"
                         zone3_fallback_reason = fallback_reason
                     except LlamaRuntimeError as exc:
@@ -1763,6 +1794,14 @@ class LocalAPIServer(ThreadingHTTPServer):
             )
 
         elapsed_ms = max(0, int(round((time.perf_counter() - t0) * 1000.0)))
+        stage_timings = {
+            "normalize_ms": normalize_ms,
+            "vault_ms": vault_ms,
+            "search_ms": search_ms,
+            "deep_fetch_ms": deep_fetch_ms,
+            "llm_ms": llm_ms,
+            "total_ms": elapsed_ms,
+        }
         response_model = QAResponse(
             answer=qa_result.answer,
             retrieved_count=len(qa_result.retrieved_hits),
@@ -1780,6 +1819,11 @@ class LocalAPIServer(ThreadingHTTPServer):
             zone3_fallback_reason=zone3_fallback_reason,
             cache_hit=False,
             elapsed_ms=elapsed_ms,
+            raw_question=req.question,
+            normalized_question=effective_question,
+            query_rewritten=norm_result.query_rewritten,
+            normalize_ms=normalize_ms,
+            stage_timings=stage_timings,
         )
         payload = response_model.model_dump()
 
@@ -2887,7 +2931,7 @@ class _LocalAPIHandler(BaseHTTPRequestHandler):
 
         t0 = time.perf_counter()
         try:
-            sources, remaining_quota, clean_query = self.server.web_fetcher.fetch(
+            sources, remaining_quota, clean_query, web_timings = self.server.web_fetcher.fetch_with_timings(
                 sanitized_query=req.sanitized_query,
                 confirmed=req.confirmed,
                 session_id=req.session_id,
@@ -2896,12 +2940,14 @@ class _LocalAPIHandler(BaseHTTPRequestHandler):
             self._send_error_json(exc.status_code, exc.code, str(exc))
             return
 
+        t_llm0 = time.perf_counter()
         summary = summarize_web_sources_locally(
             question=req.question,
             missing_aspects=req.missing_aspects,
             sources=sources,
             llm_url=target_llm_url,
         )
+        llm_ms = max(0, int(round((time.perf_counter() - t_llm0) * 1000.0)))
         elapsed_ms = max(0, int(round((time.perf_counter() - t0) * 1000.0)))
         deep_count = sum(1 for src in sources if src.deep_fetched)
         response_model = WebSupplementResponse(
@@ -2913,6 +2959,9 @@ class _LocalAPIHandler(BaseHTTPRequestHandler):
             remaining_quota=remaining_quota,
             warning=WEB_EXTERNAL_WARNING_VI,
             elapsed_ms=elapsed_ms,
+            search_ms=int(web_timings.get("search_ms", 0)),
+            deep_fetch_ms=int(web_timings.get("deep_fetch_ms", 0)),
+            llm_ms=llm_ms,
         )
         self._send_json(200, response_model.model_dump())
 

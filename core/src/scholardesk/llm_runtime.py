@@ -370,6 +370,7 @@ class LlamaServerClient:
                 {"content": system_prompt, "role": "system"},
                 {"content": user_prompt, "role": "user"},
             ],
+            "repeat_penalty": 1.1,
             "seed": seed,
             "temperature": temperature,
         }

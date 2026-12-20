@@ -51,6 +51,7 @@ export const vi: Translations = {
     emptyState:
       "Chưa có câu hỏi nào trong phiên này. Bạn có thể hỏi ngay trên Tất cả tài liệu hoặc mở lại phiên cũ trong Lịch sử phiên.",
     scopeMeta: "Phạm vi",
+    interpretedAsLabel: "Hiểu theo ngữ cảnh:",
     modeHybridShort: "Mở rộng",
     modeStrictShort: "Chỉ Vault",
     runningBg: "Đang chạy nền",

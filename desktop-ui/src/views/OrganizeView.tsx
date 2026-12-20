@@ -41,6 +41,7 @@ import {
   StopCircleIcon,
   UploadCloudIcon,
 } from "../components/Icons";
+import { useI18n } from "../i18n/I18nContext";
 import type { LocalSettings } from "../utils/storage";
 
 interface OrganizeViewProps {
@@ -100,6 +101,7 @@ export function OrganizeView({
   onUpdateSettings,
   onVaultChanged,
 }: OrganizeViewProps) {
+  const { locale, t } = useI18n();
   const tauriMode = isTauriRuntime();
   const effectiveVaultRoot = settings.vaultPath.trim() || healthVaultRoot.trim();
   const defaultInboxDir = useMemo(
@@ -855,12 +857,8 @@ export function OrganizeView({
     <div className="workspace-inner">
       <div className="page-header">
         <div>
-          <h1 className="page-title">Sắp xếp thư viện & Cập nhật chỉ mục</h1>
-          <p className="page-subtitle">
-            Thêm tài liệu vào Inbox, xem trước kế hoạch phân loại gọn gàng vào{" "}
-            <code className="mono">vault/organized/&lt;chủ-đề&gt;/</code> theo ~200 chuyên ngành đại
-            học, áp dụng sắp xếp an toàn (kiểm chứng Lean 4) và cập nhật thư viện cho Hỏi đáp AI.
-          </p>
+          <h1 className="page-title">{t.organize.pageTitle}</h1>
+          <p className="page-subtitle">{t.organize.pageSubtitle}</p>
         </div>
 
         <button
@@ -870,27 +868,25 @@ export function OrganizeView({
           onClick={() => void handleUndoLatest()}
           title={
             latestCommittedOp
-              ? `Hoàn tác: ${latestCommittedOp.dst_rel_path} → ${latestCommittedOp.src_rel_path}`
-              : "Chưa có thao tác COMMITTED nào để hoàn tác"
+              ? `${t.organize.undoLatest}: ${latestCommittedOp.dst_rel_path} → ${latestCommittedOp.src_rel_path}`
+              : t.organize.undoLatest
           }
         >
-          {undoing ? "Đang hoàn tác..." : "Hoàn tác gần nhất"}
+          {undoing ? t.organize.undoing : t.organize.undoLatest}
         </button>
       </div>
 
       {/* Vault Indexing Control Card (Non-blocking background job + live progress & cancel) */}
-      <section className="card field-stack" aria-label="Lập chỉ mục Vault">
+      <section className="card field-stack" aria-label={t.organize.indexCardTitle}>
         <div className="row-between" style={{ flexWrap: "wrap", gap: 10 }}>
           <div>
-            <div className="card-title">Cập nhật thư viện tài liệu</div>
+            <div className="card-title">{t.organize.indexCardTitle}</div>
             <div className="card-muted mono">
               {indexStatus && indexStatus.status !== "idle"
-                ? `Tổng ${indexStatus.total_chunks} đoạn · Chủ đề: ${
-                    indexStatus.subjects.join(", ") || "chưa có"
-                  }`
+                ? `${indexStatus.total_chunks} chunks · ${indexStatus.subjects.join(", ") || "—"}`
                 : healthDocumentCount !== null || healthChunkCount !== null
-                  ? `Hiện có ${healthDocumentCount ?? 0} tài liệu · ${healthChunkCount ?? 0} đoạn đã sẵn sàng (SQLite + LanceDB)`
-                  : "Nhấn Cập nhật thư viện để đồng bộ tài liệu mới cho Hỏi đáp & Tìm kiếm."}
+                  ? `${healthDocumentCount ?? 0} ${t.organize.indexCardReady} ${healthChunkCount ?? 0} ${t.organize.indexCardChunksReady}`
+                  : t.organize.indexCardEmpty}
             </div>
           </div>
 
@@ -903,7 +899,7 @@ export function OrganizeView({
                 onClick={() => void handleCancelIndex()}
               >
                 <StopCircleIcon size={14} />
-                {cancellingIndex ? "Đang dừng..." : "Dừng lập chỉ mục"}
+                {cancellingIndex ? t.organize.stopping : t.organize.stopIndex}
               </button>
             ) : (
               <>
@@ -914,16 +910,15 @@ export function OrganizeView({
                   onClick={() => void runVaultIndex(false)}
                 >
                   <RefreshIcon size={14} />
-                  Cập nhật thư viện
+                  {t.organize.updateIndex}
                 </button>
                 <button
                   type="button"
                   className="btn btn-sm"
                   disabled={executing}
                   onClick={() => void runVaultIndex(true)}
-                  title="Đọc và lập chỉ mục lại toàn bộ tài liệu trong thư viện"
                 >
-                  Quét lại toàn bộ (Force)
+                  {t.organize.forceReindex}
                 </button>
               </>
             )}
@@ -1011,13 +1006,13 @@ export function OrganizeView({
       </section>
 
       {/* Native Tauri v2 Inbox Dropzone & File/Folder Pickers */}
-      <section className="card field-stack" aria-label="Nhập tệp vào Inbox">
+      <section className="card field-stack" aria-label={t.organize.inboxTitle}>
         <div className="row-between">
           <div>
-            <div className="card-title">Nhập tài liệu vào Inbox</div>
+            <div className="card-title">{t.organize.inboxTitle}</div>
             <div className="card-muted mono" style={{ wordBreak: "break-all" }}>
-              Inbox: {effectiveInboxDir || "(chưa cấu hình Vault)"}
-              {isCustomInbox ? " · Tùy chỉnh" : " · Mặc định"}
+              Inbox: {effectiveInboxDir || "—"}
+              {isCustomInbox ? ` · ${t.organize.customTag}` : ` · ${t.organize.defaultTag}`}
             </div>
           </div>
 
@@ -1029,7 +1024,7 @@ export function OrganizeView({
                 onClick={handleResetInboxDir}
                 disabled={ingesting}
               >
-                Dùng mặc định
+                {t.organize.useDefault}
               </button>
             )}
             <button
@@ -1037,14 +1032,9 @@ export function OrganizeView({
               className="btn btn-sm"
               onClick={() => void handleChangeInboxDir()}
               disabled={!tauriMode || ingesting}
-              title={
-                tauriMode
-                  ? "Chọn thư mục Inbox tùy chỉnh (lưu trong AppConfig)"
-                  : "Chỉ khả dụng trong ứng dụng desktop Tauri"
-              }
             >
               <FolderOpenIcon size={14} />
-              Đổi thư mục Inbox...
+              {t.organize.changeInbox}
             </button>
           </div>
         </div>
@@ -1060,15 +1050,12 @@ export function OrganizeView({
           </div>
           <div className="dropzone-title">
             {ingesting
-              ? "Đang sao chép an toàn & kiểm tra trùng lặp SHA-256..."
+              ? t.organize.dropzoneBusy
               : isDragging
-                ? "Thả tệp hoặc thư mục vào đây để sao chép vào Inbox"
-                : "Kéo-thả tệp hoặc thư mục học tập vào đây"}
+                ? t.organize.dropzoneActive
+                : t.organize.dropzoneIdle}
           </div>
-          <div className="dropzone-sub">
-            Hỗ trợ PDF, Word, PowerPoint, Excel, Markdown, TXT, Notebook, mã nguồn · Tự bỏ qua tệp
-            tạm & trùng SHA-256 · Giữ nguyên tệp gốc
-          </div>
+          <div className="dropzone-sub">{t.organize.dropzoneSub}</div>
 
           <div className="row-gap" style={{ justifyContent: "center", marginTop: 6 }}>
             <button
@@ -1078,7 +1065,7 @@ export function OrganizeView({
               disabled={!tauriMode || ingesting}
             >
               <FilePlusIcon size={14} />
-              Chọn tệp...
+              {t.organize.pickFiles}
             </button>
             <button
               type="button"
@@ -1087,7 +1074,7 @@ export function OrganizeView({
               disabled={!tauriMode || ingesting}
             >
               <FolderPlusIcon size={14} />
-              Chọn thư mục...
+              {t.organize.pickFolders}
             </button>
           </div>
         </div>
@@ -1172,14 +1159,14 @@ export function OrganizeView({
 
       <div className="card field-stack">
         <div className="row-between" style={{ flexWrap: "wrap", gap: 8 }}>
-          <div className="mode-segmented" role="group" aria-label="Nguồn quét sắp xếp">
+          <div className="mode-segmented" role="group" aria-label={t.organize.scanInboxTab}>
             <button
               type="button"
               className={`mode-segment ${scanInboxMode ? "active" : ""}`}
               onClick={() => setScanInboxMode(true)}
               disabled={loadingPreview}
             >
-              Quét thư mục Inbox hiện tại
+              {t.organize.scanInboxTab}
             </button>
             <button
               type="button"
@@ -1187,7 +1174,7 @@ export function OrganizeView({
               onClick={() => setScanInboxMode(false)}
               disabled={loadingPreview}
             >
-              Quét thư mục con trong Vault
+              {t.organize.scanVaultTab}
             </button>
           </div>
 
@@ -1199,7 +1186,7 @@ export function OrganizeView({
               onClick={() => void handleCancelPreview()}
             >
               <StopCircleIcon size={15} />
-              {cancellingPreview ? "Đang dừng quét..." : "Dừng quét"}
+              {cancellingPreview ? t.organize.stoppingScanBtn : t.organize.stopScanBtn}
             </button>
           ) : (
             <button
@@ -1209,7 +1196,7 @@ export function OrganizeView({
               disabled={executing}
             >
               <RefreshIcon size={15} />
-              Xem trước kế hoạch sắp xếp
+              {t.organize.previewBtn}
             </button>
           )}
         </div>
@@ -1273,15 +1260,13 @@ export function OrganizeView({
 
         {!scanInboxMode && (
           <div className="field">
-            <label htmlFor="org-src-dir">
-              Thư mục con trong Vault cần quét (để trống = toàn Vault)
-            </label>
+            <label htmlFor="org-src-dir">{t.organize.subfolderLabel}</label>
             <input
               id="org-src-dir"
               className="input mono"
               value={sourceDir}
               onChange={(e) => setSourceDir(e.target.value)}
-              placeholder="Ví dụ: inbox"
+              placeholder="inbox"
               disabled={loadingPreview}
             />
           </div>
@@ -1295,7 +1280,7 @@ export function OrganizeView({
               onChange={(e) => setRenameFiles(e.target.checked)}
               disabled={loadingPreview}
             />
-            Đề xuất chuẩn hóa & đặt lại tên thông minh theo tiêu đề tài liệu (rename)
+            {t.organize.optRename}
           </label>
           <label className="checkbox-label">
             <input
@@ -1304,7 +1289,7 @@ export function OrganizeView({
               onChange={(e) => setUseLlm(e.target.checked)}
               disabled={loadingPreview}
             />
-            Dùng LLM cục bộ tinh chỉnh chủ đề (chậm hơn, cần llama-server)
+            {t.organize.optUseLlm}
           </label>
           <label className="checkbox-label">
             <input
@@ -1313,7 +1298,7 @@ export function OrganizeView({
               onChange={(e) => setAutoIndexAfterCommit(e.target.checked)}
               disabled={loadingPreview || executing}
             />
-            Tự động lập chỉ mục Vault sau khi sắp xếp (Commit)
+            {t.organize.optAutoIndex}
           </label>
         </div>
       </div>
@@ -1366,17 +1351,11 @@ export function OrganizeView({
       )}
 
       {!hasLoadedPreview && !loadingPreview && !previewError && (
-        <div className="empty-state">
-          Kéo-thả tài liệu vào Inbox ở trên hoặc nhấn{" "}
-          <strong>"Xem trước kế hoạch sắp xếp"</strong> để phân loại tự động theo chuyên ngành mà
-          chưa di chuyển bất kỳ tệp nào (kiểm chứng an toàn qua Lean 4).
-        </div>
+        <div className="empty-state">{t.organize.emptyBeforeScan}</div>
       )}
 
       {hasLoadedPreview && proposals.length === 0 && !loadingPreview && !previewError && (
-        <div className="empty-state">
-          Không có tệp nào cần di chuyển. Tất cả tệp trong phạm vi quét đều đã được sắp xếp.
-        </div>
+        <div className="empty-state">{t.organize.emptyNoMoves}</div>
       )}
 
       {proposals.length > 0 && (
@@ -1384,12 +1363,12 @@ export function OrganizeView({
           <table className="data-table">
             <thead>
               <tr>
-                <th>Trước (Nguồn)</th>
-                <th>Sau (Đích đề xuất)</th>
-                <th>Chủ đề</th>
-                <th>Độ tin cậy</th>
+                <th>{t.organize.colBefore}</th>
+                <th>{t.organize.colAfter}</th>
+                <th>{t.organize.colTopic}</th>
+                <th>{t.organize.colConfidence}</th>
                 <th>Lean 4</th>
-                <th>Hành động</th>
+                <th>{t.organize.colAction}</th>
               </tr>
             </thead>
             <tbody>
@@ -1438,7 +1417,9 @@ export function OrganizeView({
                               : item.topic_slug
                           }
                         >
-                          {item.topic_label_vi ?? item.topic_slug}
+                          {locale === "en"
+                            ? (item.topic_label_en ?? item.topic_slug)
+                            : (item.topic_label_vi ?? item.topic_slug)}
                         </span>
                         <span className="mono topic-slug-sub">{item.topic_slug}</span>
                       </div>
@@ -1454,7 +1435,7 @@ export function OrganizeView({
                         disabled={!allowed || executing}
                         onClick={() => openConfirmModal([item])}
                       >
-                        Áp dụng sắp xếp
+                        {t.organize.applyOne}
                       </button>
                     </td>
                   </tr>

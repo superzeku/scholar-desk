@@ -9,6 +9,8 @@ Binding contracts:
 
 from __future__ import annotations
 
+import concurrent.futures
+import hashlib
 import json
 import logging
 import re
@@ -21,6 +23,8 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+from collections import OrderedDict
+from collections.abc import Callable
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path, PurePosixPath
@@ -29,12 +33,18 @@ from typing import Any, Literal
 from pydantic import Field, ValidationError, field_validator
 
 from scholardesk.agentic_rag import bound_conversation_history
-from scholardesk.db import connect_ro
+from scholardesk.db import (
+    connect_ro,
+    get_qa_response_cache_entry,
+    get_vault_documents_fingerprint,
+    put_qa_response_cache_entry,
+)
 from scholardesk.eval_runner import list_eval_runs
 from scholardesk.file_ops import FileOpsEngine
 from scholardesk.ingestion import (
     UNREADABLE_DOCUMENT_ERRORS,
     VaultIngestor,
+    extract_single_page,
     format_unreadable_file_reason,
 )
 from scholardesk.llm_runtime import (
@@ -51,6 +61,7 @@ from scholardesk.llm_runtime import (
 )
 from scholardesk.qa_engine import (
     DEFAULT_TOP_K,
+    HIGH_CONFIDENCE_GROUNDED_THRESHOLD,
     WEB_EXTERNAL_WARNING_VI,
     GroundedQAEngine,
     GroundingGate,
@@ -62,6 +73,7 @@ from scholardesk.rag_schemas import (
     MAX_HISTORY_TURNS,
     ConversationTurn,
     LocalSupplementRequest,
+    LocalSupplementResponse,
     QAMode,
     QAResponse,
     RetrievalHit,
@@ -118,6 +130,7 @@ from scholardesk.web_fetch import (
     MAX_WEB_FETCHES_PER_SESSION,
     WebFetchClient,
     WebFetchError,
+    WebOfflineError,
 )
 
 logger = logging.getLogger(__name__)
@@ -152,7 +165,7 @@ class SearchRequest(StrictSchema):
 
 
 class AskRequest(StrictSchema):
-    """Strict JSON request schema for `POST /ask`."""
+    """Strict JSON request schema for `POST /ask` and `POST /ask/jobs`."""
 
     question: str = Field(min_length=1)
     subject: str | None = None
@@ -165,6 +178,13 @@ class AskRequest(StrictSchema):
     agentic: bool = True
     mode: QAMode = "strict"
     history: list[ConversationTurn] = Field(default_factory=list, max_length=MAX_HISTORY_TURNS)
+    async_mode: bool = False
+    auto_supplement: bool = True
+    use_cache: bool = True
+
+
+class _AskJobCancelled(RuntimeError):
+    """Internal cooperative cancellation signal for async Q&A jobs."""
 
 
 class IndexRequest(StrictSchema):
@@ -521,7 +541,7 @@ class LocalAPIServer(ThreadingHTTPServer):
         self.file_ops = file_ops
         self.min_threshold_x1000 = min_threshold_x1000
         self.kernel_path = kernel_path
-        self.web_fetcher = web_fetcher if web_fetcher is not None else WebFetchClient(enabled=False)
+        self.web_fetcher = web_fetcher if web_fetcher is not None else WebFetchClient(enabled=True)
         self._index_lock = threading.Lock()
         self._index_state_lock = threading.Lock()
         self._index_cancel_event = threading.Event()
@@ -533,6 +553,14 @@ class LocalAPIServer(ThreadingHTTPServer):
         self._triage_thread: threading.Thread | None = None
         self._triage_job: dict[str, Any] = self._make_idle_triage_state()
         self._staging_lock = threading.Lock()
+        self._vault_index_epoch: int = 0
+        self._qa_cache_lock = threading.Lock()
+        self._qa_cache: OrderedDict[tuple[str, str], dict[str, Any]] = OrderedDict()
+        self._qa_cache_max_entries: int = 256
+        self._ask_jobs_lock = threading.Lock()
+        self._ask_jobs: OrderedDict[str, dict[str, Any]] = OrderedDict()
+        self._ask_cancel_events: dict[str, threading.Event] = {}
+        self._ask_jobs_max_entries: int = 64
         self._cached_doc_count: int = 0
         self._cached_chunk_count: int = 0
         self._cached_llm_ready: bool = False
@@ -795,6 +823,8 @@ class LocalAPIServer(ThreadingHTTPServer):
             total_chunks = self.retriever.count_chunks()
             self._cached_chunk_count = total_chunks
             self._cached_doc_count = _count_db_documents(self.db_path)
+            if indexed_count > 0 or reindexed_count > 0 or chunks_written > 0 or req.force:
+                self.bump_vault_index_epoch()
 
             elapsed_ms = max(0, int(round((time.perf_counter() - t0) * 1000.0)))
             final_status = "cancelled" if cancelled else "done"
@@ -1350,6 +1380,542 @@ class LocalAPIServer(ThreadingHTTPServer):
         thread.start()
         return job_id, False
 
+    def bump_vault_index_epoch(self) -> None:
+        """Increment Vault index epoch and evict in-memory Q&A cache entries."""
+        with self._qa_cache_lock:
+            self._vault_index_epoch += 1
+            self._qa_cache.clear()
+
+    def current_vault_epoch(self) -> str:
+        """Compute a fast Vault-versioned epoch string that changes on any Vault index update."""
+        with self._qa_cache_lock:
+            epoch_num = self._vault_index_epoch
+        idx_ver = self.retriever.current_index_version()
+        doc_fp = get_vault_documents_fingerprint(self.db_path)
+        return f"e{epoch_num}|{idx_ver}|{doc_fp}"
+
+    def build_qa_cache_key(
+        self,
+        *,
+        question: str,
+        subject: str,
+        mode: QAMode,
+        top_k: int,
+        agentic: bool,
+        auto_supplement: bool,
+        min_threshold_x1000: int,
+        history: list[tuple[str, str]] | None,
+    ) -> str:
+        """Compute deterministic SHA-256 cache key for normalized Q&A query parameters."""
+        normalized_q = " ".join(question.strip().casefold().split())
+        payload = {
+            "agentic": bool(agentic),
+            "auto_supplement": bool(auto_supplement),
+            "history": [[role, content] for role, content in (history or [])],
+            "min_threshold_x1000": int(min_threshold_x1000),
+            "mode": mode,
+            "q": normalized_q,
+            "subject": subject,
+            "top_k": int(top_k),
+            "web_enabled": bool(self.web_fetcher.enabled),
+        }
+        canonical = json.dumps(payload, sort_keys=True, ensure_ascii=False).encode("utf-8")
+        return hashlib.sha256(canonical).hexdigest()
+
+    def lookup_qa_cache(self, cache_key: str, *, vault_epoch: str) -> dict[str, Any] | None:
+        """Look up a Vault-versioned cached Q&A response (RAM LRU first, then SQLite `connect_ro`)."""
+        mem_key = (vault_epoch, cache_key)
+        with self._qa_cache_lock:
+            cached = self._qa_cache.get(mem_key)
+            if cached is not None:
+                self._qa_cache.move_to_end(mem_key)
+                return json.loads(json.dumps(cached, ensure_ascii=False))
+
+        raw_json = get_qa_response_cache_entry(self.db_path, cache_key, vault_epoch=vault_epoch)
+        if raw_json is None:
+            return None
+        try:
+            parsed = json.loads(raw_json)
+            if not isinstance(parsed, dict):
+                return None
+        except json.JSONDecodeError:
+            return None
+
+        with self._qa_cache_lock:
+            self._qa_cache[mem_key] = parsed
+            self._qa_cache.move_to_end(mem_key)
+            while len(self._qa_cache) > self._qa_cache_max_entries:
+                self._qa_cache.popitem(last=False)
+        return json.loads(json.dumps(parsed, ensure_ascii=False))
+
+    def store_qa_cache(self, cache_key: str, *, vault_epoch: str, payload: dict[str, Any]) -> None:
+        """Store a completed Q&A response in RAM LRU and SQLite `qa_response_cache`."""
+        mem_key = (vault_epoch, cache_key)
+        snapshot = json.loads(json.dumps(payload, ensure_ascii=False))
+        with self._qa_cache_lock:
+            self._qa_cache[mem_key] = snapshot
+            self._qa_cache.move_to_end(mem_key)
+            while len(self._qa_cache) > self._qa_cache_max_entries:
+                self._qa_cache.popitem(last=False)
+        try:
+            encoded = json.dumps(snapshot, sort_keys=True, ensure_ascii=False)
+            put_qa_response_cache_entry(
+                self.db_path,
+                cache_key,
+                vault_epoch=vault_epoch,
+                response_json=encoded,
+            )
+        except Exception:
+            pass
+
+    def is_ask_active(self) -> bool:
+        with self._ask_jobs_lock:
+            return any(bool(job.get("running")) for job in self._ask_jobs.values())
+
+    def get_ask_job_snapshot(self, job_id: str) -> dict[str, Any] | None:
+        with self._ask_jobs_lock:
+            job = self._ask_jobs.get(job_id)
+            if job is None:
+                return None
+            snap = dict(job)
+            started_at = snap.pop("started_at", None)
+            if bool(snap.get("running")) and isinstance(started_at, (int, float)):
+                snap["elapsed_ms"] = max(0, int(round((time.perf_counter() - float(started_at)) * 1000.0)))
+            snap["ok"] = True
+            return snap
+
+    def _update_ask_job(self, job_id: str, updates: dict[str, Any]) -> None:
+        with self._ask_jobs_lock:
+            job = self._ask_jobs.get(job_id)
+            if job is not None:
+                job.update(updates)
+
+    def request_ask_cancel(self, job_id: str) -> dict[str, Any] | None:
+        with self._ask_jobs_lock:
+            job = self._ask_jobs.get(job_id)
+            if job is None:
+                return None
+            ev = self._ask_cancel_events.get(job_id)
+            if ev is not None:
+                ev.set()
+            running = bool(job.get("running"))
+            if running:
+                job["status"] = "cancelled"
+                job["stage"] = "cancelled"
+                job["running"] = False
+            status = str(job.get("status", "cancelled"))
+        return {
+            "cancelling": running,
+            "job_id": job_id,
+            "ok": True,
+            "status": status,
+        }
+
+    def execute_ask_pipeline(
+        self,
+        *,
+        req: AskRequest,
+        cleaned_subject: str,
+        target_llm_url: str,
+        persist_session: bool,
+        target_session_id: str | None,
+        history: list[tuple[str, str]] | None,
+        cancel_event: threading.Event | None = None,
+        on_stage: Callable[[str], None] | None = None,
+    ) -> dict[str, Any]:
+        """Run Vault-versioned cached Q&A + Lean 4 Zone 1 + automatic Web-First/Local Zone 3."""
+        t0 = time.perf_counter()
+        threshold_x1000 = (
+            req.min_threshold_x1000
+            if req.min_threshold_x1000 is not None
+            else self.min_threshold_x1000
+        )
+
+        def _check_cancel() -> None:
+            if cancel_event is not None and cancel_event.is_set():
+                raise _AskJobCancelled("Q&A job cancelled by user.")
+
+        # 0. Vault-versioned Q&A cache lookup (< 5 ms RAM / < 15 ms SQLite) for standalone queries
+        should_cache = bool(req.use_cache) and not bool(history)
+        vault_epoch = self.current_vault_epoch()
+        cache_key = self.build_qa_cache_key(
+            question=req.question,
+            subject=cleaned_subject,
+            mode=req.mode,
+            top_k=req.top_k,
+            agentic=req.agentic,
+            auto_supplement=req.auto_supplement,
+            min_threshold_x1000=threshold_x1000,
+            history=history,
+        )
+        cached_payload = (
+            self.lookup_qa_cache(cache_key, vault_epoch=vault_epoch) if should_cache else None
+        )
+        if cached_payload is not None:
+            _check_cancel()
+            resolved_session_id = target_session_id
+            if persist_session and self.db_path.is_file():
+                store = StudySessionStore(self.db_path)
+                if resolved_session_id is None:
+                    created = store.create_session(
+                        subject=cleaned_subject,
+                        title=req.question.strip()[:80] or f"{cleaned_subject} Study Session",
+                    )
+                    resolved_session_id = created.session_id
+                try:
+                    cached_model = QAResponse.model_validate(cached_payload)
+                    from scholardesk.qa_engine import QAResult
+
+                    store.record_qa_turn(
+                        resolved_session_id,
+                        question=req.question,
+                        qa_result=QAResult(
+                            answer=cached_model.answer,
+                            trace=cached_model.trace,
+                            mode=cached_model.mode,
+                            missing_aspects=cached_model.missing_aspects,
+                        ),
+                    )
+                except Exception:
+                    pass
+            cached_payload["session_id"] = resolved_session_id
+            cached_payload["cache_hit"] = True
+            cached_payload["elapsed_ms"] = max(0, int(round((time.perf_counter() - t0) * 1000.0)))
+            cached_payload["remaining_web_quota"] = self.web_fetcher.quota.remaining(resolved_session_id)
+            return cached_payload
+
+        _check_cancel()
+        if on_stage is not None:
+            on_stage("retrieving")
+
+        # Speculative parallel ddgs search in Hybrid mode when Vault evidence is missing/weak.
+        spec_executor: concurrent.futures.ThreadPoolExecutor | None = None
+        spec_web_future: concurrent.futures.Future[tuple[list[Any], str]] | None = None
+        spec_web_started_at: float = 0.0
+
+        def _on_retrieval_complete(hits: list[RetrievalHit], retrieval_ok: bool, _top_score: float) -> None:
+            nonlocal spec_executor, spec_web_future, spec_web_started_at
+            if on_stage is not None and retrieval_ok:
+                on_stage("synthesizing")
+            if not (req.mode == "hybrid" and req.auto_supplement and self.web_fetcher.enabled):
+                return
+            best_score = max(
+                (h.rerank_score if h.rerank_score is not None else h.rrf_score) for h in hits
+            ) if hits else 0.0
+            if (not retrieval_ok) or (best_score < HIGH_CONFIDENCE_GROUNDED_THRESHOLD):
+                spec_web_started_at = time.perf_counter()
+                spec_executor = concurrent.futures.ThreadPoolExecutor(
+                    max_workers=1,
+                    thread_name_prefix="sdesk-spec-web",
+                )
+                spec_web_future = spec_executor.submit(
+                    self.web_fetcher.search_auto,
+                    question=req.question,
+                    session_id=target_session_id,
+                )
+
+        lean_verifier = LeanGroundingVerifier(
+            kernel_path=self.kernel_path,
+            min_threshold_x1000=threshold_x1000,
+        )
+        gate = GroundingGate(external_verifier=lean_verifier)
+        qa_engine = GroundedQAEngine(
+            retriever=self.reranking_retriever,
+            llm_url=target_llm_url,
+            gate=gate,
+            top_k=req.top_k,
+        )
+
+        try:
+            qa_result = qa_engine.ask(
+                req.question,
+                subject=cleaned_subject,
+                top_k=req.top_k,
+                history=history,
+                agentic=req.agentic,
+                mode=req.mode,
+                on_retrieval_complete=_on_retrieval_complete,
+            )
+            _check_cancel()
+
+            high_conf_grounded = is_high_confidence_grounded(
+                qa_result.answer,
+                qa_result.missing_aspects,
+            )
+            needs_zone3 = req.mode == "hybrid" and not high_conf_grounded
+            remaining_quota = self.web_fetcher.quota.remaining(target_session_id)
+            can_use_web = needs_zone3 and self.web_fetcher.enabled and (
+                remaining_quota is None or remaining_quota > 0
+            )
+
+            web_supplement: WebSupplementResponse | None = None
+            local_supplement: LocalSupplementResponse | None = None
+            zone3_source: Literal["none", "web", "local_offline_fallback"] = "none"
+            zone3_fallback_reason: str | None = None
+
+            if needs_zone3 and req.auto_supplement:
+                if on_stage is not None:
+                    on_stage("supplementing")
+                fallback_reason: str | None = None
+
+                # Step 1 (Online Priority): Automatic ddgs Web-First search
+                if self.web_fetcher.enabled:
+                    t_web = spec_web_started_at if spec_web_started_at > 0 else time.perf_counter()
+                    try:
+                        if spec_web_future is not None:
+                            sources, clean_query = spec_web_future.result(
+                                timeout=self.web_fetcher.timeout_seconds + 1.0
+                            )
+                        else:
+                            sources, clean_query = self.web_fetcher.search_auto(
+                                question=req.question,
+                                missing_aspects=qa_result.missing_aspects,
+                                session_id=target_session_id,
+                            )
+                    except (WebOfflineError, WebFetchError, concurrent.futures.TimeoutError, TimeoutError) as exc:
+                        sources = []
+                        clean_query = ""
+                        fallback_reason = (
+                            f"Không thể tìm kiếm Web ({exc}) — tự động chuyển sang AI Local (Qwen · Offline)."
+                        )
+                    except Exception as exc:
+                        sources = []
+                        clean_query = ""
+                        fallback_reason = (
+                            f"Tìm kiếm Web tạm gián đoạn ({type(exc).__name__}) — "
+                            "tự động chuyển sang AI Local (Qwen · Offline)."
+                        )
+
+                    _check_cancel()
+                    if sources:
+                        summary = summarize_web_sources_locally(
+                            question=req.question,
+                            missing_aspects=qa_result.missing_aspects,
+                            sources=sources,
+                            llm_url=target_llm_url,
+                        )
+                        web_elapsed_ms = max(0, int(round((time.perf_counter() - t_web) * 1000.0)))
+                        remaining_quota = self.web_fetcher.quota.remaining(target_session_id)
+                        deep_count = sum(1 for src in sources if src.deep_fetched)
+                        web_supplement = WebSupplementResponse(
+                            label="WEB_EXTERNAL_UNVERIFIED",
+                            sanitized_query=clean_query,
+                            summary=summary,
+                            sources=sources,
+                            deep_fetched_count=deep_count,
+                            remaining_quota=remaining_quota,
+                            warning=WEB_EXTERNAL_WARNING_VI,
+                            elapsed_ms=web_elapsed_ms,
+                        )
+                        zone3_source = "web"
+                    elif fallback_reason is None:
+                        fallback_reason = (
+                            "Tìm kiếm Web không trả về kết quả phù hợp — "
+                            "tự động chuyển sang AI Local (Qwen · Offline)."
+                        )
+                else:
+                    fallback_reason = (
+                        "Tra cứu Web đang tắt trong cấu hình — tự động sử dụng AI Local (Qwen · Offline)."
+                    )
+
+                # Step 2 (Automatic Offline Fallback): Local AI (Qwen · Offline) with zero extra clicks
+                if web_supplement is None:
+                    _check_cancel()
+                    try:
+                        local_supplement = generate_local_unverified_supplement(
+                            question=req.question,
+                            missing_aspects=qa_result.missing_aspects,
+                            grounded_summary=(
+                                qa_result.answer.answer_markdown
+                                if qa_result.answer.status == "GROUNDED"
+                                else None
+                            ),
+                            llm_url=target_llm_url,
+                        )
+                        zone3_source = "local_offline_fallback"
+                        zone3_fallback_reason = fallback_reason
+                    except LlamaRuntimeError as exc:
+                        zone3_source = "none"
+                        zone3_fallback_reason = (
+                            f"{fallback_reason} (AI cục bộ llama-server chưa sẵn sàng: {exc})"
+                        )
+        finally:
+            if spec_web_future is not None and not spec_web_future.done():
+                spec_web_future.cancel()
+            if spec_executor is not None:
+                spec_executor.shutdown(wait=False, cancel_futures=True)
+
+        _check_cancel()
+
+        resolved_session_id = target_session_id
+        if persist_session and self.db_path.is_file():
+            store = StudySessionStore(self.db_path)
+            if resolved_session_id is None:
+                created = store.create_session(
+                    subject=cleaned_subject,
+                    title=req.question.strip()[:80] or f"{cleaned_subject} Study Session",
+                )
+                resolved_session_id = created.session_id
+            store.record_qa_turn(
+                resolved_session_id,
+                question=req.question,
+                qa_result=qa_result,
+            )
+
+        elapsed_ms = max(0, int(round((time.perf_counter() - t0) * 1000.0)))
+        response_model = QAResponse(
+            answer=qa_result.answer,
+            retrieved_count=len(qa_result.retrieved_hits),
+            session_id=resolved_session_id,
+            trace=qa_result.trace,
+            agent_trace=qa_result.agent_trace,
+            mode=req.mode,
+            missing_aspects=qa_result.missing_aspects,
+            can_use_local_supplement=qa_result.can_use_local_supplement,
+            can_use_web_supplement=can_use_web,
+            remaining_web_quota=remaining_quota,
+            web_supplement=web_supplement,
+            local_supplement=local_supplement,
+            zone3_source=zone3_source,
+            zone3_fallback_reason=zone3_fallback_reason,
+            cache_hit=False,
+            elapsed_ms=elapsed_ms,
+        )
+        payload = response_model.model_dump()
+
+        # Cache completed responses except transient local-LLM-offline refusals with no Zone 3 output.
+        refusal_lower = (qa_result.answer.refusal_reason or "").lower()
+        is_transient_llm_offline = (
+            qa_result.answer.status == "REFUSED"
+            and ("offline" in refusal_lower or "unreachable" in refusal_lower)
+            and zone3_source == "none"
+        )
+        if should_cache and not is_transient_llm_offline:
+            self.store_qa_cache(cache_key, vault_epoch=vault_epoch, payload=payload)
+
+        return payload
+
+    def start_ask_job_async(
+        self,
+        *,
+        req: AskRequest,
+        cleaned_subject: str,
+        target_llm_url: str,
+        persist_session: bool,
+        target_session_id: str | None,
+        history: list[tuple[str, str]] | None,
+    ) -> str:
+        """Launch a true background daemon thread for Q&A independent of HTTP socket or window focus."""
+        job_id = f"ask_{uuid.uuid4().hex[:12]}"
+        cancel_event = threading.Event()
+        started_at = time.perf_counter()
+
+        with self._ask_jobs_lock:
+            self._ask_jobs[job_id] = {
+                "elapsed_ms": 0,
+                "error": None,
+                "error_code": None,
+                "job_id": job_id,
+                "mode": req.mode,
+                "question": req.question,
+                "result": None,
+                "running": True,
+                "stage": "queued",
+                "started_at": started_at,
+                "status": "queued",
+                "subject": cleaned_subject,
+            }
+            self._ask_cancel_events[job_id] = cancel_event
+            while len(self._ask_jobs) > self._ask_jobs_max_entries:
+                evict_id = next(
+                    (jid for jid, item in self._ask_jobs.items() if not bool(item.get("running"))),
+                    None,
+                )
+                if evict_id is None:
+                    break
+                self._ask_jobs.pop(evict_id, None)
+                self._ask_cancel_events.pop(evict_id, None)
+
+        def _worker() -> None:
+            self._update_ask_job(job_id, {"stage": "retrieving", "status": "running"})
+
+            def _on_stage(stage: str) -> None:
+                if not cancel_event.is_set():
+                    self._update_ask_job(job_id, {"stage": stage, "status": "running"})
+
+            try:
+                result = self.execute_ask_pipeline(
+                    req=req,
+                    cleaned_subject=cleaned_subject,
+                    target_llm_url=target_llm_url,
+                    persist_session=persist_session,
+                    target_session_id=target_session_id,
+                    history=history,
+                    cancel_event=cancel_event,
+                    on_stage=_on_stage,
+                )
+                elapsed_ms = max(0, int(round((time.perf_counter() - started_at) * 1000.0)))
+                self._update_ask_job(
+                    job_id,
+                    {
+                        "elapsed_ms": elapsed_ms,
+                        "error": None,
+                        "error_code": None,
+                        "result": result,
+                        "running": False,
+                        "stage": "done",
+                        "status": "done",
+                    },
+                )
+            except _AskJobCancelled:
+                elapsed_ms = max(0, int(round((time.perf_counter() - started_at) * 1000.0)))
+                self._update_ask_job(
+                    job_id,
+                    {
+                        "elapsed_ms": elapsed_ms,
+                        "error": "Yêu cầu hỏi đáp đã được dừng.",
+                        "error_code": "USER_CANCELLED",
+                        "running": False,
+                        "stage": "cancelled",
+                        "status": "cancelled",
+                    },
+                )
+            except (SubjectFilterRequiredError, LoopbackOnlyError, SubjectMismatchError, SessionNotFoundError) as exc:
+                elapsed_ms = max(0, int(round((time.perf_counter() - started_at) * 1000.0)))
+                self._update_ask_job(
+                    job_id,
+                    {
+                        "elapsed_ms": elapsed_ms,
+                        "error": str(exc),
+                        "error_code": getattr(exc, "code", "INVALID_REQUEST"),
+                        "running": False,
+                        "stage": "error",
+                        "status": "error",
+                    },
+                )
+            except Exception as exc:
+                logger.exception("Background Q&A job '%s' failed", job_id)
+                elapsed_ms = max(0, int(round((time.perf_counter() - started_at) * 1000.0)))
+                self._update_ask_job(
+                    job_id,
+                    {
+                        "elapsed_ms": elapsed_ms,
+                        "error": str(exc),
+                        "error_code": "INTERNAL_ERROR",
+                        "running": False,
+                        "stage": "error",
+                        "status": "error",
+                    },
+                )
+
+        thread = threading.Thread(
+            target=_worker,
+            name=f"sdesk-ask-{job_id}",
+            daemon=True,
+        )
+        thread.start()
+        return job_id
+
     def refresh_llm_ready_async(self, *, ttl_seconds: float) -> bool:
         """Return cached `llm_ready` immediately and refresh asynchronously in a daemon thread when stale."""
         now_mono = time.monotonic()
@@ -1588,6 +2154,11 @@ class _LocalAPIHandler(BaseHTTPRequestHandler):
         if path == "/triage/status":
             self._handle_triage_status()
             return
+        if path.startswith("/ask/status/") or path.startswith("/ask/jobs/"):
+            segments = [seg for seg in path.split("/") if seg]
+            if len(segments) == 3 and segments[0] == "ask" and segments[1] in ("status", "jobs"):
+                self._handle_ask_status(urllib.parse.unquote(segments[2]))
+                return
         if path == "/topics":
             self._handle_list_topics()
             return
@@ -1609,6 +2180,9 @@ class _LocalAPIHandler(BaseHTTPRequestHandler):
         if path == "/evals/latest":
             self._handle_latest_eval()
             return
+        if path == "/documents/page":
+            self._handle_document_page(params)
+            return
 
         self._send_error_json(404, "NOT_FOUND", f"Unknown endpoint: {path}")
 
@@ -1620,8 +2194,21 @@ class _LocalAPIHandler(BaseHTTPRequestHandler):
             self._handle_search()
             return
         if path == "/ask":
-            self._handle_ask()
+            self._handle_ask(force_async=False)
             return
+        if path == "/ask/jobs":
+            self._handle_ask(force_async=True)
+            return
+        if path.startswith("/ask/cancel/"):
+            segments = [seg for seg in path.split("/") if seg]
+            if len(segments) == 3 and segments[0] == "ask" and segments[1] == "cancel":
+                self._handle_ask_cancel(urllib.parse.unquote(segments[2]))
+                return
+        if path.startswith("/ask/jobs/") and path.endswith("/cancel"):
+            segments = [seg for seg in path.split("/") if seg]
+            if len(segments) == 4 and segments[0] == "ask" and segments[1] == "jobs" and segments[3] == "cancel":
+                self._handle_ask_cancel(urllib.parse.unquote(segments[2]))
+                return
         if path == "/ask/supplement-local":
             self._handle_ask_supplement_local()
             return
@@ -1662,9 +2249,10 @@ class _LocalAPIHandler(BaseHTTPRequestHandler):
         srv = self.server
         is_indexing = srv.is_indexing_active()
         is_triage = srv.is_triage_active()
+        is_ask = srv.is_ask_active()
         vault_ready = srv.vault_root.is_dir()
         lancedb_ready = srv.lancedb_dir.exists()
-        if is_indexing or is_triage:
+        if is_indexing or is_triage or is_ask:
             # Never block /health on SQLite writes, LanceDB mutations, or LLM probes during background jobs.
             db_ready = srv.db_path.is_file()
             doc_count = srv._cached_doc_count
@@ -1687,6 +2275,7 @@ class _LocalAPIHandler(BaseHTTPRequestHandler):
         self._send_json(
             200,
             {
+                "ask_running": is_ask,
                 "chunk_count": chunk_count,
                 "db_path": str(srv.db_path),
                 "db_ready": db_ready,
@@ -1703,6 +2292,7 @@ class _LocalAPIHandler(BaseHTTPRequestHandler):
                 "vault_ready": vault_ready,
                 "vault_root": str(srv.vault_root),
                 "web_fetch_enabled": srv.web_fetcher.enabled,
+                "web_fetch_unlimited": srv.web_fetcher.quota.max_per_session is None,
             },
         )
 
@@ -1994,6 +2584,60 @@ class _LocalAPIHandler(BaseHTTPRequestHandler):
             },
         )
 
+    def _handle_document_page(self, params: dict[str, list[str]]) -> None:
+        """Vault-confined read-only page extractor (`GET /documents/page?path=<rel_path>&page=<int>`)."""
+        raw_path_list = params.get("path")
+        raw_path = raw_path_list[0].strip() if raw_path_list else ""
+        if not raw_path:
+            self._send_error_json(400, "INVALID_REQUEST", "Query parameter 'path' is required.")
+            return
+
+        raw_page_list = params.get("page")
+        raw_page = raw_page_list[0].strip() if raw_page_list else "1"
+        try:
+            page_num = int(raw_page)
+        except ValueError:
+            self._send_error_json(400, "INVALID_REQUEST", "Query parameter 'page' must be a positive integer.")
+            return
+        if page_num < 1:
+            self._send_error_json(400, "INVALID_REQUEST", "Query parameter 'page' must be >= 1.")
+            return
+
+        vault = self.server.file_ops.vault
+        try:
+            resolved = vault.resolve_path(raw_path)
+            norm_rel = vault.to_rel_path(resolved)
+        except VaultJailViolation as exc:
+            self._send_error_json(403, exc.code, str(exc))
+            return
+
+        if not resolved.is_file():
+            self._send_error_json(404, "FILE_NOT_FOUND", f"Vault file not found: {norm_rel}")
+            return
+
+        try:
+            page_text, total_pages, doc_title = extract_single_page(resolved, page_num)
+        except IndexError as exc:
+            self._send_error_json(404, "PAGE_NOT_FOUND", str(exc))
+            return
+        except UNREADABLE_DOCUMENT_ERRORS as exc:
+            self._send_error_json(422, "UNREADABLE_DOCUMENT", format_unreadable_file_reason(exc))
+            return
+
+        self._send_json(
+            200,
+            {
+                "filename": resolved.name,
+                "local_path": str(resolved),
+                "ok": True,
+                "page": page_num,
+                "rel_path": norm_rel,
+                "text": page_text,
+                "title": doc_title,
+                "total_pages": total_pages,
+            },
+        )
+
     def _handle_search(self) -> None:
         body = self._read_json_body()
         if body is None:
@@ -2034,7 +2678,29 @@ class _LocalAPIHandler(BaseHTTPRequestHandler):
             },
         )
 
-    def _handle_ask(self) -> None:
+    def _handle_ask_status(self, job_id: str) -> None:
+        cleaned = job_id.strip()
+        if not cleaned:
+            self._send_error_json(400, "INVALID_REQUEST", "Job ID must be non-empty.")
+            return
+        snap = self.server.get_ask_job_snapshot(cleaned)
+        if snap is None:
+            self._send_error_json(404, "JOB_NOT_FOUND", f"Ask job not found: {cleaned}")
+            return
+        self._send_json(200, snap)
+
+    def _handle_ask_cancel(self, job_id: str) -> None:
+        cleaned = job_id.strip()
+        if not cleaned:
+            self._send_error_json(400, "INVALID_REQUEST", "Job ID must be non-empty.")
+            return
+        res = self.server.request_ask_cancel(cleaned)
+        if res is None:
+            self._send_error_json(404, "JOB_NOT_FOUND", f"Ask job not found: {cleaned}")
+            return
+        self._send_json(200, res)
+
+    def _handle_ask(self, *, force_async: bool = False) -> None:
         body = self._read_json_body()
         if body is None:
             return
@@ -2059,7 +2725,6 @@ class _LocalAPIHandler(BaseHTTPRequestHandler):
                 return
 
         persist_session = bool(req.session_id) or bool(req.save_session)
-        store: StudySessionStore | None = None
         target_session_id: str | None = None
         history: list[tuple[str, str]] | None = None
 
@@ -2105,31 +2770,37 @@ class _LocalAPIHandler(BaseHTTPRequestHandler):
         elif history is not None:
             history = bound_conversation_history(history)
 
-        threshold_x1000 = (
-            req.min_threshold_x1000
-            if req.min_threshold_x1000 is not None
-            else self.server.min_threshold_x1000
-        )
-        lean_verifier = LeanGroundingVerifier(
-            kernel_path=self.server.kernel_path,
-            min_threshold_x1000=threshold_x1000,
-        )
-        gate = GroundingGate(external_verifier=lean_verifier)
-        qa_engine = GroundedQAEngine(
-            retriever=self.server.reranking_retriever,
-            llm_url=target_llm_url,
-            gate=gate,
-            top_k=req.top_k,
-        )
+        if force_async or req.async_mode:
+            job_id = self.server.start_ask_job_async(
+                req=req,
+                cleaned_subject=cleaned_subject,
+                target_llm_url=target_llm_url,
+                persist_session=persist_session,
+                target_session_id=target_session_id,
+                history=history,
+            )
+            self._send_json(
+                202,
+                {
+                    "job_id": job_id,
+                    "mode": req.mode,
+                    "ok": True,
+                    "running": True,
+                    "stage": "queued",
+                    "status": "queued",
+                    "subject": cleaned_subject,
+                },
+            )
+            return
 
         try:
-            qa_result = qa_engine.ask(
-                req.question,
-                subject=cleaned_subject,
-                top_k=req.top_k,
+            payload = self.server.execute_ask_pipeline(
+                req=req,
+                cleaned_subject=cleaned_subject,
+                target_llm_url=target_llm_url,
+                persist_session=persist_session,
+                target_session_id=target_session_id,
                 history=history,
-                agentic=req.agentic,
-                mode=req.mode,
             )
         except SubjectFilterRequiredError as exc:
             self._send_error_json(400, exc.code, str(exc))
@@ -2137,49 +2808,11 @@ class _LocalAPIHandler(BaseHTTPRequestHandler):
         except LoopbackOnlyError as exc:
             self._send_error_json(400, exc.code, str(exc))
             return
+        except (SubjectMismatchError, SessionNotFoundError) as exc:
+            self._send_error_json(409, exc.code, str(exc))
+            return
 
-        if persist_session and store is not None:
-            if target_session_id is None:
-                created = store.create_session(
-                    subject=cleaned_subject,
-                    title=req.question.strip()[:80] or f"{cleaned_subject} Study Session",
-                )
-                target_session_id = created.session_id
-            try:
-                store.record_qa_turn(
-                    target_session_id,
-                    question=req.question,
-                    qa_result=qa_result,
-                )
-            except (SubjectMismatchError, SessionNotFoundError) as exc:
-                self._send_error_json(409, exc.code, str(exc))
-                return
-
-        remaining_quota = self.server.web_fetcher.quota.remaining(target_session_id)
-        high_conf_grounded = is_high_confidence_grounded(
-            qa_result.answer,
-            qa_result.missing_aspects,
-        )
-        can_use_web = (
-            req.mode == "hybrid"
-            and not high_conf_grounded
-            and self.server.web_fetcher.enabled
-            and remaining_quota > 0
-        )
-
-        response_model = QAResponse(
-            answer=qa_result.answer,
-            retrieved_count=len(qa_result.retrieved_hits),
-            session_id=target_session_id,
-            trace=qa_result.trace,
-            agent_trace=qa_result.agent_trace,
-            mode=req.mode,
-            missing_aspects=qa_result.missing_aspects,
-            can_use_local_supplement=qa_result.can_use_local_supplement,
-            can_use_web_supplement=can_use_web,
-            remaining_web_quota=remaining_quota,
-        )
-        self._send_json(200, response_model.model_dump())
+        self._send_json(200, payload)
 
     def _handle_ask_supplement_local(self) -> None:
         body = self._read_json_body()
@@ -2270,11 +2903,13 @@ class _LocalAPIHandler(BaseHTTPRequestHandler):
             llm_url=target_llm_url,
         )
         elapsed_ms = max(0, int(round((time.perf_counter() - t0) * 1000.0)))
+        deep_count = sum(1 for src in sources if src.deep_fetched)
         response_model = WebSupplementResponse(
             label="WEB_EXTERNAL_UNVERIFIED",
             sanitized_query=clean_query,
             summary=summary,
             sources=sources,
+            deep_fetched_count=deep_count,
             remaining_quota=remaining_quota,
             warning=WEB_EXTERNAL_WARNING_VI,
             elapsed_ms=elapsed_ms,
@@ -2772,7 +3407,7 @@ def create_local_api_server(
     min_threshold_x1000: int = DEFAULT_LIVE_GROUNDING_THRESHOLD_X1000,
     kernel_path: Path | str | None = None,
     warmup: bool = False,
-    allow_web_fetch: bool = False,
+    allow_web_fetch: bool = True,
     inbox_dir: Path | str | None = None,
     web_fetcher: WebFetchClient | None = None,
 ) -> LocalAPIServer:

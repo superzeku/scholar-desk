@@ -11,9 +11,13 @@
 
 import type {
   ApiErrorPayload,
+  AskAsyncStartResponse,
+  AskCancelResponse,
+  AskJobStatusResponse,
   AskRequest,
   AskResponse,
   DeleteSessionResponse,
+  DocumentPageResponse,
   EvalsListResponse,
   FileOpsHistoryResponse,
   HealthResponse,
@@ -143,9 +147,11 @@ function mapServerErrorToVietnamese(code: string, fallback: string, status: numb
     case "WEB_FETCH_DISABLED":
       return "Tra cứu Web 1 chiều đang tắt. Hãy bật tùy chọn này trong mục Hệ thống nếu muốn dùng.";
     case "WEB_CONFIRMATION_REQUIRED":
-      return "Cần xác nhận thủ công từ khóa trước khi kéo dữ liệu Web 1 chiều.";
-    case "WEB_QUOTA_EXCEEDED":
-      return "Đã dùng hết 5/5 lượt tra cứu Web trong phiên này. Hãy tạo phiên mới nếu cần.";
+      return "Cần xác nhận từ khóa trước khi kéo dữ liệu Web.";
+    case "JOB_NOT_FOUND":
+      return "Không tìm thấy tác vụ hỏi đáp nền tương ứng (máy chủ có thể vừa khởi động lại).";
+    case "USER_CANCELLED":
+      return "Bạn đã dừng yêu cầu đang chạy.";
     case "UNSAFE_OUTBOUND_QUERY":
       return "Không thể trích xuất cụm từ khóa học thuật an toàn sau khi lọc thông tin cục bộ.";
     case "NO_INTERNET":
@@ -364,9 +370,56 @@ export function postAsk(
     apiBase,
     method: "POST",
     path: "/ask",
-    body: payload,
+    body: { ...payload, async_mode: false },
     timeoutMs: LLM_TIMEOUT_MS,
     isLlmRequest: true,
+    signal,
+  });
+}
+
+export function postAskAsync(
+  payload: AskRequest,
+  apiBase?: string,
+  signal?: AbortSignal
+): Promise<AskAsyncStartResponse> {
+  return requestJson<AskAsyncStartResponse>({
+    apiBase,
+    method: "POST",
+    path: "/ask",
+    body: { ...payload, async_mode: true },
+    timeoutMs: FAST_READ_TIMEOUT_MS,
+    isLlmRequest: false,
+    signal,
+  });
+}
+
+export function getAskStatus(
+  jobId: string,
+  apiBase?: string,
+  signal?: AbortSignal
+): Promise<AskJobStatusResponse> {
+  return requestJson<AskJobStatusResponse>({
+    apiBase,
+    method: "GET",
+    path: `/ask/status/${encodeURIComponent(jobId)}`,
+    timeoutMs: FAST_READ_TIMEOUT_MS,
+    isLlmRequest: false,
+    signal,
+  });
+}
+
+export function postAskCancel(
+  jobId: string,
+  apiBase?: string,
+  signal?: AbortSignal
+): Promise<AskCancelResponse> {
+  return requestJson<AskCancelResponse>({
+    apiBase,
+    method: "POST",
+    path: `/ask/cancel/${encodeURIComponent(jobId)}`,
+    body: {},
+    timeoutMs: FAST_READ_TIMEOUT_MS,
+    isLlmRequest: false,
     signal,
   });
 }
@@ -677,6 +730,25 @@ export function getFileOpsHistory(
     apiBase,
     method: "GET",
     path: `/file-ops/history?limit=${encodeURIComponent(String(limit))}`,
+    timeoutMs: FAST_READ_TIMEOUT_MS,
+    signal,
+  });
+}
+
+export function getDocumentPage(
+  relPath: string,
+  page: number,
+  apiBase?: string,
+  signal?: AbortSignal
+): Promise<DocumentPageResponse> {
+  const qs = new URLSearchParams({
+    path: relPath,
+    page: String(Math.max(1, Math.floor(page))),
+  });
+  return requestJson<DocumentPageResponse>({
+    apiBase,
+    method: "GET",
+    path: `/documents/page?${qs.toString()}`,
     timeoutMs: FAST_READ_TIMEOUT_MS,
     signal,
   });

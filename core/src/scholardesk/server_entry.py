@@ -100,12 +100,19 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--allow-web-fetch",
+        dest="allow_web_fetch",
         action="store_true",
-        default=False,
+        default=True,
         help=(
-            "Opt-in one-way outbound-sanitized academic web fetch "
-            "(default: disabled / 100% offline)."
+            "Enable one-way outbound-sanitized academic web search (ddgs) "
+            "(default: enabled for Hybrid mode)."
         ),
+    )
+    parser.add_argument(
+        "--disable-web-fetch",
+        dest="allow_web_fetch",
+        action="store_false",
+        help="Disable one-way web search and run strictly offline.",
     )
     return parser
 

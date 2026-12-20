@@ -435,7 +435,7 @@ def _has_inline_citations(answer_markdown: str, citations: Sequence[Citation]) -
         else:
             page_expr = f"(?:{citation.page_start}(?:\\s*(?:\\.\\.|-)\\s*{citation.page_end})?)"
         pattern = re.compile(
-            rf"\[\s*(?:{source_alt})\s*[-–]\s*Pages?\s+{page_expr}\s*\]",
+            rf"\[\s*(?:{source_alt})\s*[-–]\s*(?:Pages?|Trang)\s+{page_expr}\s*\]",
             flags=re.IGNORECASE,
         )
         if pattern.search(stripped):

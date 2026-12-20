@@ -55,9 +55,20 @@ DEFAULT_PARSE_WORKERS: int = min(8, max(2, os.cpu_count() or 2))
 # Ring-1 archive & legacy binary hardening caps
 MAX_ARCHIVE_ENTRIES: int = 2048
 MAX_ARCHIVE_ENTRY_BYTES: int = 16 * 1024 * 1024  # 16 MiB per uncompressed XML entry
-MAX_ARCHIVE_TOTAL_BYTES: int = 64 * 1024 * 1024  # 64 MiB total uncompressed bytes read
+MAX_ARCHIVE_TOTAL_BYTES: int = 64 * 1024 * 1024  # 64 MiB total uncompressed XML/text bytes read
 SOFFICE_TIMEOUT_SECONDS: int = 30
 MAX_LEGACY_DOC_BYTES: int = 32 * 1024 * 1024  # 32 MiB cap for legacy binary .doc fallback
+
+_OFFICE_MEDIA_PREFIXES: tuple[str, ...] = (
+    "ppt/media/",
+    "word/media/",
+    "xl/media/",
+    "ppt/embeddings/",
+    "word/embeddings/",
+    "xl/embeddings/",
+    "embeddings/",
+)
+_OFFICE_XML_TEXT_EXTENSIONS: tuple[str, ...] = (".xml", ".rels", ".txt")
 
 _PPTX_SLIDE_RE = re.compile(r"^ppt/slides/slide(\d+)\.xml$", re.IGNORECASE)
 _DRAWINGML_NS = "http://schemas.openxmlformats.org/drawingml/2006/main"
@@ -168,13 +179,23 @@ def _normalize_newlines(text: str) -> str:
     return text.replace("\r\n", "\n").replace("\r", "\n")
 
 
+def _is_office_xml_text_member(filename: str) -> bool:
+    """Return True only for XML/text OOXML members actually decompressed; skip binary media/embeddings."""
+    norm = filename.replace("\\", "/").lstrip("/").lower()
+    if not norm or norm.endswith("/"):
+        return False
+    if any(norm.startswith(prefix) for prefix in _OFFICE_MEDIA_PREFIXES):
+        return False
+    return norm.endswith(_OFFICE_XML_TEXT_EXTENSIONS)
+
+
 def _open_safe_zip(
     path: Path,
     *,
     max_entries: int = MAX_ARCHIVE_ENTRIES,
     max_total_bytes: int = MAX_ARCHIVE_TOTAL_BYTES,
 ) -> zipfile.ZipFile:
-    """Open an OOXML ZIP archive read-only after enforcing Ring-1 entry-count and size caps."""
+    """Open an OOXML ZIP archive read-only enforcing entry-count and XML/text uncompressed byte caps."""
     try:
         zf = zipfile.ZipFile(path, "r")
     except (zipfile.BadZipFile, OSError) as exc:
@@ -187,12 +208,14 @@ def _open_safe_zip(
             f"Office archive '{path.name}' exceeds max entry count limit ({len(infos)} > {max_entries})."
         )
 
-    total_uncompressed = sum(info.file_size for info in infos)
-    if total_uncompressed > max_total_bytes:
+    total_xml_uncompressed = sum(
+        info.file_size for info in infos if _is_office_xml_text_member(info.filename)
+    )
+    if total_xml_uncompressed > max_total_bytes:
         zf.close()
         raise OfficeExtractionError(
-            f"Office archive '{path.name}' exceeds total uncompressed byte cap "
-            f"({total_uncompressed} > {max_total_bytes})."
+            f"Office archive '{path.name}' exceeds total uncompressed XML byte cap "
+            f"({total_xml_uncompressed} > {max_total_bytes})."
         )
     return zf
 
@@ -707,6 +730,43 @@ def extract_pages(path: Path) -> list[tuple[int, str]]:
         raw_text = handle.read()
     normalized = _normalize_newlines(raw_text)
     return [(1, normalized)]
+
+
+def extract_single_page(path: Path, page_number: int) -> tuple[str, int, str]:
+    """Read-only extraction of a single 1-based page/slide returning `(text, total_pages, title)`."""
+    if page_number < 1:
+        raise ValueError(f"page_number must be >= 1; got {page_number}.")
+
+    suffix = path.suffix.lower()
+    if suffix == ".pdf":
+        _suppress_mupdf_diagnostics()
+        with pymupdf.open(str(path)) as doc:
+            total_pages = len(doc)
+            meta_title = str((doc.metadata or {}).get("title") or "").strip()
+            title = meta_title if meta_title else path.name
+            if total_pages == 0 or page_number > total_pages:
+                raise IndexError(f"Requested page {page_number} is out of range (1..{total_pages}).")
+            raw_text = str(doc[page_number - 1].get_text("text"))
+            return _normalize_newlines(raw_text).strip(), total_pages, title
+
+    if suffix in SUPPORTED_EXTENSIONS:
+        pages = extract_pages(path)
+        total_pages = max((p_num for p_num, _ in pages), default=len(pages))
+        if not pages:
+            raise IndexError("Document contains no extractable pages.")
+        by_num = {p_num: text for p_num, text in pages}
+        if page_number in by_num:
+            return by_num[page_number].strip(), total_pages, path.name
+        if 1 <= page_number <= len(pages):
+            return pages[page_number - 1][1].strip(), total_pages, path.name
+        raise IndexError(f"Requested page {page_number} is out of range (1..{total_pages}).")
+
+    # Plain UTF-8 text/code fallback (1 page)
+    if page_number != 1:
+        raise IndexError(f"Requested page {page_number} is out of range (1..1).")
+    with path.open("r", encoding="utf-8", errors="replace") as handle:
+        raw_text = handle.read(128 * 1024)
+    return _normalize_newlines(raw_text).strip(), 1, path.name
 
 
 def chunk_pages(

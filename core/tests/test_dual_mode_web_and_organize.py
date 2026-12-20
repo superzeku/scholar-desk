@@ -37,7 +37,6 @@ from scholardesk.web_fetch import (
     WebConfirmationRequiredError,
     WebFetchClient,
     WebFetchDisabledError,
-    WebQuotaExceededError,
     sanitize_outbound_query,
     validate_allowlisted_url,
 )
@@ -184,7 +183,10 @@ def test_sanitize_outbound_query_rejects_empty_or_only_local_pii() -> None:
 
 
 def test_web_fetch_disabled_by_default_and_blocks_disallowed_domains() -> None:
-    client = WebFetchClient()
+    default_client = WebFetchClient()
+    assert default_client.enabled is True
+
+    client = WebFetchClient(enabled=False)
     assert client.enabled is False
 
     preview = client.preview(question="Dijkstra shortest path algorithm")
@@ -207,7 +209,7 @@ def test_web_fetch_disabled_by_default_and_blocks_disallowed_domains() -> None:
     assert validate_allowlisted_url("https://export.arxiv.org/api/query?search_query=all:test").startswith("https://")
 
 
-def test_web_fetch_enforces_confirmation_and_5_per_session_quota() -> None:
+def test_web_fetch_enforces_confirmation_and_unlimited_session_lookups() -> None:
     called_urls: list[str] = []
 
     def _fake_get(url: str, _timeout: float, _max_bytes: int) -> bytes:
@@ -239,36 +241,31 @@ def test_web_fetch_enforces_confirmation_and_5_per_session_quota() -> None:
         return b"<html></html>"
 
     client = WebFetchClient(enabled=True, get_fn=_fake_get)
+    assert MAX_WEB_FETCHES_PER_SESSION is None
 
-    # Preview MUST perform 0 network calls
-    preview = client.preview(question="Dijkstra algorithm", session_id="sess-quota")
+    # Preview MUST perform 0 network calls and report unlimited quota (None)
+    preview = client.preview(question="Dijkstra algorithm", session_id="sess-unlimited")
     assert preview.allowed is True
-    assert preview.remaining_quota == MAX_WEB_FETCHES_PER_SESSION
+    assert preview.remaining_quota is None
     assert called_urls == []
 
-    # Unconfirmed fetch MUST fail closed without consuming quota or making network calls
+    # Unconfirmed fetch MUST fail closed without making network calls
     with pytest.raises(WebConfirmationRequiredError):
-        client.fetch(sanitized_query="Dijkstra algorithm", confirmed=False, session_id="sess-quota")
+        client.fetch(sanitized_query="Dijkstra algorithm", confirmed=False, session_id="sess-unlimited")
     assert called_urls == []
-    assert client.quota.remaining("sess-quota") == MAX_WEB_FETCHES_PER_SESSION
+    assert client.quota.used("sess-unlimited") == 0
 
-    # Consume all 5 allowed fetches in session
-    for expected_remaining in range(MAX_WEB_FETCHES_PER_SESSION - 1, -1, -1):
+    # 8 consecutive confirmed fetches MUST succeed with zero 5/5 quota errors
+    for idx in range(1, 9):
         sources, remaining, clean_q = client.fetch(
             sanitized_query="Dijkstra algorithm",
             confirmed=True,
-            session_id="sess-quota",
+            session_id="sess-unlimited",
         )
         assert len(sources) >= 2
-        assert remaining == expected_remaining
+        assert remaining is None
         assert clean_q == "Dijkstra algorithm"
-
-    # 6th fetch MUST be blocked with WEB_QUOTA_EXCEEDED
-    with pytest.raises(WebQuotaExceededError):
-        client.fetch(sanitized_query="Dijkstra algorithm", confirmed=True, session_id="sess-quota")
-
-    # Separate session still has fresh quota
-    assert client.quota.remaining("sess-other") == MAX_WEB_FETCHES_PER_SESSION
+        assert client.quota.used("sess-unlimited") == idx
 
 
 # ---------------------------------------------------------------------------
@@ -318,7 +315,7 @@ def test_hybrid_ask_enforces_strict_lean4_and_supplements_work_safely(tmp_path: 
             inbox_dir=custom_inbox,
             web_fetcher=fetcher,
         ) as (_srv, base_url, _vault_root, _db_path):
-            # 1. Empty Vault -> POST /ask in hybrid mode MUST STILL REFUSE on Zone 1 (Lean 4 fail-closed)
+            # 1. Empty Vault -> POST /ask (hybrid, auto_supplement=False) MUST REFUSE on Zone 1 (Lean 4)
             status, ask_body = _http_json(
                 f"{base_url}/ask",
                 method="POST",
@@ -326,6 +323,7 @@ def test_hybrid_ask_enforces_strict_lean4_and_supplements_work_safely(tmp_path: 
                     "question": "Transformer self-attention hoạt động như thế nào?",
                     "mode": "hybrid",
                     "agentic": False,
+                    "auto_supplement": False,
                 },
             )
             assert status == 200
@@ -334,7 +332,7 @@ def test_hybrid_ask_enforces_strict_lean4_and_supplements_work_safely(tmp_path: 
             assert len(ask_body["missing_aspects"]) >= 1
             assert ask_body["can_use_local_supplement"] is True
             assert ask_body["can_use_web_supplement"] is True
-            assert ask_body["remaining_web_quota"] == MAX_WEB_FETCHES_PER_SESSION
+            assert ask_body["remaining_web_quota"] is None
             assert network_calls == []
 
             # 2. Opt-in Local Qwen Unverified Supplement -> label MUST be UNVERIFIED_LOCAL_AI (never GROUNDED)
@@ -401,7 +399,7 @@ def test_hybrid_ask_enforces_strict_lean4_and_supplements_work_safely(tmp_path: 
             assert status == 200
             assert web_body["label"] == "WEB_EXTERNAL_UNVERIFIED"
             assert len(web_body["sources"]) >= 2
-            assert web_body["remaining_quota"] == MAX_WEB_FETCHES_PER_SESSION - 1
+            assert web_body["remaining_quota"] is None
             assert len(network_calls) >= 2
 
             # 6. Save Web Summary to Inbox (.md) without overwriting on collision

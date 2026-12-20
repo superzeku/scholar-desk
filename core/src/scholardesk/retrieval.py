@@ -416,6 +416,7 @@ class HybridRetriever:
         self._lock = threading.RLock()
         self._db: lancedb.DBConnection | None = None
         self._table: lancedb.table.Table | None = None
+        self._write_generation: int = 0
         self._embedding_cache_size = int(embedding_cache_size)
         self._embedding_cache: OrderedDict[str, list[float]] = OrderedDict()
         self._embedding_cache_hits = 0
@@ -465,9 +466,18 @@ class HybridRetriever:
 
     def _invalidate_caches(self, *, drop_table_handle: bool = False) -> None:
         with self._lock:
+            self._write_generation += 1
             self._bm25_cache.clear()
             if drop_table_handle:
                 self._table = None
+
+    def current_index_version(self) -> str:
+        """Return a fast monotonic version string that changes whenever Vault chunks are added/deleted."""
+        with self._lock:
+            gen = self._write_generation
+        table = self._open_table_if_exists()
+        table_ver = self._table_version(table) if table is not None else 0
+        return f"g{gen}:v{table_ver if table_ver is not None else 0}"
 
     def _open_table_if_exists(self) -> lancedb.table.Table | None:
         with self._lock:

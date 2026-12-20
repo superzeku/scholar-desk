@@ -10,10 +10,12 @@ import {
 import {
   ApiClientError,
   deleteSession,
+  getAskStatus,
   getSessionDetail,
   getSessions,
   getTopics,
-  postAsk,
+  postAskAsync,
+  postAskCancel,
   postAskSupplementLocal,
   postSaveInboxNote,
   postWebPreview,
@@ -21,6 +23,7 @@ import {
 } from "../api/client";
 import { isTauriRuntime, saveWebNoteToInbox } from "../api/tauriBridge";
 import type {
+  AskJobStage,
   AskResponse,
   ConversationTurn,
   LocalSupplementResponse,
@@ -30,13 +33,23 @@ import type {
   WebPreviewResponse,
   WebSupplementResponse,
 } from "../api/types";
-import { loadLastSessionId, saveLastSessionId } from "../utils/storage";
+import {
+  loadActiveAskJob,
+  loadLastSessionId,
+  loadPersistedAskTurns,
+  loadSavedQaMode,
+  saveActiveAskJob,
+  saveLastSessionId,
+  savePersistedAskTurns,
+  saveQaMode,
+  type PersistedAskJob,
+} from "../utils/storage";
 
 export const ALL_TOPICS_VALUE = "all";
-export const MAX_WEB_FETCHES_PER_SESSION = 5;
 const MAX_HISTORY_TURNS = 3;
 const MAX_HISTORY_QUESTION_CHARS = 500;
 const MAX_HISTORY_ANSWER_CHARS = 1200;
+const ASK_POLL_INTERVAL_MS = 650;
 
 export interface AskTurn {
   id: string;
@@ -45,9 +58,14 @@ export interface AskTurn {
   elapsedMs: number;
   mode: QAMode;
   fromHistory?: boolean;
+  // Async background job state (newest-first live card at top)
+  pending?: boolean;
+  jobId?: string;
+  jobStage?: AskJobStage;
+  startedAtMs?: number;
   response?: AskResponse;
   error?: string;
-  // Zone 3 persisted supplement state (survives tab switches)
+  // Zone 3 persisted supplement state (survives tab switches & reload)
   localSupplement?: LocalSupplementResponse;
   localSupplementLoading?: boolean;
   localSupplementError?: string | null;
@@ -63,10 +81,10 @@ export interface AskTurn {
 }
 
 interface AskSessionContextValue {
+  apiBase: string;
   qaMode: QAMode;
   setQaMode: (mode: QAMode) => void;
   webFetchEnabled: boolean;
-  remainingWebQuota: number;
   selectedTopic: string;
   setSelectedTopic: (topic: string) => void;
   availableTopics: string[];
@@ -79,6 +97,7 @@ interface AskSessionContextValue {
   activeSessionId: string | null;
   turns: AskTurn[];
   inFlight: boolean;
+  activeJobStage: AskJobStage | null;
   elapsedSec: number;
   highlightedChunkId: string | null;
   setHighlightedChunkId: (chunkId: string | null) => void;
@@ -93,6 +112,7 @@ interface AskSessionContextValue {
   deleteSavedSession: (sessionId: string) => Promise<void>;
   submitQuestion: () => Promise<void>;
   requestLocalSupplement: (turnId: string) => Promise<void>;
+  retryWebSupplement: (turnId: string) => Promise<void>;
   requestWebPreview: (turnId: string) => Promise<void>;
   cancelWebPreview: (turnId: string) => void;
   confirmWebSupplement: (turnId: string) => Promise<void>;
@@ -107,15 +127,21 @@ function formatSubjectLabel(subject: string): string {
   return !subject || subject.toLowerCase() === ALL_TOPICS_VALUE ? "Tất cả tài liệu" : subject;
 }
 
+/**
+ * Turns are stored newest-first for rendering, so extract up to the newest 3 completed
+ * turns and reverse them into chronological order for the LLM multi-turn history payload.
+ */
 function buildBoundedHistory(turns: AskTurn[]): ConversationTurn[] {
   return turns
     .filter(
       (t) =>
+        !t.pending &&
         t.question.trim().length > 0 &&
         t.response !== undefined &&
         t.response.answer.answer_markdown.trim().length > 0
     )
-    .slice(-MAX_HISTORY_TURNS)
+    .slice(0, MAX_HISTORY_TURNS)
+    .reverse()
     .map((t) => ({
       question: t.question.trim().slice(0, MAX_HISTORY_QUESTION_CHARS),
       answer: (t.response?.answer.answer_markdown ?? "")
@@ -135,11 +161,11 @@ function buildWebNoteMarkdown(turn: AskTurn, web: WebSupplementResponse): string
       : ["- Không có nguồn chi tiết."];
 
   return [
-    `# Ghi chú Web 1 chiều: ${turn.question.trim()}`,
+    `# Ghi chú Web ngoài Vault: ${turn.question.trim()}`,
     "",
     `- **Thời gian lưu:** ${nowIso}`,
     `- **Nhãn xác minh:** \`${web.label}\` (Chưa kiểm chứng trong Vault)`,
-    `- **Từ khóa đã gửi (HTTP GET):** \`${web.sanitized_query}\``,
+    `- **Từ khóa tìm kiếm (ddgs):** \`${web.sanitized_query}\``,
     "",
     "## Tóm tắt (AI cục bộ tổng hợp)",
     "",
@@ -156,14 +182,14 @@ function messagesToAskTurns(
   session: StudySessionRecord,
   messages: StudyMessageRecord[]
 ): AskTurn[] {
-  const result: AskTurn[] = [];
+  const chronological: AskTurn[] = [];
   const subjectLabel = formatSubjectLabel(session.subject);
   let pendingUser: StudyMessageRecord | null = null;
 
   for (const msg of messages) {
     if (msg.role === "user") {
       if (pendingUser) {
-        result.push({
+        chronological.push({
           id: pendingUser.message_id,
           question: pendingUser.content,
           subjectLabel,
@@ -208,7 +234,7 @@ function messagesToAskTurns(
         can_use_web_supplement: false,
       };
 
-      result.push({
+      chronological.push({
         id: msg.message_id,
         question: pendingUser ? pendingUser.content : session.title,
         subjectLabel,
@@ -222,7 +248,7 @@ function messagesToAskTurns(
   }
 
   if (pendingUser) {
-    result.push({
+    chronological.push({
       id: pendingUser.message_id,
       question: pendingUser.content,
       subjectLabel,
@@ -232,7 +258,18 @@ function messagesToAskTurns(
     });
   }
 
-  return result;
+  // Render newest-first at the top.
+  return chronological.reverse();
+}
+
+function sanitizeTurnsForStorage(turns: AskTurn[]): AskTurn[] {
+  return turns.slice(0, 25).map((t) => ({
+    ...t,
+    localSupplementLoading: false,
+    webPreviewLoading: false,
+    webSupplementLoading: false,
+    webSavingNote: false,
+  }));
 }
 
 interface AskSessionProviderProps {
@@ -252,8 +289,7 @@ export function AskSessionProvider({
   vaultVersion,
   children,
 }: AskSessionProviderProps) {
-  const [qaMode, setQaMode] = useState<QAMode>("strict");
-  const [remainingWebQuota, setRemainingWebQuota] = useState<number>(MAX_WEB_FETCHES_PER_SESSION);
+  const [qaMode, setQaModeState] = useState<QAMode>(() => loadSavedQaMode());
   const [selectedTopic, setSelectedTopicState] = useState<string>(ALL_TOPICS_VALUE);
   const [availableTopics, setAvailableTopics] = useState<string[]>([]);
   const [draftQuestion, setDraftQuestion] = useState("");
@@ -261,9 +297,38 @@ export function AskSessionProvider({
   const [saveSession, setSaveSession] = useState(true);
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
 
-  const [turns, setTurns] = useState<AskTurn[]>([]);
-  const [inFlight, setInFlight] = useState(false);
-  const [elapsedSec, setElapsedSec] = useState(0);
+  const [activeJob, setActiveJob] = useState<PersistedAskJob | null>(() => loadActiveAskJob());
+  const [activeJobStage, setActiveJobStage] = useState<AskJobStage | null>(() =>
+    loadActiveAskJob() ? "retrieving" : null
+  );
+
+  const [turns, setTurns] = useState<AskTurn[]>(() => {
+    const cached = loadPersistedAskTurns<AskTurn>();
+    const savedJob = loadActiveAskJob();
+    if (savedJob && !cached.some((t) => t.id === savedJob.turnId)) {
+      return [
+        {
+          id: savedJob.turnId,
+          question: savedJob.question,
+          subjectLabel: savedJob.subjectLabel,
+          elapsedMs: Math.max(0, Date.now() - savedJob.startedAtMs),
+          mode: savedJob.mode,
+          pending: true,
+          jobId: savedJob.jobId,
+          jobStage: "retrieving",
+          startedAtMs: savedJob.startedAtMs,
+        },
+        ...cached,
+      ];
+    }
+    return cached;
+  });
+
+  const inFlight = activeJob !== null;
+  const [elapsedSec, setElapsedSec] = useState<number>(() => {
+    const saved = loadActiveAskJob();
+    return saved ? Math.max(0, Math.floor((Date.now() - saved.startedAtMs) / 1000)) : 0;
+  });
   const [highlightedChunkId, setHighlightedChunkId] = useState<string | null>(null);
 
   const [savedSessions, setSavedSessions] = useState<StudySessionRecord[]>([]);
@@ -272,8 +337,20 @@ export function AskSessionProvider({
   const [loadingSessionId, setLoadingSessionId] = useState<string | null>(null);
   const [deletingSessionId, setDeletingSessionId] = useState<string | null>(null);
 
-  const abortRef = useRef<AbortController | null>(null);
   const restoredOnBootRef = useRef(false);
+  const pollInFlightRef = useRef(false);
+  const activeJobRef = useRef<PersistedAskJob | null>(activeJob);
+  activeJobRef.current = activeJob;
+
+  const setQaMode = useCallback((mode: QAMode) => {
+    setQaModeState(mode);
+    saveQaMode(mode);
+  }, []);
+
+  // Persist Q&A history in localStorage whenever turns change (survives tab switch / reload / Chrome switch).
+  useEffect(() => {
+    savePersistedAskTurns(sanitizeTurnsForStorage(turns));
+  }, [turns]);
 
   const updateTurn = useCallback((turnId: string, updater: (turn: AskTurn) => AskTurn) => {
     setTurns((prev) => prev.map((t) => (t.id === turnId ? updater(t) : t)));
@@ -348,7 +425,7 @@ export function AskSessionProvider({
     [apiBase, inFlight, loadingSessionId]
   );
 
-  // Load real indexed topics from GET /topics (re-runs whenever vaultVersion increments after Indexing).
+  // Load real indexed topics from GET /topics.
   useEffect(() => {
     const controller = new AbortController();
     void getTopics(apiBase, controller.signal)
@@ -357,7 +434,7 @@ export function AskSessionProvider({
     return () => controller.abort();
   }, [apiBase, vaultVersion]);
 
-  // Load saved SQLite sessions and restore last open session on app startup.
+  // Load saved SQLite sessions and restore last open session on boot if local cache is empty.
   useEffect(() => {
     const controller = new AbortController();
     setLoadingSessions(true);
@@ -365,7 +442,12 @@ export function AskSessionProvider({
     void getSessions({ limit: 30 }, apiBase, controller.signal)
       .then((res) => {
         setSavedSessions(res.sessions);
-        if (!restoredOnBootRef.current && turns.length === 0 && activeSessionId === null) {
+        if (
+          !restoredOnBootRef.current &&
+          turns.length === 0 &&
+          activeSessionId === null &&
+          activeJobRef.current === null
+        ) {
           restoredOnBootRef.current = true;
           const lastId = loadLastSessionId();
           if (lastId && res.sessions.some((s) => s.session_id === lastId)) {
@@ -386,7 +468,7 @@ export function AskSessionProvider({
         }
       })
       .catch(() => {
-        // Backend may still be booting; user can refresh from the session switcher.
+        // Backend may still be booting.
       })
       .finally(() => {
         setLoadingSessions(false);
@@ -394,28 +476,188 @@ export function AskSessionProvider({
     return () => controller.abort();
   }, [apiBase]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  // Live elapsed timer while local LLM (`-np 1`) is generating.
-  useEffect(() => {
-    if (!inFlight) {
+  // Resilient poll of active background Q&A job (works across Chrome/app switching, tab switch, F5 reload).
+  const pollActiveJobOnce = useCallback(async () => {
+    const job = activeJobRef.current;
+    if (!job || pollInFlightRef.current) {
       return;
     }
-    const startedAt = Date.now();
-    setElapsedSec(0);
-    const id = window.setInterval(() => {
-      setElapsedSec(Math.floor((Date.now() - startedAt) / 1000));
-    }, 500);
-    return () => window.clearInterval(id);
-  }, [inFlight]);
+    pollInFlightRef.current = true;
+    try {
+      const snap = await getAskStatus(job.jobId, apiBase);
+      // Verify the job wasn't cleared or superseded while polling.
+      if (activeJobRef.current?.jobId !== job.jobId) {
+        return;
+      }
 
+      setActiveJobStage(snap.stage);
+      if (snap.status === "queued" || snap.status === "running") {
+        setTurns((prev) =>
+          prev.map((t) =>
+            t.id === job.turnId
+              ? {
+                  ...t,
+                  pending: true,
+                  jobStage: snap.stage,
+                  elapsedMs: snap.elapsed_ms,
+                }
+              : t
+          )
+        );
+        return;
+      }
+
+      // Terminal state reached: done / cancelled / error
+      saveActiveAskJob(null);
+      setActiveJob(null);
+      setActiveJobStage(null);
+
+      if (snap.status === "done" && snap.result) {
+        const res = snap.result;
+        if (res.session_id) {
+          setActiveSessionId(res.session_id);
+          saveLastSessionId(res.session_id);
+        }
+        setTurns((prev) =>
+          prev.map((t) =>
+            t.id === job.turnId
+              ? {
+                  ...t,
+                  pending: false,
+                  jobStage: "done",
+                  elapsedMs: res.elapsed_ms ?? snap.elapsed_ms,
+                  response: res,
+                  error: undefined,
+                  webSupplement: res.web_supplement ?? undefined,
+                  localSupplement: res.local_supplement ?? undefined,
+                }
+              : t
+          )
+        );
+        if (job.saveSession) {
+          void getSessions({ limit: 30 }, apiBase)
+            .then((listRes) => setSavedSessions(listRes.sessions))
+            .catch(() => {});
+        }
+      } else if (snap.status === "cancelled") {
+        setTurns((prev) =>
+          prev.map((t) =>
+            t.id === job.turnId
+              ? {
+                  ...t,
+                  pending: false,
+                  jobStage: "cancelled",
+                  elapsedMs: snap.elapsed_ms,
+                  error: "Bạn đã dừng yêu cầu đang chạy.",
+                }
+              : t
+          )
+        );
+      } else {
+        setTurns((prev) =>
+          prev.map((t) =>
+            t.id === job.turnId
+              ? {
+                  ...t,
+                  pending: false,
+                  jobStage: "error",
+                  elapsedMs: snap.elapsed_ms,
+                  error: snap.error || "Yêu cầu hỏi đáp nền gặp lỗi.",
+                }
+              : t
+          )
+        );
+      }
+    } catch (err: unknown) {
+      if (activeJobRef.current?.jobId !== job.jobId) {
+        return;
+      }
+      // If job no longer exists on server (e.g. backend restarted), stop polling cleanly.
+      if (err instanceof ApiClientError && err.code === "JOB_NOT_FOUND") {
+        saveActiveAskJob(null);
+        setActiveJob(null);
+        setActiveJobStage(null);
+        setTurns((prev) =>
+          prev.map((t) =>
+            t.id === job.turnId
+              ? {
+                  ...t,
+                  pending: false,
+                  jobStage: "error",
+                  error: err.userMessageVi,
+                }
+              : t
+          )
+        );
+      }
+      // Transient network hiccup: keep activeJob and retry on next poll or visibility wakeup.
+    } finally {
+      pollInFlightRef.current = false;
+    }
+  }, [apiBase]);
+
+  // Active polling loop + instant wakeup on visibilitychange / window focus (Chrome switch-back).
   useEffect(() => {
-    return () => {
-      abortRef.current?.abort();
+    if (!activeJob) {
+      return;
+    }
+
+    const updateTimer = () => {
+      setElapsedSec(Math.max(0, Math.floor((Date.now() - activeJob.startedAtMs) / 1000)));
     };
-  }, []);
+    updateTimer();
+    void pollActiveJobOnce();
+
+    const pollId = window.setInterval(() => {
+      void pollActiveJobOnce();
+    }, ASK_POLL_INTERVAL_MS);
+
+    const tickId = window.setInterval(updateTimer, 500);
+
+    const handleVisibilityOrFocus = () => {
+      if (document.visibilityState === "visible") {
+        updateTimer();
+        void pollActiveJobOnce();
+      }
+    };
+    const handleWindowFocus = () => {
+      updateTimer();
+      void pollActiveJobOnce();
+    };
+
+    document.addEventListener("visibilitychange", handleVisibilityOrFocus);
+    window.addEventListener("focus", handleWindowFocus);
+
+    return () => {
+      window.clearInterval(pollId);
+      window.clearInterval(tickId);
+      document.removeEventListener("visibilitychange", handleVisibilityOrFocus);
+      window.removeEventListener("focus", handleWindowFocus);
+    };
+  }, [activeJob, pollActiveJobOnce]);
 
   const stopRequest = useCallback(() => {
-    abortRef.current?.abort();
-  }, []);
+    const job = activeJobRef.current;
+    if (!job) {
+      return;
+    }
+    saveActiveAskJob(null);
+    setActiveJob(null);
+    setActiveJobStage(null);
+    setTurns((prev) =>
+      prev.map((t) =>
+        t.id === job.turnId
+          ? {
+              ...t,
+              pending: false,
+              jobStage: "cancelled",
+              error: "Bạn đã dừng yêu cầu đang chạy.",
+            }
+          : t
+      )
+    );
+    void postAskCancel(job.jobId, apiBase).catch(() => {});
+  }, [apiBase]);
 
   const resetSession = useCallback(() => {
     if (inFlight) {
@@ -425,7 +667,6 @@ export function AskSessionProvider({
     saveLastSessionId(null);
     setTurns([]);
     setHighlightedChunkId(null);
-    setRemainingWebQuota(MAX_WEB_FETCHES_PER_SESSION);
   }, [inFlight]);
 
   const deleteSavedSession = useCallback(
@@ -443,7 +684,6 @@ export function AskSessionProvider({
           saveLastSessionId(null);
           setTurns([]);
           setHighlightedChunkId(null);
-          setRemainingWebQuota(MAX_WEB_FETCHES_PER_SESSION);
         }
       } catch (err: unknown) {
         if (err instanceof ApiClientError) {
@@ -459,7 +699,7 @@ export function AskSessionProvider({
   );
 
   const submitQuestion = useCallback(async () => {
-    if (inFlight) {
+    if (activeJobRef.current !== null) {
       return;
     }
     const cleanQuestion = draftQuestion.trim();
@@ -467,19 +707,36 @@ export function AskSessionProvider({
       return;
     }
 
-    const controller = new AbortController();
-    abortRef.current = controller;
-    setInFlight(true);
-    setHighlightedChunkId(null);
-
-    const startedAt = performance.now();
-    const turnId = `turn-${Date.now()}`;
+    const startedAtMs = Date.now();
+    const turnId = `turn-${startedAtMs}`;
     const subjectLabel = formatSubjectLabel(selectedTopic);
     const boundedHistory = buildBoundedHistory(turns);
     const currentMode = qaMode;
 
+    setHighlightedChunkId(null);
+    setDraftQuestion("");
+
+    // Prepend live pending card at the VERY TOP (newest-first) and scroll smoothly to top.
+    setTurns((prev) => [
+      {
+        id: turnId,
+        question: cleanQuestion,
+        subjectLabel,
+        elapsedMs: 0,
+        mode: currentMode,
+        pending: true,
+        jobStage: "queued",
+        startedAtMs,
+      },
+      ...prev,
+    ]);
+    const workspaceEl = document.querySelector(".workspace");
+    if (workspaceEl && typeof workspaceEl.scrollTo === "function") {
+      workspaceEl.scrollTo({ top: 0, behavior: "smooth" });
+    }
+
     try {
-      const res = await postAsk(
+      const started = await postAskAsync(
         {
           question: cleanQuestion,
           subject: selectedTopic === ALL_TOPICS_VALUE ? null : selectedTopic,
@@ -489,64 +746,58 @@ export function AskSessionProvider({
           save_session: saveSession,
           mode: currentMode,
           history: boundedHistory,
+          async_mode: true,
+          auto_supplement: currentMode === "hybrid",
         },
-        apiBase,
-        controller.signal
+        apiBase
       );
 
-      if (res.session_id) {
-        setActiveSessionId(res.session_id);
-        saveLastSessionId(res.session_id);
-      }
-      if (typeof res.remaining_web_quota === "number") {
-        setRemainingWebQuota(res.remaining_web_quota);
-      }
-
-      setTurns((prev) => [
-        ...prev,
-        {
-          id: turnId,
-          question: cleanQuestion,
-          subjectLabel,
-          elapsedMs: Math.round(performance.now() - startedAt),
-          mode: currentMode,
-          response: res,
-        },
-      ]);
-      setDraftQuestion("");
-
-      if (saveSession) {
-        void getSessions({ limit: 30 }, apiBase)
-          .then((listRes) => setSavedSessions(listRes.sessions))
-          .catch(() => {
-            // Non-blocking session list refresh.
-          });
-      }
+      const job: PersistedAskJob = {
+        jobId: started.job_id,
+        turnId,
+        question: cleanQuestion,
+        subjectLabel,
+        mode: currentMode,
+        startedAtMs,
+        saveSession,
+      };
+      saveActiveAskJob(job);
+      setActiveJob(job);
+      setActiveJobStage(started.stage);
+      setTurns((prev) =>
+        prev.map((t) =>
+          t.id === turnId
+            ? {
+                ...t,
+                jobId: started.job_id,
+                jobStage: started.stage,
+              }
+            : t
+        )
+      );
     } catch (err: unknown) {
       const message =
         err instanceof ApiClientError
           ? err.userMessageVi
           : "Đã xảy ra lỗi không xác định khi gửi câu hỏi.";
-      setTurns((prev) => [
-        ...prev,
-        {
-          id: turnId,
-          question: cleanQuestion,
-          subjectLabel,
-          elapsedMs: Math.round(performance.now() - startedAt),
-          mode: currentMode,
-          error: message,
-        },
-      ]);
-    } finally {
-      abortRef.current = null;
-      setInFlight(false);
+      setTurns((prev) =>
+        prev.map((t) =>
+          t.id === turnId
+            ? {
+                ...t,
+                pending: false,
+                jobStage: "error",
+                elapsedMs: Date.now() - startedAtMs,
+                error: message,
+              }
+            : t
+        )
+      );
     }
   }, [
     activeSessionId,
     apiBase,
     draftQuestion,
-    inFlight,
     llmUrl,
     qaMode,
     saveSession,
@@ -600,6 +851,71 @@ export function AskSessionProvider({
     [apiBase, llmUrl, turns, updateTurn]
   );
 
+  const retryWebSupplement = useCallback(
+    async (turnId: string) => {
+      const target = turns.find((t) => t.id === turnId);
+      if (!target || target.webSupplementLoading) {
+        return;
+      }
+      updateTurn(turnId, (t) => ({
+        ...t,
+        webSupplementLoading: true,
+        webSupplementError: null,
+        webPreviewError: null,
+      }));
+      try {
+        const preview = await postWebPreview(
+          {
+            question: target.question,
+            missing_aspects: target.response?.missing_aspects ?? [],
+            session_id: activeSessionId,
+            local_satisfied: false,
+          },
+          apiBase
+        );
+        if (!preview.allowed || !preview.sanitized_query) {
+          updateTurn(turnId, (t) => ({
+            ...t,
+            webSupplementLoading: false,
+            webSupplementError: preview.reason || "Không thể tra cứu Web cho câu hỏi này.",
+          }));
+          return;
+        }
+        const res = await postWebSupplement(
+          {
+            sanitized_query: preview.sanitized_query,
+            confirmed: true,
+            session_id: activeSessionId,
+            question: target.question,
+            missing_aspects: target.response?.missing_aspects ?? [],
+            llm_url: llmUrl.trim() || null,
+          },
+          apiBase
+        );
+        updateTurn(turnId, (t) => ({
+          ...t,
+          webPreview: null,
+          webSupplement: res,
+          webSupplementLoading: false,
+          webSupplementError: null,
+          webSavedFilename: null,
+          webSaveError: null,
+        }));
+      } catch (err: unknown) {
+        const message =
+          err instanceof ApiClientError
+            ? err.userMessageVi
+            : "Tra cứu Web thất bại (có thể đang mất kết nối mạng).";
+        updateTurn(turnId, (t) => ({
+          ...t,
+          webSupplementLoading: false,
+          webSupplementError: message,
+        }));
+      }
+    },
+    [activeSessionId, apiBase, llmUrl, turns, updateTurn]
+  );
+
   const requestWebPreview = useCallback(
     async (turnId: string) => {
       const target = turns.find((t) => t.id === turnId);
@@ -627,7 +943,6 @@ export function AskSessionProvider({
           },
           apiBase
         );
-        setRemainingWebQuota(preview.remaining_quota);
         updateTurn(turnId, (t) => ({
           ...t,
           webPreview: preview,
@@ -685,7 +1000,6 @@ export function AskSessionProvider({
           },
           apiBase
         );
-        setRemainingWebQuota(res.remaining_quota);
         updateTurn(turnId, (t) => ({
           ...t,
           webPreview: null,
@@ -699,7 +1013,7 @@ export function AskSessionProvider({
         const message =
           err instanceof ApiClientError
             ? err.userMessageVi
-            : "Tra cứu Web 1 chiều thất bại.";
+            : "Tra cứu Web thất bại.";
         updateTurn(turnId, (t) => ({
           ...t,
           webSupplementLoading: false,
@@ -766,10 +1080,10 @@ export function AskSessionProvider({
   return (
     <AskSessionContext.Provider
       value={{
+        apiBase,
         qaMode,
         setQaMode,
         webFetchEnabled,
-        remainingWebQuota,
         selectedTopic,
         setSelectedTopic,
         availableTopics,
@@ -782,6 +1096,7 @@ export function AskSessionProvider({
         activeSessionId,
         turns,
         inFlight,
+        activeJobStage,
         elapsedSec,
         highlightedChunkId,
         setHighlightedChunkId,
@@ -796,6 +1111,7 @@ export function AskSessionProvider({
         deleteSavedSession,
         submitQuestion,
         requestLocalSupplement,
+        retryWebSupplement,
         requestWebPreview,
         cancelWebPreview,
         confirmWebSupplement,
@@ -812,7 +1128,7 @@ export function AskSessionProvider({
 export function useAskSession(): AskSessionContextValue {
   const ctx = useContext(AskSessionContext);
   if (!ctx) {
-    throw new Error("useAskSession must be used inside AskSessionProvider.");
+    throw new Error("useAskSession must be used inside <AskSessionProvider>.");
   }
   return ctx;
 }

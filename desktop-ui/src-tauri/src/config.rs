@@ -5,6 +5,11 @@ use tauri::{AppHandle, Manager};
 
 pub const DEFAULT_API_PORT: u16 = 8765;
 pub const DEFAULT_LLM_PORT: u16 = 8080;
+pub const CURRENT_CONFIG_VERSION: u32 = 2;
+
+fn default_allow_web_fetch() -> bool {
+    true
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
@@ -13,8 +18,10 @@ pub struct AppConfig {
     pub model_path: String,
     #[serde(default)]
     pub inbox_path: String,
-    #[serde(default)]
+    #[serde(default = "default_allow_web_fetch")]
     pub allow_web_fetch: bool,
+    #[serde(default)]
+    pub config_version: u32,
     pub api_port: u16,
     pub llm_port: u16,
 }
@@ -28,7 +35,8 @@ impl AppConfig {
             db_path: db_file.to_string_lossy().to_string(),
             model_path: String::new(),
             inbox_path: String::new(),
-            allow_web_fetch: false,
+            allow_web_fetch: true,
+            config_version: CURRENT_CONFIG_VERSION,
             api_port: DEFAULT_API_PORT,
             llm_port: DEFAULT_LLM_PORT,
         }
@@ -48,6 +56,12 @@ impl AppConfig {
         }
         self.model_path = self.model_path.trim().to_string();
         self.inbox_path = self.inbox_path.trim().to_string();
+        // Upgrade legacy pre-v2 saved configs (where allow_web_fetch defaulted to false)
+        // so Hybrid Web Search works immediately out of the box.
+        if self.config_version < CURRENT_CONFIG_VERSION {
+            self.allow_web_fetch = true;
+            self.config_version = CURRENT_CONFIG_VERSION;
+        }
         if self.api_port == 0 {
             self.api_port = DEFAULT_API_PORT;
         }
@@ -116,7 +130,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_legacy_config_json_defaults_allow_web_fetch_false() {
+    fn test_legacy_config_json_defaults_allow_web_fetch_true() {
         let legacy_json = r#"{
             "vault_path": "D:\\ScholarDesk\\Vault",
             "db_path": "D:\\ScholarDesk\\data\\scholardesk.db",
@@ -127,18 +141,51 @@ mod tests {
 
         let parsed: AppConfig =
             serde_json::from_str(legacy_json).expect("legacy config.json must deserialize");
-        assert!(!parsed.allow_web_fetch);
+        assert!(parsed.allow_web_fetch);
         assert!(parsed.inbox_path.is_empty());
         assert_eq!(parsed.api_port, 8765);
         assert_eq!(parsed.llm_port, 8080);
     }
 
     #[test]
-    fn test_default_config_sets_allow_web_fetch_false() {
+    fn test_default_config_enables_hybrid_web_fetch() {
         let cfg = AppConfig::default_for_dir(Path::new("C:\\Temp\\ScholarDesk"));
-        assert!(!cfg.allow_web_fetch);
+        assert!(cfg.allow_web_fetch);
+        assert_eq!(cfg.config_version, CURRENT_CONFIG_VERSION);
         let roundtrip: AppConfig =
             serde_json::from_str(&serde_json::to_string(&cfg).unwrap()).unwrap();
-        assert!(!roundtrip.allow_web_fetch);
+        assert!(roundtrip.allow_web_fetch);
+    }
+
+    #[test]
+    fn test_legacy_saved_false_upgrades_to_enabled_while_v2_opt_out_is_preserved() {
+        let legacy_false = r#"{
+            "vault_path": "D:\\ScholarDesk\\Vault",
+            "db_path": "D:\\ScholarDesk\\data\\scholardesk.db",
+            "model_path": "",
+            "allow_web_fetch": false,
+            "api_port": 8765,
+            "llm_port": 8080
+        }"#;
+        let upgraded = serde_json::from_str::<AppConfig>(legacy_false)
+            .unwrap()
+            .sanitized(Path::new("C:\\Temp\\ScholarDesk"));
+        assert!(upgraded.allow_web_fetch);
+        assert_eq!(upgraded.config_version, CURRENT_CONFIG_VERSION);
+
+        let explicit_v2_off = r#"{
+            "vault_path": "D:\\ScholarDesk\\Vault",
+            "db_path": "D:\\ScholarDesk\\data\\scholardesk.db",
+            "model_path": "",
+            "allow_web_fetch": false,
+            "config_version": 2,
+            "api_port": 8765,
+            "llm_port": 8080
+        }"#;
+        let preserved = serde_json::from_str::<AppConfig>(explicit_v2_off)
+            .unwrap()
+            .sanitized(Path::new("C:\\Temp\\ScholarDesk"));
+        assert!(!preserved.allow_web_fetch);
+        assert_eq!(preserved.config_version, CURRENT_CONFIG_VERSION);
     }
 }

@@ -22,8 +22,10 @@ QA_SYSTEM_PROMPT: str = (
     "Answer the user's question strictly using ONLY the provided retrieved document chunks "
     "for the requested academic subject. "
     "Return a single strict JSON GroundedAnswer object matching the provided schema and grammar. "
-    "Every factual claim in answer_markdown MUST include an inline citation in the exact format "
-    "[filename - Page X] (or [filename - Page X..Y] when a chunk spans multiple pages). "
+    "CRITICAL CITATION RULE: Every retrieved chunk includes an exact pre-formatted `citation_tag` "
+    "such as [filename - Page X]. You MUST copy that exact `citation_tag` verbatim into EVERY "
+    "paragraph of answer_markdown (including the very first paragraph). Never omit the extension "
+    "or translate 'Page' into another word. "
     "Every object in the citations array MUST copy the exact chunk_id, filename, rel_path, "
     "page_number (equal to page_start), page_start, page_end, and a verbatim quote_span "
     "(1..300 characters) from the retrieved chunks provided in this turn. "
@@ -127,6 +129,7 @@ def build_qa_user_prompt(
     chunk_payloads = [
         {
             "chunk_id": hit.chunk_id,
+            "citation_tag": f"[{hit.filename} - Page {hit.page_start}]",
             "filename": hit.filename,
             "page_end": hit.page_end,
             "page_number": hit.page_number,

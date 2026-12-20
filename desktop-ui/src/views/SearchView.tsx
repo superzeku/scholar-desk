@@ -1,6 +1,11 @@
 import { useEffect, useRef, useState } from "react";
 import { ApiClientError, getTopics, postSearch } from "../api/client";
 import type { DocType, RetrievalHit } from "../api/types";
+import {
+  CitationDrawer,
+  type CitationInspectorTarget,
+} from "../components/CitationDrawer";
+import { useI18n } from "../i18n/I18nContext";
 
 interface SearchViewProps {
   apiBase: string;
@@ -8,18 +13,8 @@ interface SearchViewProps {
 
 const ALL_TOPICS_VALUE = "all";
 
-const DOC_TYPES: Array<{ value: "" | DocType; label: string }> = [
-  { value: "", label: "Tất cả loại tài liệu" },
-  { value: "lecture", label: "Bài giảng (lecture)" },
-  { value: "paper", label: "Bài báo (paper)" },
-  { value: "textbook", label: "Giáo trình (textbook)" },
-  { value: "assignment", label: "Bài tập (assignment)" },
-  { value: "notes", label: "Ghi chú (notes)" },
-  { value: "syllabus", label: "Đề cương (syllabus)" },
-  { value: "other", label: "Khác (other)" },
-];
-
 export function SearchView({ apiBase }: SearchViewProps) {
+  const { t } = useI18n();
   const [query, setQuery] = useState("");
   const [selectedTopic, setSelectedTopic] = useState<string>(ALL_TOPICS_VALUE);
   const [availableTopics, setAvailableTopics] = useState<string[]>([]);
@@ -30,8 +25,20 @@ export function SearchView({ apiBase }: SearchViewProps) {
   const [searchedScope, setSearchedScope] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [inspectorTarget, setInspectorTarget] = useState<CitationInspectorTarget | null>(null);
 
   const abortRef = useRef<AbortController | null>(null);
+
+  const docTypes: Array<{ value: "" | DocType; label: string }> = [
+    { value: "", label: t.search.docTypeAll },
+    { value: "lecture", label: t.search.docTypeLecture },
+    { value: "paper", label: t.search.docTypePaper },
+    { value: "textbook", label: t.search.docTypeTextbook },
+    { value: "assignment", label: t.search.docTypeAssignment },
+    { value: "notes", label: t.search.docTypeNotes },
+    { value: "syllabus", label: t.search.docTypeSyllabus },
+    { value: "other", label: t.search.docTypeOther },
+  ];
 
   useEffect(() => {
     const controller = new AbortController();
@@ -69,7 +76,7 @@ export function SearchView({ apiBase }: SearchViewProps) {
         controller.signal
       );
       setHits(res.hits);
-      setSearchedScope(res.subject === ALL_TOPICS_VALUE ? "Tất cả tài liệu" : res.subject);
+      setSearchedScope(res.subject === ALL_TOPICS_VALUE ? t.search.allDocuments : res.subject);
     } catch (err: unknown) {
       setHits([]);
       setSearchedScope(null);
@@ -78,7 +85,7 @@ export function SearchView({ apiBase }: SearchViewProps) {
           setError(err.userMessageVi);
         }
       } else {
-        setError("Lỗi không xác định khi tìm kiếm tài liệu.");
+        setError(t.citation.loadError);
       }
     } finally {
       setLoading(false);
@@ -89,24 +96,21 @@ export function SearchView({ apiBase }: SearchViewProps) {
     <div className="workspace-inner">
       <div className="page-header">
         <div>
-          <h1 className="page-title">Tìm kiếm trong thư viện</h1>
-          <p className="page-subtitle">
-            Tra cứu nhanh khái niệm, đoạn trích, thuật ngữ hoặc số trang trên toàn bộ tài liệu học
-            tập ngoại tuyến của bạn (Vector + BM25 cục bộ).
-          </p>
+          <h1 className="page-title">{t.search.pageTitle}</h1>
+          <p className="page-subtitle">{t.search.pageSubtitle}</p>
         </div>
       </div>
 
       <form className="card field-stack" onSubmit={(e) => void handleSearch(e)}>
         <div className="field">
-          <label htmlFor="search-query">Từ khóa hoặc câu truy vấn</label>
+          <label htmlFor="search-query">{t.search.queryLabel}</label>
           <div className="input-inline-row">
             <input
               id="search-query"
               className="input"
               value={query}
               onChange={(e) => setQuery(e.target.value)}
-              placeholder="Nhập từ khóa, khái niệm, định lý, tác giả hoặc nội dung cần tìm..."
+              placeholder={t.search.queryPlaceholder}
               required
             />
             <button
@@ -114,14 +118,14 @@ export function SearchView({ apiBase }: SearchViewProps) {
               className="btn btn-primary"
               disabled={loading || !query.trim()}
             >
-              {loading ? "Đang tìm..." : "Tìm kiếm"}
+              {loading ? t.search.searching : t.search.searchBtn}
             </button>
           </div>
         </div>
 
         <div className="filter-bar">
           <label htmlFor="search-topic-select" className="card-muted">
-            Chủ đề:
+            {t.search.topicLabel}
           </label>
           <select
             id="search-topic-select"
@@ -129,7 +133,7 @@ export function SearchView({ apiBase }: SearchViewProps) {
             value={selectedTopic}
             onChange={(e) => setSelectedTopic(e.target.value)}
           >
-            <option value={ALL_TOPICS_VALUE}>Tất cả tài liệu</option>
+            <option value={ALL_TOPICS_VALUE}>{t.search.allDocuments}</option>
             {availableTopics.map((topic) => (
               <option key={topic} value={topic}>
                 {topic}
@@ -138,7 +142,7 @@ export function SearchView({ apiBase }: SearchViewProps) {
           </select>
 
           <label htmlFor="search-doctype" className="card-muted">
-            Loại:
+            {t.search.typeLabel}
           </label>
           <select
             id="search-doctype"
@@ -146,7 +150,7 @@ export function SearchView({ apiBase }: SearchViewProps) {
             value={docType}
             onChange={(e) => setDocType(e.target.value as "" | DocType)}
           >
-            {DOC_TYPES.map((opt) => (
+            {docTypes.map((opt) => (
               <option key={opt.value || "all"} value={opt.value}>
                 {opt.label}
               </option>
@@ -172,35 +176,59 @@ export function SearchView({ apiBase }: SearchViewProps) {
 
       {searchedScope !== null && !error && (
         <div className="card-muted">
-          Tìm thấy <strong>{hits.length}</strong> đoạn khớp trong phạm vi{" "}
+          {t.search.foundPrefix} <strong>{hits.length}</strong> {t.search.foundMiddle}{" "}
           <code className="mono">{searchedScope}</code>.
         </div>
       )}
 
       {searchedScope !== null && hits.length === 0 && !loading && !error && (
-        <div className="empty-state">
-          Không tìm thấy đoạn văn bản nào khớp với truy vấn trong phạm vi này.
-        </div>
+        <div className="empty-state">{t.search.emptyResults}</div>
       )}
 
       <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
         {hits.map((hit) => {
           const pageLabel =
             hit.page_start === hit.page_end
-              ? `Trang/Slide ${hit.page_start}`
-              : `Trang/Slide ${hit.page_start}–${hit.page_end}`;
+              ? `${t.search.pageSlide} ${hit.page_start}`
+              : `${t.search.pageSlide} ${hit.page_start}–${hit.page_end}`;
           return (
-            <div key={hit.chunk_id} className="card" style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+            <div
+              key={hit.chunk_id}
+              className="card"
+              style={{ display: "flex", flexDirection: "column", gap: 8 }}
+            >
               <div className="row-between">
                 <div className="citation-path mono">{hit.rel_path}</div>
                 <div className="row-gap">
                   <span className="badge mono">{hit.subject}</span>
                   <span className="badge">{pageLabel}</span>
                   <span className="badge">{hit.doc_type}</span>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    onClick={() =>
+                      setInspectorTarget({
+                        relPath: hit.rel_path,
+                        filename: hit.filename,
+                        page: hit.page_start,
+                        quoteSpan: hit.text.slice(0, 220),
+                        queryTerms: query,
+                      })
+                    }
+                  >
+                    {t.search.inspectPage}
+                  </button>
                 </div>
               </div>
 
-              <p style={{ margin: 0, fontSize: 13.5, color: "var(--text-primary)", whiteSpace: "pre-wrap" }}>
+              <p
+                style={{
+                  margin: 0,
+                  fontSize: 13.5,
+                  color: "var(--text-primary)",
+                  whiteSpace: "pre-wrap",
+                }}
+              >
                 {hit.text}
               </p>
 
@@ -215,6 +243,12 @@ export function SearchView({ apiBase }: SearchViewProps) {
           );
         })}
       </div>
+
+      <CitationDrawer
+        apiBase={apiBase}
+        target={inspectorTarget}
+        onClose={() => setInspectorTarget(null)}
+      />
     </div>
   );
 }

@@ -18,6 +18,7 @@ export interface TauriAppConfig {
   model_path: string;
   inbox_path: string;
   allow_web_fetch: boolean;
+  config_version?: number;
   api_port: number;
   llm_port: number;
 }
@@ -273,6 +274,12 @@ export async function saveWebNoteToInbox(
     inboxDir,
     title,
     content,
+  });
+}
+
+export async function openVaultFile(relPath: string): Promise<void> {
+  return invoke<void>("open_vault_file", {
+    relPath,
   });
 }
 

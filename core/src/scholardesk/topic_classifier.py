@@ -60,7 +60,7 @@ FAST_DRY_RUN_SNIPPET_PAGES = 1
 FAST_DRY_RUN_PPTX_SNIPPET_PAGES = 2
 FAST_DRY_RUN_SNIPPET_CHARS = 4096
 FAST_DRY_RUN_MAX_FILE_BYTES = 20 * 1024 * 1024  # 20 MiB fast Dry-Run content extraction cap
-FAST_DRY_RUN_MAX_OFFICE_ARCHIVE_BYTES = 100 * 1024 * 1024  # 100 MiB cap for O(1) ZIP central-dir PPTX/DOCX XML reads
+FAST_DRY_RUN_MAX_OFFICE_ARCHIVE_BYTES = 256 * 1024 * 1024  # 256 MiB cap for O(1) ZIP central-dir PPTX/DOCX XML reads
 DEFAULT_CLASSIFY_WORKERS: int = min(8, max(2, os.cpu_count() or 2))
 DEFAULT_FAST_PATH_CONFIDENCE_THRESHOLD = 0.75
 DEFAULT_FAST_PATH_MIN_MARGIN = 0.15
@@ -465,11 +465,15 @@ def propose_clean_filename(
         raise ValueError(f"max_length must be >= 8; got {max_length}.")
     if not isinstance(filename, str) or not filename.strip():
         raise ValueError("Filename must be a non-empty string.")
-    if "\x00" in filename or "/" in filename or "\\" in filename or ".." in filename or ":" in filename:
+    if "\x00" in filename or "/" in filename or "\\" in filename or ":" in filename:
         raise ValueError(f"Path traversal or forbidden characters in filename: '{filename}'.")
 
     cleaned_input = filename.strip()
-    if cleaned_input in (".", "..") or cleaned_input.startswith("."):
+    if (
+        cleaned_input in (".", "..")
+        or cleaned_input.startswith(".")
+        or ".." in PurePosixPath(cleaned_input).parts
+    ):
         raise ValueError(f"Hidden or dot-only filename is not allowed: '{filename}'.")
 
     path_obj = PurePosixPath(cleaned_input)
@@ -666,10 +670,9 @@ def sanitize_smart_title_filename(
         return None
 
     candidate = raw_title.strip()
-    if any(bad in candidate for bad in ("/", "\\", "..", "\x00", ":")):
-        # Allow colons inside document titles ("Chapter 15: Assembly Language") by replacing with space
-        if any(bad in candidate for bad in ("/", "\\", "..", "\x00")):
-            return None
+    if any(bad in candidate for bad in ("/", "\\", "\x00")) or candidate in (".", ".."):
+        return None
+    if ":" in candidate:
         candidate = candidate.replace(":", " ")
 
     # Strip matching extension if LLM accidentally echoed it

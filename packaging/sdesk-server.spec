@@ -25,17 +25,31 @@ datas: list[tuple[str, str]] = []
 binaries: list[tuple[str, str]] = []
 hiddenimports: list[str] = []
 
-# Collect all ScholarDesk internal modules
+# Collect all ScholarDesk internal modules and ddgs metasearch engines
 hiddenimports.extend(collect_submodules("scholardesk"))
+hiddenimports.extend(collect_submodules("ddgs"))
+
+# ddgs discovers engines dynamically via pkgutil.iter_modules(ddgs.engines.__path__),
+# so its .py engine files MUST be co-located on disk inside the frozen bundle.
+datas.extend(collect_data_files("ddgs", include_py_files=True))
+binaries.extend(collect_dynamic_libs("ddgs"))
 
 # Collect native libraries and data files for verified pyproject.toml dependencies
 # without triggering optional ML/cloud integration submodules (pandas, datasets, botocore, etc.)
-for pkg_name in ("lancedb", "pyarrow", "pydantic", "pydantic_core", "pymupdf"):
+for pkg_name in ("primp", "lxml", "click", "lancedb", "pyarrow", "pydantic", "pydantic_core", "pymupdf"):
     datas.extend(collect_data_files(pkg_name, include_py_files=False))
     binaries.extend(collect_dynamic_libs(pkg_name))
 
 hiddenimports.extend(
     [
+        "click",
+        "ddgs",
+        "ddgs.ddgs",
+        "ddgs.exceptions",
+        "lxml",
+        "lxml.etree",
+        "lxml.html",
+        "primp",
         "lancedb",
         "lancedb._lancedb",
         "lancedb.db",
@@ -77,7 +91,6 @@ EXCLUDES = [
     "cv2",
     "PIL",
     "pygame",
-    "lxml",
     "botocore",
     "boto3",
     "s3fs",

@@ -313,7 +313,13 @@ class QAResponse(StrictSchema):
     missing_aspects: list[str] = Field(default_factory=list)
     can_use_local_supplement: bool = False
     can_use_web_supplement: bool = False
-    remaining_web_quota: int = Field(default=0, ge=0)
+    remaining_web_quota: int | None = Field(default=None, ge=0)
+    web_supplement: WebSupplementResponse | None = None
+    local_supplement: LocalSupplementResponse | None = None
+    zone3_source: Literal["none", "web", "local_offline_fallback"] = "none"
+    zone3_fallback_reason: str | None = None
+    cache_hit: bool = False
+    elapsed_ms: int = Field(default=0, ge=0)
 
 
 class LocalSupplementRequest(StrictSchema):
@@ -336,12 +342,14 @@ class LocalSupplementResponse(StrictSchema):
 
 
 class WebSource(StrictSchema):
-    """Single read-only academic/reference web source returned by allowlisted GET fetch."""
+    """Single read-only academic/reference web source returned by web search & deep reader."""
 
     title: str = Field(min_length=1, max_length=300)
     domain: str = Field(min_length=1, max_length=128)
     url: str = Field(min_length=1, max_length=1000)
     snippet: str = Field(min_length=1, max_length=1200)
+    content: str | None = Field(default=None, max_length=2000)
+    deep_fetched: bool = False
 
 
 class WebPreviewRequest(StrictSchema):
@@ -360,7 +368,7 @@ class WebPreviewResponse(StrictSchema):
     allowed: bool
     sanitized_query: str = ""
     target_domains: list[str] = Field(default_factory=list)
-    remaining_quota: int = Field(ge=0)
+    remaining_quota: int | None = Field(default=None, ge=0)
     reason: str = ""
 
 
@@ -376,14 +384,15 @@ class WebSupplementRequest(StrictSchema):
 
 
 class WebSupplementResponse(StrictSchema):
-    """Strict response contract for locally summarized allowlisted web excerpts (never Vault GROUNDED)."""
+    """Strict response contract for locally summarized web excerpts (never Vault GROUNDED)."""
 
     ok: Literal[True] = True
     label: WebSupplementLabel = "WEB_EXTERNAL_UNVERIFIED"
     sanitized_query: str = Field(min_length=1)
     summary: str = Field(min_length=1)
     sources: list[WebSource] = Field(default_factory=list)
-    remaining_quota: int = Field(ge=0)
+    deep_fetched_count: int = Field(default=0, ge=0)
+    remaining_quota: int | None = Field(default=None, ge=0)
     warning: str = Field(min_length=1)
     elapsed_ms: int = Field(ge=0)
 
@@ -403,3 +412,6 @@ class SaveInboxNoteResponse(StrictSchema):
     filename: str = Field(min_length=1)
     saved_path: str = Field(min_length=1)
     inbox_dir: str = Field(min_length=1)
+
+
+QAResponse.model_rebuild()

@@ -4,7 +4,8 @@
  * Security invariant:
  * - NEVER uses `dangerouslySetInnerHTML`.
  * - All raw HTML tags in `answer_markdown` are rendered strictly as escaped plain text.
- * - Highlights inline `[filename - Page X]` citations as interactive buttons tied to `citations`.
+ * - Renders inline `[filename - Page X]` citations as clickable buttons tied to `citations`,
+ *   subtle `[1]` / `[2]` web source badges, headings, lists, fenced code blocks, and compact tables.
  */
 
 import { Fragment, type ReactNode } from "react";
@@ -13,11 +14,11 @@ import type { Citation } from "../api/types";
 interface SafeMarkdownProps {
   markdown: string;
   citations?: Citation[];
-  onSelectCitation?: (chunkId: string) => void;
+  onSelectCitation?: (citation: Citation) => void;
 }
 
 const INLINE_TOKEN_RE =
-  /(\[[^\[\]]+\s-\s(?:Page|Trang)\s+\d+(?:\s*[-–]\s*\d+)?\]|`[^`]+`|\*\*[^*]+\*\*|\*[^*]+\*)/gi;
+  /(\[[^\[\]]+\s-\s(?:Page|Trang)\s+\d+(?:\s*[-–]\s*\d+)?\]|\[\d{1,2}\]|`[^`]+`|\*\*[^*]+\*\*|\*[^*]+\*)/gi;
 
 function findMatchingCitation(token: string, citations: Citation[]): Citation | undefined {
   const inner = token.slice(1, -1).trim();
@@ -35,10 +36,32 @@ function findMatchingCitation(token: string, citations: Citation[]): Citation | 
   );
 }
 
+function isTableSeparatorLine(line: string): boolean {
+  const trimmed = line.trim();
+  if (!trimmed.includes("|") || !trimmed.includes("-")) {
+    return false;
+  }
+  const cells = trimmed
+    .replace(/^\|/, "")
+    .replace(/\|$/, "")
+    .split("|")
+    .map((c) => c.trim());
+  return cells.length >= 2 && cells.every((c) => /^:?-{2,}:?$/.test(c));
+}
+
+function splitTableRow(line: string): string[] {
+  return line
+    .trim()
+    .replace(/^\|/, "")
+    .replace(/\|$/, "")
+    .split("|")
+    .map((c) => c.trim());
+}
+
 function renderInline(
   text: string,
   citations: Citation[],
-  onSelectCitation?: (chunkId: string) => void
+  onSelectCitation?: (citation: Citation) => void
 ): ReactNode[] {
   const nodes: ReactNode[] = [];
   let lastIndex = 0;
@@ -51,7 +74,13 @@ function renderInline(
       nodes.push(<Fragment key={`t-${keyIdx++}`}>{text.slice(lastIndex, start)}</Fragment>);
     }
 
-    if (token.startsWith("[") && token.endsWith("]")) {
+    if (/^\[\d{1,2}\]$/.test(token)) {
+      nodes.push(
+        <span key={`wc-${keyIdx++}`} className="web-cite-ref mono">
+          {token}
+        </span>
+      );
+    } else if (token.startsWith("[") && token.endsWith("]")) {
       const matched = findMatchingCitation(token, citations);
       if (matched && onSelectCitation) {
         nodes.push(
@@ -59,8 +88,8 @@ function renderInline(
             key={`c-${keyIdx++}`}
             type="button"
             className="citation-chip"
-            onClick={() => onSelectCitation(matched.chunk_id)}
-            title={`${matched.rel_path} (Trang ${matched.page_start})`}
+            onClick={() => onSelectCitation(matched)}
+            title={`${matched.rel_path} · Page ${matched.page_start}`}
           >
             {token}
           </button>
@@ -96,7 +125,8 @@ function renderInline(
 }
 
 export function SafeMarkdown({ markdown, citations = [], onSelectCitation }: SafeMarkdownProps) {
-  const lines = markdown.replace(/\r\n/g, "\n").split("\n");
+  const safeText = typeof markdown === "string" ? markdown : "";
+  const lines = safeText.replace(/\r\n/g, "\n").split("\n");
   const blocks: ReactNode[] = [];
   let i = 0;
   let blockKey = 0;
@@ -125,6 +155,44 @@ export function SafeMarkdown({ markdown, citations = [], onSelectCitation }: Saf
 
     if (!line.trim()) {
       i += 1;
+      continue;
+    }
+
+    // Markdown table (header row + separator row + 0..N body rows)
+    if (line.includes("|") && i + 1 < lines.length && isTableSeparatorLine(lines[i + 1] ?? "")) {
+      const headers = splitTableRow(line);
+      i += 2; // skip header & separator
+      const rows: string[][] = [];
+      while (i < lines.length && (lines[i] ?? "").includes("|") && (lines[i] ?? "").trim() !== "") {
+        rows.push(splitTableRow(lines[i] ?? ""));
+        i += 1;
+      }
+      blocks.push(
+        <div key={`tbl-${blockKey++}`} className="md-table-wrap">
+          <table className="md-table">
+            <thead>
+              <tr>
+                {headers.map((cell, cIdx) => (
+                  <th key={`th-${cIdx}`}>{renderInline(cell, citations, onSelectCitation)}</th>
+                ))}
+              </tr>
+            </thead>
+            {rows.length > 0 && (
+              <tbody>
+                {rows.map((row, rIdx) => (
+                  <tr key={`tr-${rIdx}`}>
+                    {headers.map((_, cIdx) => (
+                      <td key={`td-${rIdx}-${cIdx}`}>
+                        {renderInline(row[cIdx] ?? "", citations, onSelectCitation)}
+                      </td>
+                    ))}
+                  </tr>
+                ))}
+              </tbody>
+            )}
+          </table>
+        </div>
+      );
       continue;
     }
 
@@ -180,7 +248,8 @@ export function SafeMarkdown({ markdown, citations = [], onSelectCitation }: Saf
       !(lines[i] ?? "").trimStart().startsWith("```") &&
       !/^#{1,3}\s+/.test(lines[i] ?? "") &&
       !/^\s*[-*+]\s+/.test(lines[i] ?? "") &&
-      !/^\s*\d+\.\s+/.test(lines[i] ?? "")
+      !/^\s*\d+\.\s+/.test(lines[i] ?? "") &&
+      !((lines[i] ?? "").includes("|") && i + 1 < lines.length && isTableSeparatorLine(lines[i + 1] ?? ""))
     ) {
       paraLines.push(lines[i] ?? "");
       i += 1;
@@ -192,5 +261,5 @@ export function SafeMarkdown({ markdown, citations = [], onSelectCitation }: Saf
     );
   }
 
-  return <div className="md-body">{blocks}</div>;
+  return <div className="md-body answer-body">{blocks}</div>;
 }

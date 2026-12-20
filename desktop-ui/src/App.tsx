@@ -17,6 +17,7 @@ import {
   SettingsIcon,
 } from "./components/Icons";
 import { AskSessionProvider } from "./context/AskSessionContext";
+import { useI18n } from "./i18n/I18nContext";
 import {
   isOnboardingCompleted,
   loadLocalSettings,
@@ -64,6 +65,7 @@ function resolveInitialActiveTab(): ActiveTab {
 }
 
 export function App() {
+  const { locale, setLocale, t } = useI18n();
   const [settings, setSettings] = useState<LocalSettings>(() => loadLocalSettings());
   const [showOnboarding, setShowOnboarding] = useState<boolean>(() => !isOnboardingCompleted());
   const [activeTab, setActiveTab] = useState<ActiveTab>(() => resolveInitialActiveTab());
@@ -157,6 +159,7 @@ export function App() {
         model_path: next.modelPath,
         inbox_path: next.inboxPath,
         allow_web_fetch: next.allowWebFetch,
+        config_version: 2,
         api_port: extractLoopbackPort(next.apiBase, 8765),
         llm_port: extractLoopbackPort(next.llmUrl, 8080),
       };
@@ -187,12 +190,12 @@ export function App() {
       ? "online"
       : "degraded";
   const statusLabel = !health
-    ? "Dịch vụ nền ngoại tuyến"
+    ? t.app.statusOffline
     : health.indexing
-      ? "Đang cập nhật thư viện..."
+      ? t.app.statusIndexing
       : health.status === "ok"
-        ? "Sẵn sàng ngoại tuyến"
-        : "Cần kiểm tra thư mục";
+        ? t.app.statusReady
+        : t.app.statusCheckFolders;
 
   const effectiveVaultRoot = settings.vaultPath.trim() || health?.vault_root || "";
   const effectiveInboxDir =
@@ -212,7 +215,7 @@ export function App() {
       vaultVersion={vaultVersion}
     >
       <div className="app-shell">
-        <aside className="sidebar" aria-label="Điều hướng chính">
+        <aside className="sidebar" aria-label={t.app.navLabel}>
           <div className="sidebar-top">
             <div className="brand">
               <div className="brand-title">
@@ -221,7 +224,7 @@ export function App() {
                 </span>
                 <span>ScholarDesk</span>
               </div>
-              <div className="brand-sub">Trợ lý học tập ngoại tuyến · Mọi ngành học</div>
+              <div className="brand-sub">{t.app.brandSub}</div>
             </div>
 
             <nav className="nav-list">
@@ -231,7 +234,7 @@ export function App() {
                 onClick={() => setActiveTab("ask")}
               >
                 <MessageSquareIcon size={16} />
-                <span>Hỏi đáp tài liệu</span>
+                <span>{t.app.navAsk}</span>
               </button>
               <button
                 type="button"
@@ -239,7 +242,7 @@ export function App() {
                 onClick={() => setActiveTab("search")}
               >
                 <SearchIcon size={16} />
-                <span>Tìm kiếm</span>
+                <span>{t.app.navSearch}</span>
               </button>
               <button
                 type="button"
@@ -247,7 +250,7 @@ export function App() {
                 onClick={() => setActiveTab("organize")}
               >
                 <FolderSyncIcon size={16} />
-                <span>Sắp xếp thư viện</span>
+                <span>{t.app.navOrganize}</span>
               </button>
               <button
                 type="button"
@@ -255,12 +258,33 @@ export function App() {
                 onClick={() => setActiveTab("system")}
               >
                 <SettingsIcon size={16} />
-                <span>Hệ thống</span>
+                <span>{t.app.navSystem}</span>
               </button>
             </nav>
           </div>
 
           <div className="sidebar-footer">
+            <div className="lang-switcher" role="group" aria-label={t.app.languageLabel}>
+              <button
+                type="button"
+                className={`lang-btn ${locale === "en" ? "active" : ""}`}
+                onClick={() => setLocale("en")}
+                aria-pressed={locale === "en"}
+              >
+                EN
+              </button>
+              <span className="lang-sep" aria-hidden="true">
+                |
+              </span>
+              <button
+                type="button"
+                className={`lang-btn ${locale === "vi" ? "active" : ""}`}
+                onClick={() => setLocale("vi")}
+                aria-pressed={locale === "vi"}
+              >
+                VI
+              </button>
+            </div>
             <div className="status-pill" title={`API: ${settings.apiBase}`}>
               <span className={`status-dot ${statusClass}`} />
               <span>{statusLabel}</span>

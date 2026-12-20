@@ -19,6 +19,7 @@ import {
 import type { HealthResponse } from "../api/types";
 import { StatusBadge } from "../components/Badge";
 import { BrandLogoMark, RefreshIcon } from "../components/Icons";
+import { useI18n } from "../i18n/I18nContext";
 import type { LocalSettings } from "../utils/storage";
 
 interface OnboardingViewProps {
@@ -32,6 +33,7 @@ export function OnboardingView({
   onUpdateSettings,
   onComplete,
 }: OnboardingViewProps) {
+  const { t } = useI18n();
   const tauriMode = isTauriRuntime();
   const [step, setStep] = useState<1 | 2 | 3>(1);
   const [draft, setDraft] = useState<LocalSettings>(settings);
@@ -119,6 +121,7 @@ export function OnboardingView({
     model_path: s.modelPath,
     inbox_path: s.inboxPath,
     allow_web_fetch: s.allowWebFetch,
+    config_version: 2,
     api_port: extractLoopbackPort(s.apiBase, 8765),
     llm_port: extractLoopbackPort(s.llmUrl, 8080),
   });
@@ -240,35 +243,32 @@ export function OnboardingView({
             <span className="brand-mark">
               <BrandLogoMark size={28} />
             </span>
-            <span>ScholarDesk — Thiết lập lần đầu</span>
+            <span>{t.onboarding.title}</span>
           </div>
-          <p className="page-subtitle">
-            Cấu hình không gian học tập 100% ngoại tuyến trên máy tính của bạn. Bạn luôn có thể mở
-            lại trình hướng dẫn này từ mục Hệ thống.
-          </p>
+          <p className="page-subtitle">{t.onboarding.subtitle}</p>
         </div>
 
-        <div className="step-tabs" role="tablist" aria-label="Các bước thiết lập">
+        <div className="step-tabs" role="tablist" aria-label={t.onboarding.title}>
           <button
             type="button"
             className={`step-tab ${step === 1 ? "active" : ""}`}
             onClick={() => setStep(1)}
           >
-            1. Thư mục Vault & DB
+            {t.onboarding.step1}
           </button>
           <button
             type="button"
             className={`step-tab ${step === 2 ? "active" : ""}`}
             onClick={() => handleSaveAndNext(2)}
           >
-            2. Kiểm tra Máy chủ & LanceDB
+            {t.onboarding.step2}
           </button>
           <button
             type="button"
             className={`step-tab ${step === 3 ? "active" : ""}`}
             onClick={() => handleSaveAndNext(3)}
           >
-            3. Mô hình Qwen GGUF
+            {t.onboarding.step3}
           </button>
         </div>
 

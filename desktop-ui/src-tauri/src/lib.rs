@@ -133,6 +133,109 @@ async fn save_web_note_to_inbox(
         .map_err(|e| format!("Lỗi lưu ghi chú Web vào Inbox: {e}"))?
 }
 
+#[tauri::command]
+fn open_vault_file(state: State<'_, AppState>, rel_path: String) -> Result<(), String> {
+    let trimmed = rel_path.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return Err("Invalid relative path.".to_string());
+    }
+    let rel = std::path::Path::new(trimmed);
+    if rel.is_absolute()
+        || rel.components().any(|c| {
+            matches!(
+                c,
+                std::path::Component::ParentDir
+                    | std::path::Component::RootDir
+                    | std::path::Component::Prefix(_)
+            )
+        })
+    {
+        return Err("VAULT_JAIL_VIOLATION: Path traversal or absolute path is forbidden.".to_string());
+    }
+
+    let vault_root_str = {
+        let guard = state
+            .manager
+            .lock()
+            .map_err(|_| "Failed to lock process manager.".to_string())?;
+        guard.config().vault_path
+    };
+
+    let vault_canonical = std::fs::canonicalize(&vault_root_str)
+        .map_err(|e| format!("Failed to resolve Vault root: {e}"))?;
+    let target_canonical = std::fs::canonicalize(vault_canonical.join(rel))
+        .map_err(|e| format!("Vault file not found: {e}"))?;
+
+    if !target_canonical.starts_with(&vault_canonical) || !target_canonical.is_file() {
+        return Err("VAULT_JAIL_VIOLATION: Resolved file escapes Vault root.".to_string());
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        use std::ffi::c_void;
+        use std::os::windows::ffi::OsStrExt;
+
+        type ShellExecuteWFn = unsafe extern "system" fn(
+            hwnd: *mut c_void,
+            lp_operation: *const u16,
+            lp_file: *const u16,
+            lp_parameters: *const u16,
+            lp_directory: *const u16,
+            n_show_cmd: i32,
+        ) -> isize;
+
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn LoadLibraryA(lp_lib_file_name: *const u8) -> *mut c_void;
+            fn GetProcAddress(h_module: *mut c_void, lp_proc_name: *const u8) -> *const c_void;
+        }
+
+        let op_wide: Vec<u16> = std::ffi::OsStr::new("open")
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        // Strip \\?\ extended-length prefix from canonicalize() so Windows shell handlers accept it cleanly.
+        let clean_path_str = target_canonical
+            .to_string_lossy()
+            .trim_start_matches(r"\\?\")
+            .to_string();
+        let file_wide: Vec<u16> = std::ffi::OsStr::new(&clean_path_str)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+
+        unsafe {
+            let shell32 = LoadLibraryA(b"shell32.dll\0".as_ptr());
+            if shell32.is_null() {
+                return Err("Unable to load shell32.dll to open file.".to_string());
+            }
+            let proc_ptr = GetProcAddress(shell32, b"ShellExecuteW\0".as_ptr());
+            if proc_ptr.is_null() {
+                return Err("Unable to resolve ShellExecuteW.".to_string());
+            }
+            let shell_exec: ShellExecuteWFn = std::mem::transmute(proc_ptr);
+            let res = shell_exec(
+                std::ptr::null_mut(),
+                op_wide.as_ptr(),
+                file_wide.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                1, // SW_SHOWNORMAL
+            );
+            if res <= 32 {
+                return Err(format!("Windows ShellExecuteW failed with code {res}."));
+            }
+        }
+        return Ok(());
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = target_canonical;
+        Err("Native file open is supported on Windows desktop.".to_string())
+    }
+}
+
 fn shutdown_background_services(app: &AppHandle) {
     if let Some(state) = app.try_state::<AppState>() {
         state.download_cancel.store(true, Ordering::SeqCst);
@@ -253,6 +356,7 @@ pub fn run() {
             ingest_to_inbox,
             list_inbox_files,
             save_web_note_to_inbox,
+            open_vault_file,
         ])
         .build(tauri::generate_context!())
         .expect("error while building ScholarDesk Tauri application");

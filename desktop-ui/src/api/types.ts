@@ -45,10 +45,12 @@ export interface HealthResponse {
   lancedb_dir: string;
   inbox_dir?: string;
   indexing?: boolean;
+  ask_running?: boolean;
   document_count?: number;
   chunk_count?: number;
   web_fetch_enabled?: boolean;
-  max_web_fetches_per_session?: number;
+  web_fetch_unlimited?: boolean;
+  max_web_fetches_per_session?: number | null;
 }
 
 /* ---------- GET /topics & GET /taxonomy ---------- */
@@ -202,6 +204,50 @@ export interface AskRequest {
   agentic?: boolean;
   mode?: QAMode;
   history?: ConversationTurn[];
+  async_mode?: boolean;
+  auto_supplement?: boolean;
+}
+
+export type AskJobStatus = "queued" | "running" | "done" | "cancelled" | "error";
+export type AskJobStage =
+  | "queued"
+  | "retrieving"
+  | "synthesizing"
+  | "supplementing"
+  | "done"
+  | "cancelled"
+  | "error";
+
+export interface AskAsyncStartResponse {
+  ok: true;
+  job_id: string;
+  status: AskJobStatus;
+  stage: AskJobStage;
+  running: true;
+  mode: QAMode;
+  subject: string;
+}
+
+export interface AskJobStatusResponse {
+  ok: true;
+  job_id: string;
+  status: AskJobStatus;
+  stage: AskJobStage;
+  running: boolean;
+  question: string;
+  subject: string;
+  mode: QAMode;
+  elapsed_ms: number;
+  result: AskResponse | null;
+  error: string | null;
+  error_code: string | null;
+}
+
+export interface AskCancelResponse {
+  ok: true;
+  job_id: string;
+  cancelling: boolean;
+  status: AskJobStatus;
 }
 
 export interface Citation {
@@ -256,6 +302,8 @@ export interface AgentTrace {
   steps: AgentStepTrace[];
 }
 
+export type Zone3Source = "none" | "web" | "local_offline_fallback";
+
 export interface AskResponse {
   ok: true;
   answer: GroundedAnswer;
@@ -267,7 +315,13 @@ export interface AskResponse {
   missing_aspects?: string[];
   can_use_local_supplement?: boolean;
   can_use_web_supplement?: boolean;
-  remaining_web_quota?: number;
+  remaining_web_quota?: number | null;
+  web_supplement?: WebSupplementResponse | null;
+  local_supplement?: LocalSupplementResponse | null;
+  zone3_source?: Zone3Source;
+  zone3_fallback_reason?: string | null;
+  cache_hit?: boolean;
+  elapsed_ms?: number;
 }
 
 /* ---------- Dual-Mode Local & One-Way Web Supplements ---------- */
@@ -292,6 +346,8 @@ export interface WebSource {
   domain: string;
   url: string;
   snippet: string;
+  content?: string | null;
+  deep_fetched?: boolean;
 }
 
 export interface WebPreviewRequest {
@@ -306,7 +362,7 @@ export interface WebPreviewResponse {
   allowed: boolean;
   sanitized_query: string;
   target_domains: string[];
-  remaining_quota: number;
+  remaining_quota: number | null;
   reason: string;
 }
 
@@ -325,9 +381,23 @@ export interface WebSupplementResponse {
   sanitized_query: string;
   summary: string;
   sources: WebSource[];
-  remaining_quota: number;
+  deep_fetched_count?: number;
+  remaining_quota: number | null;
   warning: string;
   elapsed_ms: number;
+}
+
+/* ---------- GET /documents/page ---------- */
+
+export interface DocumentPageResponse {
+  ok: true;
+  rel_path: string;
+  filename: string;
+  title: string;
+  local_path: string;
+  page: number;
+  total_pages: number;
+  text: string;
 }
 
 export interface SaveInboxNoteRequest {

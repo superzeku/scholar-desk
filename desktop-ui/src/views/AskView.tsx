@@ -1,33 +1,25 @@
 import { useState } from "react";
-import type { AgentStepType } from "../api/types";
+import type { AgentStepType, AskJobStage, Citation } from "../api/types";
 import { GroundingBadge } from "../components/Badge";
+import {
+  CitationDrawer,
+  type CitationInspectorTarget,
+} from "../components/CitationDrawer";
 import { HistoryIcon, RefreshIcon, StopCircleIcon, TrashIcon } from "../components/Icons";
 import { SafeMarkdown } from "../components/SafeMarkdown";
-import {
-  ALL_TOPICS_VALUE,
-  MAX_WEB_FETCHES_PER_SESSION,
-  useAskSession,
-} from "../context/AskSessionContext";
+import { ALL_TOPICS_VALUE, useAskSession } from "../context/AskSessionContext";
+import { useI18n } from "../i18n/I18nContext";
 
-const AGENT_STEP_LABELS_VI: Record<AgentStepType, string> = {
-  route: "Phân luồng",
-  decompose: "Phân tách truy vấn",
-  retrieve: "Truy xuất",
-  evaluate: "Đánh giá bằng chứng",
-  rewrite: "Viết lại truy vấn",
-  verify: "Kiểm chứng",
-};
-
-function formatPageRange(start: number, end: number): string {
-  return start === end ? `Trang ${start}` : `Trang ${start}–${end}`;
+function formatPageRange(start: number, end: number, pageWord: string): string {
+  return start === end ? `${pageWord} ${start}` : `${pageWord} ${start}–${end}`;
 }
 
-function formatSessionTimestamp(iso: string): string {
+function formatSessionTimestamp(iso: string, locale: "en" | "vi"): string {
   const parsed = new Date(iso);
   if (Number.isNaN(parsed.getTime())) {
     return iso.slice(0, 16);
   }
-  return parsed.toLocaleString("vi-VN", {
+  return parsed.toLocaleString(locale === "vi" ? "vi-VN" : "en-US", {
     day: "2-digit",
     month: "2-digit",
     hour: "2-digit",
@@ -35,12 +27,26 @@ function formatSessionTimestamp(iso: string): string {
   });
 }
 
+function summarizeDomains(domains: string[]): string {
+  const unique: string[] = [];
+  for (const d of domains) {
+    if (d && !unique.includes(d)) {
+      unique.push(d);
+    }
+  }
+  if (unique.length <= 3) {
+    return unique.join(", ");
+  }
+  return `${unique.slice(0, 3).join(", ")}…`;
+}
+
 export function AskView() {
+  const { locale, t } = useI18n();
   const {
+    apiBase,
     qaMode,
     setQaMode,
     webFetchEnabled,
-    remainingWebQuota,
     selectedTopic,
     setSelectedTopic,
     availableTopics,
@@ -53,6 +59,7 @@ export function AskView() {
     activeSessionId,
     turns,
     inFlight,
+    activeJobStage,
     elapsedSec,
     highlightedChunkId,
     setHighlightedChunkId,
@@ -66,15 +73,34 @@ export function AskView() {
     deleteSavedSession,
     submitQuestion,
     requestLocalSupplement,
-    requestWebPreview,
-    cancelWebPreview,
-    confirmWebSupplement,
+    retryWebSupplement,
     saveWebSupplementNote,
     stopRequest,
     resetSession,
   } = useAskSession();
 
   const [drawerOpen, setDrawerOpen] = useState(false);
+  const [copiedUrlKey, setCopiedUrlKey] = useState<string | null>(null);
+  const [inspectorTarget, setInspectorTarget] = useState<CitationInspectorTarget | null>(null);
+
+  const stageLabelMap: Record<AskJobStage, string> = {
+    queued: t.ask.stageQueued,
+    retrieving: t.ask.stageRetrieving,
+    synthesizing: t.ask.stageSynthesizing,
+    supplementing: t.ask.stageSupplementing,
+    done: t.ask.stageDone,
+    cancelled: t.ask.stageCancelled,
+    error: t.ask.stageError,
+  };
+
+  const stepLabelMap: Record<AgentStepType, string> = {
+    route: t.ask.stepRoute,
+    decompose: t.ask.stepDecompose,
+    retrieve: t.ask.stepRetrieve,
+    evaluate: t.ask.stepEvaluate,
+    rewrite: t.ask.stepRewrite,
+    verify: t.ask.stepVerify,
+  };
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -106,20 +132,41 @@ export function AskView() {
     }
   };
 
+  const handleCopyUrl = (key: string, url: string) => {
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+      void navigator.clipboard.writeText(url).then(() => {
+        setCopiedUrlKey(key);
+        window.setTimeout(() => {
+          setCopiedUrlKey((prev) => (prev === key ? null : prev));
+        }, 1800);
+      });
+    }
+  };
+
+  const handleInspectCitation = (citation: Citation, questionText: string) => {
+    setHighlightedChunkId(citation.chunk_id);
+    setInspectorTarget({
+      relPath: citation.rel_path,
+      filename: citation.filename,
+      page: citation.page_start,
+      quoteSpan: citation.quote_span,
+      queryTerms: questionText,
+    });
+  };
+
   const topicOptions =
     selectedTopic !== ALL_TOPICS_VALUE && !availableTopics.includes(selectedTopic)
       ? [selectedTopic, ...availableTopics]
       : availableTopics;
 
+  const canClickWebAction = webFetchEnabled || qaMode === "hybrid";
+
   return (
     <div className="workspace-inner">
       <div className="page-header">
         <div>
-          <h1 className="page-title">Hỏi đáp từ tài liệu của bạn</h1>
-          <p className="page-subtitle">
-            Đặt câu hỏi trực tiếp trên giáo trình, bài giảng và ghi chú của bạn. Mọi câu trả lời
-            luôn ưu tiên trích dẫn nguồn cụ thể và kiểm chứng nội bộ trước.
-          </p>
+          <h1 className="page-title">{t.ask.pageTitle}</h1>
+          <p className="page-subtitle">{t.ask.pageSubtitle}</p>
         </div>
 
         <div className="row-gap">
@@ -131,7 +178,8 @@ export function AskView() {
           >
             <HistoryIcon size={14} />
             <span>
-              Lịch sử phiên{savedSessions.length > 0 ? ` (${savedSessions.length})` : ""}
+              {t.ask.historyBtn}
+              {savedSessions.length > 0 ? ` (${savedSessions.length})` : ""}
             </span>
           </button>
 
@@ -142,20 +190,18 @@ export function AskView() {
               onClick={resetSession}
               disabled={inFlight}
             >
-              Phiên hỏi đáp mới
+              {t.ask.newSessionBtn}
             </button>
           )}
         </div>
       </div>
 
       {drawerOpen && (
-        <section className="card session-drawer" aria-label="Lịch sử phiên hỏi đáp">
+        <section className="card session-drawer" aria-label={t.ask.savedSessionsTitle}>
           <div className="row-between">
             <div>
-              <div className="card-title">Các phiên hỏi đáp đã lưu (SQLite cục bộ)</div>
-              <div className="card-muted">
-                Chọn một phiên để tiếp tục hỏi đáp đa lượt với ngữ cảnh tối đa 3 lượt gần nhất.
-              </div>
+              <div className="card-title">{t.ask.savedSessionsTitle}</div>
+              <div className="card-muted">{t.ask.savedSessionsSub}</div>
             </div>
             <button
               type="button"
@@ -164,17 +210,14 @@ export function AskView() {
               disabled={loadingSessions}
             >
               <RefreshIcon size={14} />
-              {loadingSessions ? "Đang tải..." : "Làm mới"}
+              {loadingSessions ? t.ask.loading : t.ask.refresh}
             </button>
           </div>
 
           {sessionsError && <div className="notice notice-error">{sessionsError}</div>}
 
           {!loadingSessions && savedSessions.length === 0 && !sessionsError && (
-            <div className="card-muted">
-              Chưa có phiên nào được lưu. Bật tùy chọn <strong>Lưu phiên</strong> khi gửi câu hỏi
-              để lưu lịch sử qua các lần khởi động lại.
-            </div>
+            <div className="card-muted">{t.ask.noSavedSessions}</div>
           )}
 
           {savedSessions.length > 0 && (
@@ -197,24 +240,24 @@ export function AskView() {
                       }}
                     >
                       <div className="session-item-title">
-                        {isOpening ? "Đang mở phiên..." : sess.title}
+                        {isOpening ? t.ask.openingSession : sess.title}
                       </div>
                       <div className="session-item-meta">
                         <span className="badge mono">
                           {sess.subject.toLowerCase() === ALL_TOPICS_VALUE
-                            ? "Tất cả tài liệu"
+                            ? t.ask.allDocuments
                             : sess.subject}
                         </span>
-                        <span className="mono">{formatSessionTimestamp(sess.updated_at)}</span>
-                        {isActive && <span className="session-active-tag">Đang mở</span>}
+                        <span className="mono">{formatSessionTimestamp(sess.updated_at, locale)}</span>
+                        {isActive && <span className="session-active-tag">{t.ask.activeTag}</span>}
                       </div>
                     </button>
 
                     <button
                       type="button"
                       className="btn btn-sm session-delete-btn"
-                      title="Xóa phiên này khỏi lịch sử SQLite"
-                      aria-label={`Xóa phiên ${sess.title}`}
+                      title={t.ask.deleteSessionTitle}
+                      aria-label={`${t.ask.deleteSessionTitle}: ${sess.title}`}
                       disabled={isDeleting || isOpening}
                       onClick={() => void deleteSavedSession(sess.session_id)}
                     >
@@ -230,51 +273,49 @@ export function AskView() {
 
       <form className="card field-stack" onSubmit={handleSubmit}>
         <div className="row-between" style={{ gap: 10, flexWrap: "wrap" }}>
-          <div className="mode-segmented" role="group" aria-label="Chế độ hỏi đáp">
-            <button
-              type="button"
-              className={`mode-segment ${qaMode === "strict" ? "active" : ""}`}
-              onClick={() => setQaMode("strict")}
-              disabled={inFlight}
-            >
-              Chỉ từ tài liệu của bạn
-            </button>
+          <div className="mode-segmented" role="group" aria-label={t.ask.modeGroupLabel}>
             <button
               type="button"
               className={`mode-segment ${qaMode === "hybrid" ? "active" : ""}`}
               onClick={() => setQaMode("hybrid")}
               disabled={inFlight}
             >
-              Mở rộng (Có kiểm soát)
+              {t.ask.modeHybrid}
+            </button>
+            <button
+              type="button"
+              className={`mode-segment ${qaMode === "strict" ? "active" : ""}`}
+              onClick={() => setQaMode("strict")}
+              disabled={inFlight}
+            >
+              {t.ask.modeStrict}
             </button>
           </div>
 
-          <span className="card-muted" style={{ fontSize: 12 }}>
-            {qaMode === "strict"
-              ? "Chỉ trả lời từ tài liệu trong thư viện (kiểm chứng Lean 4), từ chối an toàn nếu thiếu bằng chứng."
-              : "Luôn ưu tiên trích dẫn từ thư viện trước; cho phép chọn bổ sung bằng AI Local hoặc Web 1 chiều khi thiếu."}
+          <span className="card-muted">
+            {qaMode === "strict" ? t.ask.modeStrictHint : t.ask.modeHybridHint}
           </span>
         </div>
 
         <div className="field">
-          <label htmlFor="ask-question">Câu hỏi của bạn</label>
+          <label htmlFor="ask-question">{t.ask.questionLabel}</label>
           <textarea
             id="ask-question"
             className="textarea"
             value={draftQuestion}
             onChange={(e) => setDraftQuestion(e.target.value)}
             onKeyDown={handleTextareaKeyDown}
-            placeholder="Nhập câu hỏi về khái niệm, bài giảng, định lý, án lệ hoặc tài liệu học tập của bạn..."
+            placeholder={t.ask.questionPlaceholder}
             disabled={inFlight}
             required
           />
-          <div className="input-hint">Enter để gửi · Shift + Enter để xuống dòng</div>
+          <div className="input-hint">{t.ask.inputHint}</div>
         </div>
 
         <div className="row-between">
           <div className="filter-bar">
             <label htmlFor="ask-topic-select" className="card-muted">
-              Phạm vi:
+              {t.ask.scopeLabel}
             </label>
             <select
               id="ask-topic-select"
@@ -283,7 +324,7 @@ export function AskView() {
               onChange={(e) => setSelectedTopic(e.target.value)}
               disabled={inFlight}
             >
-              <option value={ALL_TOPICS_VALUE}>Tất cả tài liệu</option>
+              <option value={ALL_TOPICS_VALUE}>{t.ask.allDocuments}</option>
               {topicOptions.map((topic) => (
                 <option key={topic} value={topic}>
                   {topic}
@@ -312,17 +353,20 @@ export function AskView() {
                 onChange={(e) => setSaveSession(e.target.checked)}
                 disabled={inFlight}
               />
-              Lưu phiên
+              {t.ask.saveSession}
             </label>
           </div>
 
           <div className="row-gap">
             {inFlight && (
               <>
-                <span className="card-muted mono">Đang xử lý cục bộ… {elapsedSec}s</span>
+                <span className="card-muted mono">
+                  {activeJobStage ? stageLabelMap[activeJobStage] : t.ask.pendingFallbackTitle}{" "}
+                  {elapsedSec}s
+                </span>
                 <button type="button" className="btn btn-danger" onClick={stopRequest}>
                   <StopCircleIcon size={15} />
-                  Dừng
+                  {t.ask.stop}
                 </button>
               </>
             )}
@@ -331,400 +375,506 @@ export function AskView() {
               className="btn btn-primary"
               disabled={inFlight || !draftQuestion.trim()}
             >
-              {inFlight ? "Đang trả lời..." : "Gửi câu hỏi"}
+              {inFlight ? t.ask.sending : t.ask.send}
             </button>
           </div>
         </div>
       </form>
 
       {turns.length === 0 && !inFlight && (
-        <div className="empty-state">
-          Chưa có câu hỏi nào trong phiên này. Bạn có thể hỏi ngay trên{" "}
-          <strong>Tất cả tài liệu</strong> hoặc mở lại một phiên cũ trong{" "}
-          <strong>Lịch sử phiên</strong>.
-        </div>
+        <div className="empty-state">{t.ask.emptyState}</div>
       )}
 
-      {turns.map((turn) => {
-        const answer = turn.response?.answer;
-        const missingAspects = turn.response?.missing_aspects ?? [];
-        const isHybridTurn = (turn.response?.mode ?? turn.mode) === "hybrid";
-        const highConfGrounded =
-          answer?.status === "GROUNDED" &&
-          missingAspects.length === 0 &&
-          (answer.confidence ?? 0) >= 0.7;
-        const canLocalSupplement =
-          isHybridTurn &&
-          Boolean(
-            turn.response?.can_use_local_supplement ||
-              answer?.status === "REFUSED" ||
-              missingAspects.length > 0
-          );
-        const canWebSupplement =
-          isHybridTurn &&
-          webFetchEnabled &&
-          remainingWebQuota > 0 &&
-          !highConfGrounded &&
-          Boolean(
-            turn.response?.can_use_web_supplement ||
-              answer?.status === "REFUSED" ||
-              missingAspects.length > 0
-          );
+      {/* Newest-first Answer-First Compact Q&A cards */}
+      <div className="ask-history-list" aria-live="polite">
+        {turns.map((turn, turnIndex) => {
+          const answer = turn.response?.answer;
+          const missingAspects = turn.response?.missing_aspects ?? [];
+          const isHybridTurn = (turn.response?.mode ?? turn.mode) === "hybrid";
+          const webSupp = turn.webSupplement ?? turn.response?.web_supplement ?? undefined;
+          const localSupp = turn.localSupplement ?? turn.response?.local_supplement ?? undefined;
+          const hasZone3Answer = Boolean(webSupp || localSupp);
+          const isGrounded = answer?.status === "GROUNDED";
+          const isHybridRefusedWithZone3 =
+            !turn.pending && isHybridTurn && answer?.status === "REFUSED" && hasZone3Answer;
+          const isCachedHit = Boolean(turn.response?.cache_hit);
 
-        const webDisabledTooltip = !webFetchEnabled
-          ? "Tra cứu Web 1 chiều đang tắt. Bật trong mục Hệ thống để sử dụng."
-          : remainingWebQuota <= 0
-            ? `Đã dùng hết ${MAX_WEB_FETCHES_PER_SESSION}/${MAX_WEB_FETCHES_PER_SESSION} lượt tra cứu Web trong phiên này.`
-            : highConfGrounded
-              ? "Tài liệu trong Vault đã trả lời đủ với độ tin cậy cao (Ưu tiên dữ liệu cục bộ)."
-              : "Tra cứu Web 1 chiều chỉ gửi tối đa 8 từ khóa học thuật qua HTTP GET sau khi bạn xác nhận.";
+          const displaySubject =
+            turn.subjectLabel === "Tất cả tài liệu" || turn.subjectLabel.toLowerCase() === "all"
+              ? t.ask.allDocuments
+              : turn.subjectLabel;
 
-        const showZone3 =
-          isHybridTurn &&
-          Boolean(
-            canLocalSupplement ||
-              turn.localSupplement ||
-              turn.webPreview ||
-              turn.webSupplement ||
-              turn.localSupplementError ||
-              turn.webPreviewError ||
-              turn.webSupplementError
-          );
+          const renderRetrievalTraceBody = () =>
+            turn.response?.agent_trace ? (
+              <div className="agent-trace-steps">
+                {turn.response.agent_trace.steps.map((step, idx) => (
+                  <div key={`${turn.id}-step-${idx}`} className="agent-trace-step">
+                    <div className="agent-trace-step-head">
+                      <span className="agent-trace-step-label">
+                        {idx + 1}. {stepLabelMap[step.step_type]}
+                      </span>
+                      <span className="agent-trace-step-meta mono">
+                        {step.step_type === "retrieve" || step.step_type === "evaluate"
+                          ? `${step.chunks_found} ${t.ask.chunksUnit} · `
+                          : ""}
+                        {step.elapsed_ms} ms
+                      </span>
+                    </div>
+                    {step.note && <div className="agent-trace-note">{step.note}</div>}
+                    {step.queries.length > 0 && (
+                      <div className="agent-trace-queries">
+                        {step.queries.map((q, qIdx) => (
+                          <code key={`${turn.id}-q-${idx}-${qIdx}`} className="agent-trace-query">
+                            {q}
+                          </code>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                ))}
+              </div>
+            ) : null;
 
-        return (
-          <div key={turn.id} className="card" style={{ display: "flex", flexDirection: "column", gap: 14 }}>
-            <div className="row-between" style={{ paddingBottom: 10, borderBottom: "1px solid var(--border-hairline)" }}>
-              <div>
-                <div style={{ fontWeight: 600 }}>{turn.question}</div>
-                <div className="card-muted">
-                  Phạm vi: <code className="mono">{turn.subjectLabel}</code>
-                  {" · "}
-                  <code className="mono">
-                    {isHybridTurn ? "Mở rộng" : "Nghiêm ngặt"}
-                  </code>
-                  {turn.fromHistory ? (
+          const renderWebSourcesDetails = () =>
+            webSupp && webSupp.sources.length > 0 ? (
+              <details className="compact-details">
+                <summary className="compact-details-summary">
+                  <span>
+                    {t.ask.webSourcesLabel} ({webSupp.sources.length}) ·{" "}
+                    <span className="mono">
+                      {summarizeDomains(webSupp.sources.map((s) => s.domain))}
+                    </span>
+                  </span>
+                </summary>
+                <div className="compact-details-body">
+                  {webSupp.sources.map((src, sIdx) => {
+                    const copyKey = `${turn.id}-websrc-${sIdx}`;
+                    return (
+                      <div key={copyKey} className="web-source-item">
+                        <div className="row-between" style={{ gap: 8 }}>
+                          <strong className="web-source-title">
+                            [{sIdx + 1}] {src.title}
+                          </strong>
+                          <div className="row-gap">
+                            {src.deep_fetched && (
+                              <span className="badge badge-grounded mono">Full Read</span>
+                            )}
+                            <span className="badge mono">{src.domain}</span>
+                            <button
+                              type="button"
+                              className="btn btn-sm"
+                              onClick={() => handleCopyUrl(copyKey, src.url)}
+                            >
+                              {copiedUrlKey === copyKey ? t.ask.copiedUrl : t.ask.copyUrl}
+                            </button>
+                          </div>
+                        </div>
+                        <div className="card-muted mono web-source-url">{src.url}</div>
+                        <div className="web-source-snippet">{src.snippet}</div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </details>
+            ) : null;
+
+          return (
+            <article
+              key={turn.id}
+              className={`card ask-turn-card ${turnIndex === 0 ? "ask-turn-latest" : ""}`}
+            >
+              {/* Compact Question Header */}
+              <div className="ask-turn-header">
+                <div style={{ flex: "1 1 360px", minWidth: 0 }}>
+                  <div className="turn-question-title">{turn.question}</div>
+                  <div className="card-muted ask-turn-meta">
+                    {t.ask.scopeMeta}: <code className="mono">{displaySubject}</code>
+                    {" · "}
+                    <code className="mono">
+                      {isHybridTurn ? t.ask.modeHybridShort : t.ask.modeStrictShort}
+                    </code>
+                    {turn.pending ? (
+                      <>
+                        {" · "}
+                        <code className="mono">
+                          {t.ask.runningBg} ({elapsedSec}s)
+                        </code>
+                      </>
+                    ) : turn.fromHistory ? (
+                      <>
+                        {" · "}
+                        <code className="mono">{t.ask.savedTag}</code>
+                      </>
+                    ) : (
+                      <>
+                        {" · "}
+                        {t.ask.timeMeta}:{" "}
+                        <code className="mono">
+                          {turn.elapsedMs < 100
+                            ? `${turn.elapsedMs} ms`
+                            : `${(turn.elapsedMs / 1000).toFixed(2)}s`}
+                        </code>
+                      </>
+                    )}
+                    {turn.response && (
+                      <>
+                        {" · "}
+                        {t.ask.retrievedMeta}:{" "}
+                        <code className="mono">{turn.response.retrieved_count}</code>{" "}
+                        {t.ask.chunksUnit}
+                      </>
+                    )}
+                  </div>
+                </div>
+
+                <div className="row-gap">
+                  {isCachedHit && (
+                    <span className="badge badge-topic mono" title={t.ask.cacheBadgeTitle}>
+                      {t.ask.cacheBadge}
+                    </span>
+                  )}
+                  {turn.pending && <span className="badge badge-topic mono">{t.ask.runningBadge}</span>}
+                  {answer && isGrounded && (
                     <>
-                      {" "}
-                      · <code className="mono">Đã lưu</code>
-                    </>
-                  ) : (
-                    <>
-                      {" "}
-                      · Thời gian: <code className="mono">{(turn.elapsedMs / 1000).toFixed(2)}s</code>
+                      {!turn.fromHistory && (
+                        <span className="card-muted mono">
+                          {t.ask.confidenceLabel}: {Math.round(answer.confidence * 100)}%
+                        </span>
+                      )}
+                      <GroundingBadge status="GROUNDED" />
                     </>
                   )}
-                  {turn.response && (
-                    <>
-                      {" "}
-                      · Truy xuất: <code className="mono">{turn.response.retrieved_count}</code> đoạn
-                    </>
+                  {answer && answer.status === "REFUSED" && !isHybridRefusedWithZone3 && (
+                    <GroundingBadge status="REFUSED" />
                   )}
                 </div>
               </div>
 
-              {answer && (
-                <div className="row-gap">
-                  {!turn.fromHistory && (
-                    <span className="card-muted mono">
-                      Độ tin cậy: {Math.round(answer.confidence * 100)}%
-                    </span>
-                  )}
-                  <GroundingBadge status={answer.status} />
+              {/* Pending State */}
+              {turn.pending && (
+                <div className="ask-pending-banner" role="status">
+                  <div className="row-between">
+                    <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+                      <span className="ask-spinner" aria-hidden="true" />
+                      <div>
+                        <div style={{ fontWeight: 600, color: "var(--accent-ink)" }}>
+                          {turn.jobStage
+                            ? stageLabelMap[turn.jobStage]
+                            : t.ask.pendingFallbackTitle}
+                        </div>
+                        <div className="card-muted">{t.ask.pendingSub}</div>
+                      </div>
+                    </div>
+                    <button type="button" className="btn btn-sm btn-danger" onClick={stopRequest}>
+                      <StopCircleIcon size={14} />
+                      {t.ask.stop}
+                    </button>
+                  </div>
                 </div>
               )}
-            </div>
 
-            {turn.error && <div className="notice notice-error">{turn.error}</div>}
+              {turn.error && <div className="notice notice-error">{turn.error}</div>}
 
-            {turn.response?.agent_trace && (
-              <details className="agent-trace">
-                <summary className="agent-trace-summary">
-                  <span>
-                    Quá trình truy xuất ·{" "}
-                    {turn.response.agent_trace.mode === "agentic" ? "Agentic" : "Nhanh"} ·{" "}
-                    {turn.response.agent_trace.steps.length} bước
-                    {turn.response.agent_trace.rewritten ? " · Đã thử lại" : ""}
-                  </span>
-                  <span className="mono card-muted">
-                    {turn.response.agent_trace.iterations} vòng
-                  </span>
-                </summary>
-                <div className="agent-trace-steps">
-                  {turn.response.agent_trace.steps.map((step, idx) => (
-                    <div key={`${turn.id}-step-${idx}`} className="agent-trace-step">
-                      <div className="agent-trace-step-head">
-                        <span className="agent-trace-step-label">
-                          {idx + 1}. {AGENT_STEP_LABELS_VI[step.step_type]}
+              {/* CASE A: GROUNDED Vault Answer — Answer FIRST at top + clickable citations */}
+              {!turn.pending && answer && isGrounded && (
+                <div className="answer-primary-block">
+                  <SafeMarkdown
+                    markdown={answer.answer_markdown}
+                    citations={answer.citations}
+                    onSelectCitation={(cit) => handleInspectCitation(cit, turn.question)}
+                  />
+
+                  {answer.citations.length > 0 && (
+                    <div className="citations-section">
+                      <div className="row-between">
+                        <span className="card-muted" style={{ fontWeight: 600 }}>
+                          {t.ask.verifiedCitations} ({answer.citations.length})
                         </span>
-                        <span className="agent-trace-step-meta mono">
-                          {step.step_type === "retrieve" || step.step_type === "evaluate"
-                            ? `${step.chunks_found} đoạn · `
-                            : ""}
-                          {step.elapsed_ms} ms
+                        <span className="card-muted" style={{ fontSize: 12 }}>
+                          {t.ask.clickToInspect}
                         </span>
                       </div>
-                      {step.note && <div className="agent-trace-note">{step.note}</div>}
-                      {step.queries.length > 0 && (
-                        <div className="agent-trace-queries">
-                          {step.queries.map((q, qIdx) => (
-                            <code key={`${turn.id}-q-${idx}-${qIdx}`} className="agent-trace-query">
-                              {q}
-                            </code>
-                          ))}
+                      <div className="citations-grid">
+                        {answer.citations.map((cit) => (
+                          <button
+                            key={cit.chunk_id}
+                            type="button"
+                            className={`citation-card citation-card-btn ${
+                              highlightedChunkId === cit.chunk_id ? "highlighted" : ""
+                            }`}
+                            onClick={() => handleInspectCitation(cit, turn.question)}
+                          >
+                            <div className="citation-path mono">{cit.rel_path}</div>
+                            <div className="citation-meta">
+                              <span>
+                                {formatPageRange(cit.page_start, cit.page_end, t.citation.pageOf)}
+                              </span>
+                              <span className="mono">{cit.chunk_id}</span>
+                            </div>
+                            <blockquote className="citation-quote">{cit.quote_span}</blockquote>
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Optional Hybrid supplement when GROUNDED was only partial */}
+                  {isHybridTurn && webSupp && (
+                    <div className="compact-supplement-block">
+                      <div className="compact-meta-bar">
+                        <div className="row-gap">
+                          <span className="badge badge-topic mono">{t.ask.webMetaLabel}</span>
+                          {typeof webSupp.deep_fetched_count === "number" &&
+                            webSupp.deep_fetched_count > 0 && (
+                              <span className="card-muted mono">
+                                {webSupp.deep_fetched_count} {t.ask.pagesReadSuffix}
+                              </span>
+                            )}
+                          <span className="card-muted mono">{t.ask.unverifiedTag}</span>
                         </div>
-                      )}
-                    </div>
-                  ))}
-                </div>
-              </details>
-            )}
-
-            {/* ZONE 1 — Đã xác minh (GROUNDED · Lean 4) */}
-            {answer && (
-              <section className="answer-zone zone-verified" aria-label="Phần đã xác minh từ Vault">
-                <div className="zone-header">
-                  <span className="zone-title">
-                    Vùng 1 · Đã xác minh từ Vault (Lean 4)
-                  </span>
-                  <span className="badge mono">
-                    {answer.status === "GROUNDED" ? "GROUNDED · Lean 4" : "REFUSED · Fail-Closed"}
-                  </span>
-                </div>
-
-                {answer.status === "REFUSED" && answer.refusal_reason && (
-                  <div className="notice notice-error">
-                    <strong>Lý do từ chối (Fail-Closed):</strong> {answer.refusal_reason}
-                  </div>
-                )}
-
-                <SafeMarkdown
-                  markdown={answer.answer_markdown}
-                  citations={answer.citations}
-                  onSelectCitation={(chunkId) => setHighlightedChunkId(chunkId)}
-                />
-
-                {answer.citations.length > 0 && (
-                  <div>
-                    <div className="card-muted" style={{ fontWeight: 600, marginTop: 4 }}>
-                      Nguồn trích dẫn đã xác minh ({answer.citations.length})
-                    </div>
-                    <div className="citations-grid">
-                      {answer.citations.map((cit) => (
-                        <div
-                          key={cit.chunk_id}
-                          className={`citation-card ${
-                            highlightedChunkId === cit.chunk_id ? "highlighted" : ""
-                          }`}
+                        <button
+                          type="button"
+                          className="btn btn-sm"
+                          disabled={Boolean(turn.webSavingNote)}
+                          onClick={() => void saveWebSupplementNote(turn.id)}
                         >
-                          <div className="citation-path mono">{cit.rel_path}</div>
-                          <div className="citation-meta">
-                            <span>{formatPageRange(cit.page_start, cit.page_end)}</span>
-                            <span className="mono">{cit.chunk_id}</span>
-                          </div>
-                          <blockquote className="citation-quote">{cit.quote_span}</blockquote>
-                        </div>
-                      ))}
+                          {turn.webSavingNote ? t.ask.savingNoteBtn : t.ask.saveNoteBtn}
+                        </button>
+                      </div>
+                      <SafeMarkdown markdown={webSupp.summary} citations={[]} />
+                      {renderWebSourcesDetails()}
                     </div>
-                  </div>
-                )}
-              </section>
-            )}
+                  )}
 
-            {/* ZONE 2 — Phần tài liệu còn thiếu (MISSING) */}
-            {missingAspects.length > 0 && (
-              <section className="answer-zone zone-missing" aria-label="Phần tài liệu còn thiếu">
-                <div className="zone-header">
-                  <span className="zone-title">Vùng 2 · Phần tài liệu còn thiếu trong Vault</span>
-                  <span className="badge mono">MISSING</span>
-                </div>
-                <ul className="missing-list">
-                  {missingAspects.map((item, idx) => (
-                    <li key={`${turn.id}-missing-${idx}`}>{item}</li>
-                  ))}
-                </ul>
-              </section>
-            )}
-
-            {/* ZONE 3 — Phần bổ sung (Opt-In Actions & Cards) */}
-            {showZone3 && (
-              <section className="answer-zone zone-supplement" aria-label="Phần bổ sung tùy chọn">
-                <div className="zone-header">
-                  <span className="zone-title">Vùng 3 · Phần bổ sung tùy chọn (Chưa xác minh Vault)</span>
-                  <span className="card-muted mono" style={{ fontSize: 11.5 }}>
-                    Web 1 chiều: còn {remainingWebQuota}/{MAX_WEB_FETCHES_PER_SESSION} lượt
-                  </span>
-                </div>
-
-                <div className="row-gap" style={{ flexWrap: "wrap" }}>
-                  <button
-                    type="button"
-                    className="btn btn-sm"
-                    disabled={Boolean(turn.localSupplementLoading) || !canLocalSupplement}
-                    onClick={() => void requestLocalSupplement(turn.id)}
-                  >
-                    {turn.localSupplementLoading
-                      ? "Đang gọi AI Local (Qwen)..."
-                      : turn.localSupplement
-                        ? "Tạo lại giải thích AI Local (Qwen · Offline)"
-                        : "Giải thích bằng AI Local (Qwen · Offline)"}
-                  </button>
-
-                  <button
-                    type="button"
-                    className="btn btn-sm"
-                    disabled={
-                      Boolean(turn.webPreviewLoading) ||
-                      Boolean(turn.webSupplementLoading) ||
-                      !canWebSupplement
-                    }
-                    title={webDisabledTooltip}
-                    onClick={() => void requestWebPreview(turn.id)}
-                  >
-                    {turn.webPreviewLoading
-                      ? "Đang chuẩn bị từ khóa..."
-                      : `Tra cứu Web 1 chiều (còn ${remainingWebQuota}/${MAX_WEB_FETCHES_PER_SESSION} lượt)`}
-                  </button>
-                </div>
-
-                {turn.localSupplementError && (
-                  <div className="notice notice-error">{turn.localSupplementError}</div>
-                )}
-
-                {turn.webPreviewError && (
-                  <div className="notice notice-warn">{turn.webPreviewError}</div>
-                )}
-
-                {/* Inline Human-in-the-Loop Confirmation Box before ANY outbound HTTP GET */}
-                {turn.webPreview && turn.webPreview.allowed && (
-                  <div className="web-confirm-box" role="region" aria-label="Xác nhận từ khóa tra cứu Web">
-                    <div className="row-between">
-                      <strong>Xác nhận tra cứu Web 1 chiều (Human-in-the-Loop)</strong>
-                      <span className="badge mono">HTTP GET ONLY</span>
-                    </div>
-                    <div style={{ fontSize: 13 }}>
-                      Chỉ gửi duy nhất cụm từ khóa này:{" "}
-                      <code className="mono web-keyword-pill">
-                        [{turn.webPreview.sanitized_query}]
-                      </code>
-                    </div>
-                    <div className="card-muted mono" style={{ fontSize: 12 }}>
-                      Tên miền cho phép: {turn.webPreview.target_domains.join(", ")} · Còn{" "}
-                      {turn.webPreview.remaining_quota}/{MAX_WEB_FETCHES_PER_SESSION} lượt
-                    </div>
-                    <div className="card-muted" style={{ fontSize: 12 }}>
-                      Không gửi tệp, đường dẫn, đoạn trích Vault hay lịch sử trò chuyện.
-                    </div>
-                    <div className="row-gap">
-                      <button
-                        type="button"
-                        className="btn btn-sm btn-primary"
-                        disabled={Boolean(turn.webSupplementLoading)}
-                        onClick={() => void confirmWebSupplement(turn.id)}
-                      >
-                        {turn.webSupplementLoading
-                          ? "Đang kéo & tóm tắt cục bộ..."
-                          : "Xác nhận kéo dữ liệu"}
-                      </button>
-                      <button
-                        type="button"
-                        className="btn btn-sm"
-                        disabled={Boolean(turn.webSupplementLoading)}
-                        onClick={() => cancelWebPreview(turn.id)}
-                      >
-                        Hủy
-                      </button>
-                    </div>
-                  </div>
-                )}
-
-                {turn.webSupplementError && (
-                  <div className="notice notice-error">{turn.webSupplementError}</div>
-                )}
-
-                {/* Local Qwen Unverified Card */}
-                {turn.localSupplement && (
-                  <div className="supplement-card supplement-card-local">
-                    <div className="row-between">
-                      <span className="badge badge-warn mono">UNVERIFIED · AI Local (Qwen)</span>
-                      <span className="card-muted mono" style={{ fontSize: 11.5 }}>
-                        Offline · {(turn.localSupplement.elapsed_ms / 1000).toFixed(2)}s
-                      </span>
-                    </div>
-                    <div className="notice notice-warn" style={{ padding: "8px 10px", fontSize: 12.5 }}>
-                      {turn.localSupplement.warning}
-                    </div>
-                    <SafeMarkdown markdown={turn.localSupplement.text} citations={[]} />
-                  </div>
-                )}
-
-                {/* External One-Way Web Card */}
-                {turn.webSupplement && (
-                  <div className="supplement-card supplement-card-web">
-                    <div className="row-between" style={{ flexWrap: "wrap", gap: 8 }}>
-                      <span className="badge mono">WEB · Nguồn ngoài (Chưa vào Vault)</span>
-                      <div className="row-gap">
-                        <span className="card-muted mono" style={{ fontSize: 11.5 }}>
-                          Từ khóa: [{turn.webSupplement.sanitized_query}] ·{" "}
-                          {(turn.webSupplement.elapsed_ms / 1000).toFixed(2)}s
+                  {turn.response?.agent_trace && (
+                    <details className="compact-details">
+                      <summary className="compact-details-summary">
+                        <span>
+                          {t.ask.retrievalTrace} ·{" "}
+                          {turn.response.agent_trace.mode === "agentic"
+                            ? t.ask.agenticMode
+                            : t.ask.fastMode}{" "}
+                          · {turn.response.agent_trace.steps.length} {t.ask.stepsUnit}
                         </span>
+                        <span className="mono card-muted">
+                          {turn.response.agent_trace.iterations} {t.ask.roundsUnit}
+                        </span>
+                      </summary>
+                      {renderRetrievalTraceBody()}
+                    </details>
+                  )}
+                </div>
+              )}
+
+              {/* CASE B: REFUSED + Hybrid Zone 3 Answer — Answer-First Compact Card */}
+              {isHybridRefusedWithZone3 && answer && (
+                <div className="answer-primary-block">
+                  {/* Single Compact Meta Bar right above the answer */}
+                  <div className="compact-meta-bar">
+                    <div className="row-gap">
+                      {webSupp ? (
+                        <>
+                          <span className="badge badge-topic mono">{t.ask.webMetaLabel}</span>
+                          {typeof webSupp.deep_fetched_count === "number" &&
+                            webSupp.deep_fetched_count > 0 && (
+                              <span className="card-muted mono">
+                                · {webSupp.deep_fetched_count} {t.ask.pagesReadSuffix}
+                              </span>
+                            )}
+                          <span className="card-muted mono">
+                            · {(webSupp.elapsed_ms / 1000).toFixed(2)}s
+                          </span>
+                        </>
+                      ) : (
+                        <>
+                          <span className="badge badge-warn mono">{t.ask.localMetaLabel}</span>
+                          {localSupp && (
+                            <span className="card-muted mono">
+                              · {(localSupp.elapsed_ms / 1000).toFixed(2)}s
+                            </span>
+                          )}
+                        </>
+                      )}
+                      <span className="card-muted mono">· {t.ask.unverifiedTag}</span>
+                    </div>
+
+                    <div className="row-gap">
+                      {webSupp && (
                         <button
                           type="button"
                           className="btn btn-sm btn-primary"
                           disabled={Boolean(turn.webSavingNote)}
                           onClick={() => void saveWebSupplementNote(turn.id)}
                         >
-                          {turn.webSavingNote
-                            ? "Đang lưu..."
-                            : "Lưu tóm tắt vào Inbox (.md)"}
+                          {turn.webSavingNote ? t.ask.savingNoteBtn : t.ask.saveNoteBtn}
                         </button>
-                      </div>
+                      )}
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        disabled={Boolean(turn.webSupplementLoading) || !canClickWebAction}
+                        title={canClickWebAction ? t.ask.webEnabledTitle : t.ask.webDisabledTitle}
+                        onClick={() => void retryWebSupplement(turn.id)}
+                      >
+                        {turn.webSupplementLoading ? t.ask.retryingWebBtn : t.ask.retryWebBtn}
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        disabled={Boolean(turn.localSupplementLoading)}
+                        onClick={() => void requestLocalSupplement(turn.id)}
+                      >
+                        {turn.localSupplementLoading
+                          ? t.ask.loadingLocalBtn
+                          : localSupp
+                            ? t.ask.regenLocalBtn
+                            : t.ask.retryLocalBtn}
+                      </button>
                     </div>
-
-                    <div className="notice" style={{ padding: "8px 10px", fontSize: 12.5 }}>
-                      {turn.webSupplement.warning}
-                    </div>
-
-                    {turn.webSavedFilename && (
-                      <div className="notice notice-ok" style={{ padding: "8px 10px", fontSize: 12.5 }}>
-                        Đã lưu vào Inbox: <code className="mono">{turn.webSavedFilename}</code>.
-                        Mở tab <strong>Sắp xếp file</strong> để tổ chức và lập chỉ mục vào Vault ngoại tuyến.
-                      </div>
-                    )}
-
-                    {turn.webSaveError && (
-                      <div className="notice notice-error">{turn.webSaveError}</div>
-                    )}
-
-                    <SafeMarkdown markdown={turn.webSupplement.summary} citations={[]} />
-
-                    {turn.webSupplement.sources.length > 0 && (
-                      <div className="web-sources-list">
-                        <div className="card-muted" style={{ fontWeight: 600 }}>
-                          Nguồn đã trích xuất ({turn.webSupplement.sources.length})
-                        </div>
-                        {turn.webSupplement.sources.map((src, sIdx) => (
-                          <div key={`${turn.id}-websrc-${sIdx}`} className="web-source-item">
-                            <div className="row-between" style={{ gap: 8 }}>
-                              <strong style={{ fontSize: 13 }}>{src.title}</strong>
-                              <span className="badge mono">{src.domain}</span>
-                            </div>
-                            <div className="card-muted mono" style={{ fontSize: 11.5, wordBreak: "break-all" }}>
-                              {src.url}
-                            </div>
-                            <div style={{ fontSize: 12.5, color: "var(--text-secondary)" }}>
-                              {src.snippet}
-                            </div>
-                          </div>
-                        ))}
-                      </div>
-                    )}
                   </div>
-                )}
-              </section>
-            )}
-          </div>
-        );
-      })}
+
+                  {turn.webSavedFilename && (
+                    <div className="notice notice-ok">
+                      {t.ask.savedNotePrefix} <code className="mono">{turn.webSavedFilename}</code>.{" "}
+                      {t.ask.savedNoteSuffix}
+                    </div>
+                  )}
+                  {turn.webSaveError && <div className="notice notice-error">{turn.webSaveError}</div>}
+                  {turn.webSupplementError && (
+                    <div className="notice notice-error">{turn.webSupplementError}</div>
+                  )}
+                  {turn.localSupplementError && (
+                    <div className="notice notice-error">{turn.localSupplementError}</div>
+                  )}
+
+                  {/* Primary Direct Answer IMMEDIATELY at top */}
+                  {webSupp ? (
+                    <SafeMarkdown markdown={webSupp.summary} citations={[]} />
+                  ) : localSupp ? (
+                    <SafeMarkdown markdown={localSupp.text} citations={[]} />
+                  ) : null}
+
+                  {/* Secondary local supplement if user explicitly requested it alongside Web */}
+                  {webSupp && localSupp && (
+                    <div className="compact-secondary-local">
+                      <div className="compact-meta-bar">
+                        <span className="badge badge-warn mono">{t.ask.localMetaLabel}</span>
+                        <span className="card-muted mono">
+                          {(localSupp.elapsed_ms / 1000).toFixed(2)}s
+                        </span>
+                      </div>
+                      <SafeMarkdown markdown={localSupp.text} citations={[]} />
+                    </div>
+                  )}
+
+                  {/* ONE Collapsed Web Sources Bar */}
+                  {renderWebSourcesDetails()}
+
+                  {/* ONE Collapsed Vault Audit Bar at the very bottom */}
+                  <details className="compact-details compact-details-audit">
+                    <summary className="compact-details-summary">
+                      <span>{t.ask.vaultAuditLabel}</span>
+                      <span className="mono card-muted">
+                        {turn.response?.retrieved_count ?? 0} {t.ask.chunksUnit}
+                        {turn.response?.agent_trace
+                          ? ` · ${turn.response.agent_trace.steps.length} ${t.ask.stepsUnit}`
+                          : ""}
+                      </span>
+                    </summary>
+                    <div className="compact-details-body">
+                      {answer.refusal_reason && (
+                        <div className="audit-row">
+                          <strong>{t.ask.vaultRefusalReason}</strong>{" "}
+                          <code className="mono">{answer.refusal_reason}</code>
+                        </div>
+                      )}
+                      {missingAspects.length > 0 && (
+                        <div className="audit-row">
+                          <strong>{t.ask.vaultMissingGaps}</strong>
+                          <ul className="missing-list">
+                            {missingAspects.map((item, idx) => (
+                              <li key={`${turn.id}-missing-${idx}`}>{item}</li>
+                            ))}
+                          </ul>
+                        </div>
+                      )}
+                      {turn.response?.zone3_fallback_reason && !webSupp && (
+                        <div className="audit-row card-muted">
+                          {turn.response.zone3_fallback_reason}
+                        </div>
+                      )}
+                      {renderRetrievalTraceBody()}
+                    </div>
+                  </details>
+                </div>
+              )}
+
+              {/* CASE C: REFUSED without Zone 3 answer (Strict mode or both Web & Local offline) */}
+              {!turn.pending && answer && answer.status === "REFUSED" && !isHybridRefusedWithZone3 && (
+                <div className="answer-primary-block">
+                  {answer.refusal_reason && (
+                    <div className="notice notice-error">
+                      <strong>{t.ask.strictRefusalPrefix}</strong> {answer.refusal_reason}
+                    </div>
+                  )}
+                  <SafeMarkdown markdown={answer.answer_markdown} citations={[]} />
+
+                  {isHybridTurn && (
+                    <div className="row-gap">
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        disabled={Boolean(turn.webSupplementLoading) || !canClickWebAction}
+                        title={canClickWebAction ? t.ask.webEnabledTitle : t.ask.webDisabledTitle}
+                        onClick={() => void retryWebSupplement(turn.id)}
+                      >
+                        {turn.webSupplementLoading ? t.ask.retryingWebBtn : t.ask.retryWebBtn}
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        disabled={Boolean(turn.localSupplementLoading)}
+                        onClick={() => void requestLocalSupplement(turn.id)}
+                      >
+                        {turn.localSupplementLoading ? t.ask.loadingLocalBtn : t.ask.retryLocalBtn}
+                      </button>
+                    </div>
+                  )}
+
+                  {turn.webSupplementError && (
+                    <div className="notice notice-error">{turn.webSupplementError}</div>
+                  )}
+                  {turn.localSupplementError && (
+                    <div className="notice notice-error">{turn.localSupplementError}</div>
+                  )}
+
+                  {turn.response?.agent_trace && (
+                    <details className="compact-details">
+                      <summary className="compact-details-summary">
+                        <span>
+                          {t.ask.retrievalTrace} · {turn.response.agent_trace.steps.length}{" "}
+                          {t.ask.stepsUnit}
+                        </span>
+                        <span className="mono card-muted">
+                          {turn.response.agent_trace.iterations} {t.ask.roundsUnit}
+                        </span>
+                      </summary>
+                      {renderRetrievalTraceBody()}
+                    </details>
+                  )}
+                </div>
+              )}
+            </article>
+          );
+        })}
+      </div>
+
+      {/* Stage 4: Click-to-Citation Exact Page Inspector Drawer */}
+      <CitationDrawer
+        apiBase={apiBase}
+        target={inspectorTarget}
+        onClose={() => setInspectorTarget(null)}
+      />
     </div>
   );
 }

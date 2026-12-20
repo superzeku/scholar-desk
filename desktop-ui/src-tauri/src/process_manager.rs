@@ -12,6 +12,8 @@ use std::os::windows::process::CommandExt;
 
 #[cfg(target_os = "windows")]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+#[cfg(target_os = "windows")]
+const NORMAL_PRIORITY_CLASS: u32 = 0x0000_0020;
 
 #[derive(Debug, Clone)]
 pub struct GpuInfo {
@@ -35,7 +37,9 @@ pub struct RuntimeStatus {
 fn apply_hidden_window(cmd: &mut Command) {
     #[cfg(target_os = "windows")]
     {
-        cmd.creation_flags(CREATE_NO_WINDOW);
+        // Run hidden at NORMAL_PRIORITY_CLASS so Windows 11 EcoQoS never throttles
+        // background Q&A or llama-server generation when switching to Chrome/other apps.
+        cmd.creation_flags(CREATE_NO_WINDOW | NORMAL_PRIORITY_CLASS);
     }
 }
 
@@ -298,6 +302,8 @@ impl ProcessManager {
             }
             if self.config.allow_web_fetch {
                 cmd.arg("--allow-web-fetch");
+            } else {
+                cmd.arg("--disable-web-fetch");
             }
 
             if let Some(bin_dir) = self.bin_dir() {

@@ -36,6 +36,7 @@ import type {
 } from "../api/types";
 import { GroundingBadge, LeanVerdictBadge, StatusBadge } from "../components/Badge";
 import { RefreshIcon } from "../components/Icons";
+import { useI18n } from "../i18n/I18nContext";
 import { DEFAULT_LOCAL_SETTINGS, type LocalSettings } from "../utils/storage";
 
 interface SystemViewProps {
@@ -51,6 +52,7 @@ export function SystemView({
   onReopenOnboarding,
   onVaultChanged,
 }: SystemViewProps) {
+  const { t } = useI18n();
   const tauriMode = isTauriRuntime();
   const [draft, setDraft] = useState<LocalSettings>(settings);
   const [savedNotice, setSavedNotice] = useState(false);
@@ -232,6 +234,7 @@ export function SystemView({
     model_path: s.modelPath,
     inbox_path: s.inboxPath,
     allow_web_fetch: s.allowWebFetch,
+    config_version: 2,
     api_port: extractLoopbackPort(s.apiBase, 8765),
     llm_port: extractLoopbackPort(s.llmUrl, 8080),
   });
@@ -351,15 +354,13 @@ export function SystemView({
     <div className="workspace-inner">
       <div className="page-header">
         <div>
-          <h1 className="page-title">Hệ thống</h1>
-          <p className="page-subtitle">
-            Trạng thái máy chủ cục bộ, lập chỉ mục Vault, lịch sử thao tác tệp và phiên học.
-          </p>
+          <h1 className="page-title">{t.system.pageTitle}</h1>
+          <p className="page-subtitle">{t.system.pageSubtitle}</p>
         </div>
 
         <div className="row-gap">
           <button type="button" className="btn btn-sm" onClick={onReopenOnboarding}>
-            Mở lại thiết lập lần đầu
+            {t.system.reopenOnboarding}
           </button>
           <button
             type="button"
@@ -368,7 +369,7 @@ export function SystemView({
             disabled={loading}
           >
             <RefreshIcon size={14} />
-            {loading ? "Đang tải..." : "Làm mới"}
+            {loading ? t.system.loading : t.system.refresh}
           </button>
         </div>
       </div>
@@ -376,7 +377,7 @@ export function SystemView({
       {/* Live Enriched Health & Re-index */}
       <div className="card" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
         <div className="card-header" style={{ marginBottom: 0 }}>
-          <h2 className="card-title">Trạng thái dịch vụ cục bộ</h2>
+          <h2 className="card-title">{t.system.servicesTitle}</h2>
           <div className="row-gap">
             {tauriMode && (
               <button
@@ -385,7 +386,7 @@ export function SystemView({
                 onClick={() => void handleRestartServices()}
                 disabled={restarting}
               >
-                {restarting ? "Đang khởi động lại..." : "Khởi động lại dịch vụ nền"}
+                {restarting ? t.system.restarting : t.system.restartServices}
               </button>
             )}
             <button
@@ -395,7 +396,7 @@ export function SystemView({
               disabled={indexing || !health}
             >
               <RefreshIcon size={14} />
-              {indexing ? "Đang lập chỉ mục..." : "Lập chỉ mục lại Vault"}
+              {indexing ? t.system.indexing : t.system.reindexVault}
             </button>
           </div>
         </div>
@@ -408,9 +409,13 @@ export function SystemView({
 
         <div className="kv-grid">
           <div className="kv-item">
-            <span className="kv-label">Máy chủ API (sdesk serve)</span>
+            <span className="kv-label">{t.system.apiServer}</span>
             <div className="kv-value">
-              <StatusBadge ok={Boolean(health)} okLabel="Đang chạy" failLabel="Ngoại tuyến" />
+              <StatusBadge
+                ok={Boolean(health)}
+                okLabel={t.system.running}
+                failLabel={t.system.offline}
+              />
             </div>
           </div>
           <div className="kv-item">
@@ -418,8 +423,8 @@ export function SystemView({
             <div className="kv-value">
               <StatusBadge
                 ok={Boolean(health?.db_ready)}
-                okLabel="Sẵn sàng"
-                failLabel="Chưa sẵn sàng"
+                okLabel={t.system.ready}
+                failLabel={t.system.notReady}
               />
             </div>
           </div>
@@ -428,35 +433,35 @@ export function SystemView({
             <div className="kv-value">
               <StatusBadge
                 ok={Boolean(health?.lancedb_ready)}
-                okLabel="Sẵn sàng"
-                failLabel="Chưa sẵn sàng"
+                okLabel={t.system.ready}
+                failLabel={t.system.notReady}
               />
             </div>
           </div>
           <div className="kv-item">
-            <span className="kv-label">AI cục bộ (llama-server)</span>
+            <span className="kv-label">{t.system.localAi}</span>
             <div className="kv-value">
               <StatusBadge
                 ok={Boolean(health?.llm_ready || runtimeStatus?.llm_running)}
-                okLabel="Đang chạy"
+                okLabel={t.system.running}
                 failLabel={
                   runtimeStatus && !runtimeStatus.llama_binary_found
-                    ? "Chưa có tệp chạy"
-                    : "Chưa khởi chạy"
+                    ? t.system.binaryMissing
+                    : t.system.notStarted
                 }
               />
             </div>
           </div>
           {tauriMode && runtimeStatus && (
             <div className="kv-item">
-              <span className="kv-label">Phần cứng AI (GPU/CPU)</span>
+              <span className="kv-label">{t.system.aiHardware}</span>
               <div className="kv-value">
                 <StatusBadge
                   ok={runtimeStatus.gpu_detected}
                   okLabel={
                     runtimeStatus.gpu_name ? `GPU: ${runtimeStatus.gpu_name}` : "NVIDIA GPU"
                   }
-                  failLabel="Chế độ CPU"
+                  failLabel={t.system.cpuMode}
                 />
               </div>
             </div>
@@ -466,7 +471,7 @@ export function SystemView({
         {health && (
           <div className="diff-box mono">
             <div>
-              <strong>Vault đang dùng:</strong> {health.vault_root}
+              <strong>Vault:</strong> {health.vault_root}
             </div>
             <div>
               <strong>SQLite DB:</strong> {health.db_path}
@@ -479,16 +484,16 @@ export function SystemView({
             </div>
             {health.inbox_dir && (
               <div>
-                <strong>Inbox đang dùng:</strong> {health.inbox_dir}
+                <strong>Inbox:</strong> {health.inbox_dir}
               </div>
             )}
             <div>
-              <strong>Chỉ mục Vault:</strong> {health.document_count ?? 0} tài liệu ·{" "}
-              {health.chunk_count ?? 0} đoạn (chunks)
+              <strong>Vault Index:</strong> {health.document_count ?? 0} docs ·{" "}
+              {health.chunk_count ?? 0} chunks
             </div>
             <div>
-              <strong>Tra cứu Web 1 chiều:</strong>{" "}
-              {health.web_fetch_enabled ? "Đang bật (tối đa 5 lượt/phiên · GET-only)" : "Đã tắt (100% Ngoại tuyến)"}
+              <strong>{t.system.webSearchStatusLabel}</strong>{" "}
+              {health.web_fetch_enabled ? t.system.webSearchOn : t.system.webSearchOff}
             </div>
           </div>
         )}
@@ -497,19 +502,19 @@ export function SystemView({
       {/* Configured Paths */}
       <form className="card field-stack" onSubmit={handleSaveSettings}>
         <div className="card-header" style={{ marginBottom: 0 }}>
-          <h2 className="card-title">Đường dẫn & Kết nối cục bộ</h2>
+          <h2 className="card-title">{t.system.pathsTitle}</h2>
           <button
             type="button"
             className="btn btn-sm"
             onClick={() => setDraft({ ...DEFAULT_LOCAL_SETTINGS })}
           >
-            Khôi phục mặc định
+            {t.system.restoreDefaults}
           </button>
         </div>
 
         <div className="field-row">
           <div className="field">
-            <label htmlFor="sys-api">Địa chỉ API cục bộ</label>
+            <label htmlFor="sys-api">{t.system.apiEndpoint}</label>
             <input
               id="sys-api"
               className="input mono"
@@ -518,7 +523,7 @@ export function SystemView({
             />
           </div>
           <div className="field">
-            <label htmlFor="sys-llm">Địa chỉ llama-server (loopback)</label>
+            <label htmlFor="sys-llm">{t.system.llmEndpoint}</label>
             <input
               id="sys-llm"
               className="input mono"
@@ -530,14 +535,14 @@ export function SystemView({
 
         <div className="field-row">
           <div className="field">
-            <label htmlFor="sys-vault">Thư mục Vault (tài liệu học tập)</label>
+            <label htmlFor="sys-vault">{t.system.vaultFolder}</label>
             <div className="input-inline-row">
               <input
                 id="sys-vault"
                 className="input"
                 value={draft.vaultPath}
                 onChange={(e) => setDraft({ ...draft, vaultPath: e.target.value })}
-                placeholder="Chưa cấu hình"
+                placeholder="..."
               />
               <button
                 type="button"
@@ -545,19 +550,19 @@ export function SystemView({
                 disabled={!tauriMode}
                 onClick={() => void handlePickVault()}
               >
-                Chọn thư mục Vault
+                {t.system.chooseVault}
               </button>
             </div>
           </div>
           <div className="field">
-            <label htmlFor="sys-db">Tệp SQLite DB (WAL)</label>
+            <label htmlFor="sys-db">{t.system.sqliteDb}</label>
             <div className="input-inline-row">
               <input
                 id="sys-db"
                 className="input"
                 value={draft.dbPath}
                 onChange={(e) => setDraft({ ...draft, dbPath: e.target.value })}
-                placeholder="Chưa cấu hình"
+                placeholder="..."
               />
               <button
                 type="button"
@@ -565,21 +570,21 @@ export function SystemView({
                 disabled={!tauriMode}
                 onClick={() => void handlePickDb()}
               >
-                Chọn tệp SQLite DB
+                {t.system.chooseDb}
               </button>
             </div>
           </div>
         </div>
 
         <div className="field">
-          <label htmlFor="sys-model">Tệp mô hình Qwen GGUF</label>
+          <label htmlFor="sys-model">{t.system.modelFile}</label>
           <div className="input-inline-row">
             <input
               id="sys-model"
               className="input"
               value={draft.modelPath}
               onChange={(e) => setDraft({ ...draft, modelPath: e.target.value })}
-              placeholder="Chưa cấu hình"
+              placeholder="..."
             />
             <button
               type="button"
@@ -587,7 +592,7 @@ export function SystemView({
               disabled={!tauriMode}
               onClick={() => void handlePickModel()}
             >
-              Chọn tệp Model .gguf
+              {t.system.chooseModel}
             </button>
           </div>
         </div>
@@ -601,9 +606,7 @@ export function SystemView({
                 disabled={downloading}
                 onClick={() => void handleDownloadModel()}
               >
-                {downloading
-                  ? "Đang tải Qwen 2.5 3B..."
-                  : "Tải mô hình Qwen 2.5 3B (~2.1 GB)"}
+                {downloading ? t.system.downloadingModel : t.system.downloadModel}
               </button>
               {downloading && (
                 <button
@@ -611,7 +614,7 @@ export function SystemView({
                   className="btn btn-sm"
                   onClick={() => void handleCancelDownload()}
                 >
-                  Hủy tải
+                  {t.system.cancelDownload}
                 </button>
               )}
             </div>
@@ -653,26 +656,21 @@ export function SystemView({
               checked={draft.allowWebFetch}
               onChange={(e) => setDraft({ ...draft, allowWebFetch: e.target.checked })}
             />
-            Bật Tra cứu Web 1 chiều cho chế độ Mở rộng (Tùy chọn)
+            {t.system.enableWebToggle}
           </label>
-          <span className="card-muted">
-            Mặc định tắt · Chỉ gửi tối đa 8 từ khóa học thuật qua HTTP GET sau khi bạn xác nhận;
-            không bao giờ đẩy file/nội dung Vault ra ngoài
-          </span>
+          <span className="card-muted">{t.system.enableWebHint}</span>
         </div>
 
         <div className="row-between">
           {savedNotice ? (
             <span style={{ color: "var(--badge-positive-text)", fontSize: 13 }}>
-              Đã lưu cấu hình cục bộ.
+              {t.system.savedNotice}
             </span>
           ) : (
-            <span className="card-muted">
-              Chỉ lưu cục bộ trong thiết bị này (100% ngoại tuyến).
-            </span>
+            <span className="card-muted">{t.system.localOnlyNotice}</span>
           )}
           <button type="submit" className="btn btn-primary btn-sm">
-            Lưu cấu hình
+            {t.system.saveSettings}
           </button>
         </div>
       </form>
@@ -680,22 +678,24 @@ export function SystemView({
       {/* File Operations Audit & Undo History (Real GET /file-ops/history & POST /triage/undo) */}
       <div className="card" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
         <div className="card-header" style={{ marginBottom: 0 }}>
-          <h2 className="card-title">Lịch sử thao tác tệp (WAL Audit Log)</h2>
-          <span className="card-muted">{fileOps.length} bản ghi gần nhất</span>
+          <h2 className="card-title">{t.system.auditTitle}</h2>
+          <span className="card-muted">
+            {fileOps.length} {t.system.recentRecords}
+          </span>
         </div>
 
         {fileOps.length === 0 ? (
-          <div className="empty-state">Chưa có thao tác di chuyển tệp nào được ghi nhận.</div>
+          <div className="empty-state">{t.system.noFileOps}</div>
         ) : (
           <div className="table-wrap">
             <table className="data-table">
               <thead>
                 <tr>
-                  <th>Loại</th>
-                  <th>Nguồn → Đích</th>
+                  <th>{t.system.colType}</th>
+                  <th>{t.system.colSrcDst}</th>
                   <th>Lean 4</th>
-                  <th>Trạng thái</th>
-                  <th>Hoàn tác</th>
+                  <th>{t.system.colStatus}</th>
+                  <th>{t.system.colUndo}</th>
                 </tr>
               </thead>
               <tbody>
@@ -720,7 +720,7 @@ export function SystemView({
                             disabled={undoingOpId !== null}
                             onClick={() => void handleUndoOp(op.op_id)}
                           >
-                            {undoingOpId === op.op_id ? "Đang hoàn tác..." : "Hoàn tác"}
+                            {undoingOpId === op.op_id ? t.system.undoingBtn : t.system.undoBtn}
                           </button>
                         ) : (
                           <span className="card-muted">—</span>
@@ -738,23 +738,23 @@ export function SystemView({
       {/* Study Session History (Real GET /sessions & GET /sessions/{id}) */}
       <div className="card" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
         <div className="card-header" style={{ marginBottom: 0 }}>
-          <h2 className="card-title">Lịch sử phiên học (SQLite)</h2>
-          <span className="card-muted">{sessions.length} phiên gần nhất</span>
+          <h2 className="card-title">{t.system.sessionsTitle}</h2>
+          <span className="card-muted">
+            {sessions.length} {t.system.recentSessions}
+          </span>
         </div>
 
         {sessions.length === 0 ? (
-          <div className="empty-state">
-            Chưa có phiên học nào được lưu trong cơ sở dữ liệu (hoặc máy chủ đang ngoại tuyến).
-          </div>
+          <div className="empty-state">{t.system.noSessions}</div>
         ) : (
           <div className="table-wrap">
             <table className="data-table">
               <thead>
                 <tr>
-                  <th>Tiêu đề</th>
-                  <th>Phạm vi</th>
-                  <th>Cập nhật</th>
-                  <th>Chi tiết</th>
+                  <th>{t.system.colTitle}</th>
+                  <th>{t.system.colScope}</th>
+                  <th>{t.system.colUpdated}</th>
+                  <th>{t.system.colDetails}</th>
                 </tr>
               </thead>
               <tbody>
@@ -763,7 +763,7 @@ export function SystemView({
                     <td>{sess.title}</td>
                     <td>
                       <span className="badge mono">
-                        {sess.subject === "all" ? "Tất cả tài liệu" : sess.subject}
+                        {sess.subject === "all" ? t.ask.allDocuments : sess.subject}
                       </span>
                     </td>
                     <td className="mono" style={{ fontSize: 12 }}>
@@ -775,7 +775,9 @@ export function SystemView({
                         className="btn btn-sm"
                         onClick={() => void handleOpenSession(sess.session_id)}
                       >
-                        {selectedSessionId === sess.session_id ? "Ẩn" : "Xem tin nhắn"}
+                        {selectedSessionId === sess.session_id
+                          ? t.system.hideMessages
+                          : t.system.viewMessages}
                       </button>
                     </td>
                   </tr>

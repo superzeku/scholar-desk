@@ -320,3 +320,118 @@ def init_db(db_path: Path | str) -> Path:
     finally:
         conn.close()
     return resolved
+
+
+QA_RESPONSE_CACHE_DDL = """
+CREATE TABLE IF NOT EXISTS qa_response_cache (
+    cache_key     TEXT PRIMARY KEY,
+    vault_epoch   TEXT NOT NULL,
+    response_json TEXT NOT NULL,
+    updated_at    TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+);
+CREATE INDEX IF NOT EXISTS idx_qa_response_cache_epoch ON qa_response_cache (vault_epoch);
+"""
+
+MAX_QA_CACHE_ROWS = 512
+
+
+def ensure_qa_response_cache_table(conn: sqlite3.Connection) -> None:
+    """Lazily create the auxiliary `qa_response_cache` table without altering `init_db` core DDL."""
+    conn.executescript(QA_RESPONSE_CACHE_DDL)
+
+
+def get_vault_documents_fingerprint(db_path: Path | str) -> str:
+    """Return a fast read-only fingerprint of indexed Vault documents (`count:max_updated_at`)."""
+    resolved = Path(db_path).resolve()
+    if not resolved.is_file():
+        return "0:"
+    try:
+        conn = connect_ro(resolved)
+        try:
+            row = conn.execute(
+                "SELECT COUNT(*) AS cnt, COALESCE(MAX(updated_at), '') AS max_ts FROM documents"
+            ).fetchone()
+            if row is None:
+                return "0:"
+            return f"{int(row['cnt'])}:{str(row['max_ts'])}"
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        return "0:"
+
+
+def get_qa_response_cache_entry(
+    db_path: Path | str,
+    cache_key: str,
+    *,
+    vault_epoch: str,
+) -> str | None:
+    """Read a Vault-versioned cached Q&A JSON payload strictly via `connect_ro`."""
+    resolved = Path(db_path).resolve()
+    if not cache_key or not resolved.is_file():
+        return None
+    try:
+        conn = connect_ro(resolved)
+        try:
+            exists = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'qa_response_cache';"
+            ).fetchone()
+            if exists is None:
+                return None
+            row = conn.execute(
+                """
+                SELECT response_json
+                FROM qa_response_cache
+                WHERE cache_key = ? AND vault_epoch = ?
+                """,
+                (cache_key, vault_epoch),
+            ).fetchone()
+            return str(row["response_json"]) if row is not None else None
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        return None
+
+
+def put_qa_response_cache_entry(
+    db_path: Path | str,
+    cache_key: str,
+    *,
+    vault_epoch: str,
+    response_json: str,
+) -> bool:
+    """Persist a Vault-versioned Q&A JSON payload into SQLite and prune oldest entries beyond cap."""
+    resolved = Path(db_path).resolve()
+    if not cache_key or not response_json or not resolved.is_file():
+        return False
+    conn = connect_rw(resolved)
+    try:
+        ensure_qa_response_cache_table(conn)
+        conn.execute(
+            """
+            INSERT OR REPLACE INTO qa_response_cache (
+                cache_key,
+                vault_epoch,
+                response_json,
+                updated_at
+            ) VALUES (?, ?, ?, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+            """,
+            (cache_key, vault_epoch, response_json),
+        )
+        conn.execute(
+            """
+            DELETE FROM qa_response_cache
+            WHERE cache_key NOT IN (
+                SELECT cache_key FROM qa_response_cache
+                ORDER BY updated_at DESC
+                LIMIT ?
+            )
+            """,
+            (MAX_QA_CACHE_ROWS,),
+        )
+        conn.commit()
+        return True
+    except sqlite3.Error:
+        return False
+    finally:
+        conn.close()

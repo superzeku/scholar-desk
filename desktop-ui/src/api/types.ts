@@ -679,3 +679,92 @@ export interface FileOpsHistoryResponse {
   ok: true;
   operations: FileOpHistoryEntry[];
 }
+
+/* ---------- GET /models/catalog ---------- */
+
+export type ModelPresetId = "qwen2.5-3b" | "qwen2.5-7b" | "qwen2.5-14b";
+
+export interface HardwareProfile {
+  ram_gb: number;
+  gpu_detected: boolean;
+  gpu_name: string | null;
+  gpu_vram_gb: number | null;
+}
+
+export interface ModelPreset {
+  id: ModelPresetId;
+  name: string;
+  quant: string;
+  filename: string;
+  size_gb: number;
+  min_ram_gb: number;
+  min_vram_gb: number;
+  tier_label_en: string;
+  tier_label_vi: string;
+  hardware_note_en: string;
+  hardware_note_vi: string;
+  installed: boolean;
+  active: boolean;
+  recommended: boolean;
+  local_path: string | null;
+}
+
+export interface ModelCatalogResponse {
+  ok: true;
+  hardware: HardwareProfile;
+  recommended_model_id: ModelPresetId;
+  active_model_path: string | null;
+  models_dir: string;
+  models: ModelPreset[];
+}
+
+/* ---------- /chat/sessions (Multi-Turn Chatbot Sessions) ---------- */
+
+export interface ChatSessionRecord {
+  id: string;
+  title: string;
+  subject: string;
+  rolling_summary: string;
+  created_at: string;
+  updated_at: string;
+  message_count: number;
+}
+
+export interface ChatMessageRecord {
+  id: string;
+  session_id: string;
+  role: "user" | "assistant";
+  content: string;
+  raw_question: string;
+  normalized_question: string;
+  response: AskResponse | null;
+  created_at: string;
+}
+
+export interface ChatSessionsListResponse {
+  ok: true;
+  sessions: ChatSessionRecord[];
+}
+
+export interface ChatSessionCreateResponse {
+  ok: true;
+  session: ChatSessionRecord;
+}
+
+export interface ChatSessionDetailResponse {
+  ok: true;
+  session_id: string;
+  session: ChatSessionRecord;
+  messages: ChatMessageRecord[];
+}
+
+export interface ChatSessionRenameResponse {
+  ok: true;
+  session: ChatSessionRecord;
+}
+
+export interface ChatSessionDeleteResponse {
+  ok: true;
+  deleted: true;
+  session_id: string;
+}

@@ -99,6 +99,16 @@ def build_parser() -> argparse.ArgumentParser:
         help="Optional Inbox directory path (defaults to <vault>/inbox).",
     )
     parser.add_argument(
+        "--models-dir",
+        default=None,
+        help="Optional local GGUF models directory for /models/catalog detection.",
+    )
+    parser.add_argument(
+        "--active-model",
+        default=None,
+        help="Optional currently configured GGUF model file path.",
+    )
+    parser.add_argument(
         "--allow-web-fetch",
         dest="allow_web_fetch",
         action="store_true",
@@ -188,6 +198,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             warmup=True,
             allow_web_fetch=bool(args.allow_web_fetch),
             inbox_dir=inbox_dir,
+            models_dir=getattr(args, "models_dir", None) or os.environ.get("SCHOLARDESK_MODELS_DIR"),
+            active_model_path=getattr(args, "active_model", None) or os.environ.get("SCHOLARDESK_ACTIVE_MODEL"),
         )
     except LoopbackOnlyError as exc:
         print(f"[BLOCKED] {exc.code}: {exc}", file=sys.stderr, flush=True)

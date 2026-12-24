@@ -16,7 +16,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from typing import Any, Protocol
 
 from pydantic import Field, field_validator
@@ -350,6 +350,7 @@ class LlamaServerClient:
         *,
         system_prompt: str,
         user_prompt: str,
+        history: Sequence[tuple[str, str]] | None = None,
         temperature: float = 0.2,
         max_tokens: int = 768,
         seed: int = 42,
@@ -363,13 +364,20 @@ class LlamaServerClient:
             else:
                 self.manager.touch()
 
+        messages: list[dict[str, str]] = [{"content": system_prompt, "role": "system"}]
+        if history:
+            for role, content in history:
+                cleaned_content = str(content).replace("\x00", "").strip()
+                if not cleaned_content:
+                    continue
+                norm_role = "assistant" if str(role).strip().lower() == "assistant" else "user"
+                messages.append({"content": cleaned_content, "role": norm_role})
+        messages.append({"content": user_prompt, "role": "user"})
+
         payload = {
             "cache_prompt": True,
             "max_tokens": max_tokens,
-            "messages": [
-                {"content": system_prompt, "role": "system"},
-                {"content": user_prompt, "role": "user"},
-            ],
+            "messages": messages,
             "repeat_penalty": 1.1,
             "seed": seed,
             "temperature": temperature,

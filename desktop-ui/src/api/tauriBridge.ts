@@ -68,6 +68,7 @@ export interface RuntimeStatus {
 }
 
 export interface ModelDownloadProgress {
+  model_id?: string;
   downloaded_bytes: number;
   total_bytes: number | null;
   percent: number;
@@ -124,9 +125,13 @@ export async function startOrRestartServices(
   });
 }
 
-export async function downloadQwenModel(destDir?: string): Promise<string> {
+export async function downloadQwenModel(
+  destDir?: string,
+  modelId?: string
+): Promise<string> {
   return invoke<string>("download_qwen_model", {
     destDir: destDir && destDir.trim() ? destDir.trim() : null,
+    modelId: modelId && modelId.trim() ? modelId.trim() : null,
   });
 }
 

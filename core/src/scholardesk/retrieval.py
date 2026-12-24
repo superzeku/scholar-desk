@@ -426,8 +426,9 @@ class HybridRetriever:
             tuple[str | None, int | None],
             tuple[OkapiBM25Index, dict[str, dict[str, Any]]],
         ] = OrderedDict()
+        self._bm25_inflight: dict[tuple[str | None, int | None], threading.Event] = {}
         self._branch_executor = ThreadPoolExecutor(
-            max_workers=2,
+            max_workers=4,
             thread_name_prefix="sdesk-retrieval",
         )
 
@@ -604,28 +605,52 @@ class HybridRetriever:
         version = self._table_version(table)
         cache_key = (predicate, version)
 
+        owner = False
+        inflight_event: threading.Event | None = None
         if self._bm25_cache_size > 0 and version is not None:
             with self._lock:
                 cached = self._bm25_cache.get(cache_key)
                 if cached is not None:
                     self._bm25_cache.move_to_end(cache_key)
                     return cached
+                existing_evt = self._bm25_inflight.get(cache_key)
+                if existing_evt is not None:
+                    inflight_event = existing_evt
+                else:
+                    inflight_event = threading.Event()
+                    self._bm25_inflight[cache_key] = inflight_event
+                    owner = True
 
-        bm25_query = table.search()
-        if predicate is not None:
-            bm25_query = bm25_query.where(predicate)
-        scoped_rows: list[dict[str, Any]] = bm25_query.select(list(columns)).limit(scoped_count).to_list()
-        rows_by_id: dict[str, dict[str, Any]] = {str(row["chunk_id"]): row for row in scoped_rows}
-        bm25_index = OkapiBM25Index([(str(row["chunk_id"]), str(row["text"])) for row in scoped_rows])
-
-        if self._bm25_cache_size > 0 and version is not None:
+        if inflight_event is not None and not owner:
+            inflight_event.wait(timeout=DEFAULT_BRANCH_TIMEOUT_SECONDS)
             with self._lock:
-                self._bm25_cache[cache_key] = (bm25_index, rows_by_id)
-                self._bm25_cache.move_to_end(cache_key)
-                while len(self._bm25_cache) > self._bm25_cache_size:
-                    self._bm25_cache.popitem(last=False)
+                cached = self._bm25_cache.get(cache_key)
+                if cached is not None:
+                    self._bm25_cache.move_to_end(cache_key)
+                    return cached
 
-        return bm25_index, rows_by_id
+        try:
+            bm25_query = table.search()
+            if predicate is not None:
+                bm25_query = bm25_query.where(predicate)
+            scoped_rows: list[dict[str, Any]] = bm25_query.select(list(columns)).limit(scoped_count).to_list()
+            rows_by_id: dict[str, dict[str, Any]] = {str(row["chunk_id"]): row for row in scoped_rows}
+            bm25_index = OkapiBM25Index([(str(row["chunk_id"]), str(row["text"])) for row in scoped_rows])
+
+            if self._bm25_cache_size > 0 and version is not None:
+                with self._lock:
+                    self._bm25_cache[cache_key] = (bm25_index, rows_by_id)
+                    self._bm25_cache.move_to_end(cache_key)
+                    while len(self._bm25_cache) > self._bm25_cache_size:
+                        self._bm25_cache.popitem(last=False)
+
+            return bm25_index, rows_by_id
+        finally:
+            if owner and inflight_event is not None:
+                with self._lock:
+                    if self._bm25_inflight.get(cache_key) is inflight_event:
+                        del self._bm25_inflight[cache_key]
+                inflight_event.set()
 
     def delete_by_sha256(self, file_sha256: str) -> None:
         """Delete stale vector rows for a superseded file_sha256 using LanceDB table.delete()."""
@@ -924,15 +949,28 @@ class HybridRetriever:
                 dense_rows_by_id[cid] = row
             return dense_ids_local, vector_scores_local, dense_rows_by_id
 
-        # Run independent BM25 and Dense Vector retrieval branches concurrently with clean timeouts.
-        bm25_future = self._branch_executor.submit(_run_bm25_branch)
+        # Run independent BM25 and Dense Vector retrieval branches concurrently with graceful timeout degradation.
+        # On very large cold Vaults (e.g., 70k+ chunks), building in-memory BM25 may take longer than
+        # DEFAULT_BRANCH_TIMEOUT_SECONDS; degrade cleanly to the fast dense branch instead of crashing /ask.
         dense_future = self._branch_executor.submit(_run_dense_branch)
-        bm25_scores, bm25_ids, bm25_rows_by_id = bm25_future.result(
-            timeout=DEFAULT_BRANCH_TIMEOUT_SECONDS
-        )
-        dense_ids, vector_scores, dense_rows_by_id = dense_future.result(
-            timeout=DEFAULT_BRANCH_TIMEOUT_SECONDS
-        )
+        bm25_future = self._branch_executor.submit(_run_bm25_branch)
+
+        try:
+            dense_ids, vector_scores, dense_rows_by_id = dense_future.result(
+                timeout=DEFAULT_BRANCH_TIMEOUT_SECONDS
+            )
+        except TimeoutError:
+            dense_ids, vector_scores, dense_rows_by_id = [], {}, {}
+
+        try:
+            bm25_scores, bm25_ids, bm25_rows_by_id = bm25_future.result(
+                timeout=DEFAULT_BRANCH_TIMEOUT_SECONDS
+            )
+        except TimeoutError:
+            bm25_scores, bm25_ids, bm25_rows_by_id = {}, [], {}
+
+        if not dense_ids and not bm25_ids:
+            return []
 
         rows_by_id: dict[str, dict[str, Any]] = dict(bm25_rows_by_id)
         for cid, row in dense_rows_by_id.items():

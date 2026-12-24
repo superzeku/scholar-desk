@@ -506,6 +506,10 @@ impl ProcessManager {
             if let Some(bin_dir) = self.bin_dir() {
                 cmd.env("SCHOLARDESK_BIN_DIR", &bin_dir);
             }
+            cmd.env("SCHOLARDESK_MODELS_DIR", &self.default_models_dir);
+            if !self.config.model_path.trim().is_empty() {
+                cmd.env("SCHOLARDESK_ACTIVE_MODEL", self.config.model_path.trim());
+            }
             if let Some(parent) = server_exe.parent() {
                 cmd.current_dir(parent);
             }

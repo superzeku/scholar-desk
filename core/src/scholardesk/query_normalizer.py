@@ -22,6 +22,7 @@ from __future__ import annotations
 import json
 import re
 import time
+from collections.abc import Sequence
 
 from pydantic import Field, ValidationError
 
@@ -273,7 +274,11 @@ QUERY_NORMALIZER_SYSTEM_PROMPT: str = (
     '"web_search_query":"bảng chữ cái katakana tiếng nhật cách đọc"}). '
     "3) Disambiguate CS terms ('quy hoạch động' -> 'Thuật toán quy hoạch động (Dynamic Programming)', "
     "never urban planning). "
-    "4) Keep aspect words (điểm yếu, nhược điểm, hạn chế, so sánh, disadvantages, limitations) "
+    "4) If <conversation_history> is provided and the query is a follow-up referencing earlier turns "
+    "(e.g. 'giải thích thêm', 'cho ví dụ', '2 bảng đó', 'bảng thứ nhất', 'bảng thứ hai', 'nó', 'cái vừa nói'), "
+    "resolve all pronouns/references explicitly using the topic from <conversation_history> so both "
+    "normalized_question and web_search_query are completely self-contained. "
+    "5) Keep aspect words (điểm yếu, nhược điểm, hạn chế, so sánh, disadvantages, limitations) "
     "and output 3-7 clean keywords in web_search_query with zero paths or PII."
 )
 
@@ -468,6 +473,164 @@ def _meaningfully_differs(raw: str, candidate: str) -> bool:
     return bool(norm_cand) and norm_cand != norm_raw
 
 
+_FOLLOWUP_COREF_RE = re.compile(
+    r"(?:\bgiải\s+thích\s+thêm\b|\bnói\s+rõ\s+hơn\b|\bchi\s+tiết\s+hơn\b|\bcho\s+ví\s+dụ\b|"
+    r"\bví\s+dụ\s+cụ\s+thể\b|\b2\s+bảng\s+(?:đó|này|trên)\b|\bhại?\s+bảng\s+(?:đó|này|trên)\b|"
+    r"\bhải?\s+cái\s+(?:đó|này|vừa\s+nói)\b|\b2\s+cái\s+(?:đó|này|vừa\s+nói)\b|"
+    r"\bbảng\s+thứ\s+(?:nhất|hai|1|2)\b|\bcái\s+thứ\s+(?:nhất|hai|1|2)\b|"
+    r"\bcái\s+(?:đó|này|trên)\b|\bđiều\s+(?:đó|này)\b|\bphần\s+(?:trên|đó|này)\b|"
+    r"\bvừa\s+(?:nói|nêu|học)\b|\bở\s+trên\b|\bnhư\s+trên\b|\bthế\s+còn\b|\bvậy\s+còn\b|"
+    r"\bnó\b|\bchúng\b|\btiếp\s+theo\b|\bso\s+sánh\s+chúng\b|\bkhi\s+nào\s+dùng\b|"
+    r"\bexplain\s+more\b|\btell\s+me\s+more\b|\bgive\s+(?:me\s+)?examples?\b|\belaborate\b|"
+    r"\bthose\s+two\b|\bthe\s+first\s+one\b|\bthe\s+second\s+one\b|\bformer\b|\blatter\b|"
+    r"\babove\b|\bprevious\b|\bthat\s+one\b|\bwhat\s+about\b|\bhow\s+about\b)",
+    flags=re.IGNORECASE,
+)
+
+_HISTORY_TOPIC_STOPWORDS: frozenset[str] = frozenset(
+    {
+        "là",
+        "gì",
+        "của",
+        "trong",
+        "và",
+        "hoặc",
+        "các",
+        "những",
+        "một",
+        "cho",
+        "về",
+        "với",
+        "tại",
+        "sao",
+        "hãy",
+        "giải",
+        "thích",
+        "trình",
+        "bày",
+        "tôi",
+        "bạn",
+        "dạy",
+        "được",
+        "không",
+        "có",
+        "này",
+        "đó",
+        "khi",
+        "để",
+        "từ",
+        "cách",
+        "dùng",
+        "thêm",
+        "hơn",
+        "như",
+        "thế",
+        "nào",
+        "bảng",
+        "chữ",
+        "cái",
+        "gồm",
+        "ký",
+        "tự",
+        "chính",
+        "what",
+        "is",
+        "are",
+        "the",
+        "and",
+        "for",
+        "with",
+        "about",
+        "explain",
+        "teach",
+        "more",
+        "example",
+        "examples",
+    }
+)
+
+
+def _looks_like_followup_with_history(cleaned: str) -> bool:
+    """Return True if the query contains follow-up/coreference cues or is a short fragment."""
+    if _FOLLOWUP_COREF_RE.search(cleaned):
+        return True
+    tokens = _WORD_TOKEN_RE.findall(cleaned)
+    return 0 < len(tokens) <= 5
+
+
+def _format_normalizer_history(
+    history: Sequence[tuple[str, str]] | None,
+    rolling_summary: str | None = None,
+    *,
+    max_chars: int = 900,
+) -> str:
+    """Format compact bounded conversation context for the Layer-2 query normalizer."""
+    blocks: list[str] = []
+    if rolling_summary and rolling_summary.strip():
+        blocks.append(f"Summary: {rolling_summary.strip()[:280]}")
+    if history:
+        recent = list(history)[-6:]
+        for role, content in recent:
+            clean = " ".join(str(content).replace("\x00", "").split())
+            if not clean:
+                continue
+            label = "Assistant" if str(role).strip().lower() == "assistant" else "User"
+            blocks.append(f"{label}: {clean[:220]}")
+    joined = "\n".join(blocks)
+    if len(joined) > max_chars:
+        joined = joined[-max_chars:]
+    return joined
+
+
+def _extract_history_topic_terms(
+    history: Sequence[tuple[str, str]] | None,
+    rolling_summary: str | None = None,
+    *,
+    exclude_text: str = "",
+    max_terms: int = 5,
+) -> list[str]:
+    """Deterministically pull salient topic keywords from recent history (preferring proper/capitalized terms)."""
+    exclude_lower = {tok.casefold() for tok in _WORD_TOKEN_RE.findall(exclude_text)}
+    sources: list[str] = []
+    if history:
+        for _role, content in reversed(history):
+            sources.append(str(content))
+    if rolling_summary:
+        sources.append(rolling_summary)
+
+    capitalized: list[str] = []
+    general: list[str] = []
+    seen: set[str] = set()
+    for text in sources:
+        for tok in _WORD_TOKEN_RE.findall(text):
+            low = tok.casefold()
+            if len(tok) < 2 or tok.isdigit() or low in _HISTORY_TOPIC_STOPWORDS or low in exclude_lower or low in seen:
+                continue
+            seen.add(low)
+            if tok[0].isupper() and len(tok) >= 3:
+                capitalized.append(tok)
+            else:
+                general.append(tok)
+
+    ordered = [*capitalized, *general]
+    return ordered[:max_terms]
+
+
+def _build_followup_fallback(
+    cleaned: str,
+    history: Sequence[tuple[str, str]] | None,
+    rolling_summary: str | None = None,
+) -> tuple[str, str, bool]:
+    """Deterministic Layer-1 follow-up expansion when LLM normalizer is offline/disabled."""
+    terms = _extract_history_topic_terms(history, rolling_summary, exclude_text=cleaned, max_terms=4)
+    if not terms:
+        return cleaned, cleaned, False
+    context_label = ", ".join(terms)
+    norm_q = f"{cleaned} (ngữ cảnh: {context_label})"
+    web_q = f"{' '.join(terms[:3])} {cleaned}"
+    return norm_q, web_q, True
+
+
 def normalize_query(
     question: str,
     *,
@@ -476,12 +639,14 @@ def normalize_query(
     timeout_seconds: float = DEFAULT_NORMALIZER_TIMEOUT_SECONDS,
     max_tokens: int = DEFAULT_NORMALIZER_MAX_TOKENS,
     enable_llm: bool = True,
+    history: Sequence[tuple[str, str]] | None = None,
+    rolling_summary: str | None = None,
 ) -> NormalizedQueryResult:
     """Run the 2-layer Smart Input Preprocessor on a user query.
 
     - Layer 1 runs deterministically in < 1 ms.
     - Layer 2 calls local loopback `llama-server` ONLY when Layer 1 detects missing diacritics/typos,
-      ultra-short prompts, or polysemous terms.
+      ultra-short prompts, polysemous terms, or follow-up references with conversation history.
     - Always degrades gracefully to Layer 1 on offline/timeout/bad JSON.
     """
     t0 = time.perf_counter()
@@ -507,11 +672,15 @@ def normalize_query(
         or (len(tokens_before) == 1 and tokens_before[0].casefold() in _SHORTHAND_EXPANSIONS)
     )
 
+    has_context = bool(history) or bool(rolling_summary and rolling_summary.strip())
+
     # Layer 1 deterministic shorthand expansion + check if Layer 2 is needed
     expanded_l1, shorthand_expanded = _expand_standalone_shorthand(cleaned, prefer_vi=prefer_vi)
     rewrite_reason = _detect_rewrite_reason(cleaned, shorthand_expanded=shorthand_expanded)
+    if rewrite_reason is None and has_context and _looks_like_followup_with_history(cleaned):
+        rewrite_reason = "followup_context"
 
-    # Fast path (0 LLM calls, < 5 ms) for clear, well-formed queries
+    # Fast path (0 LLM calls, < 5 ms) for clear, well-formed standalone queries
     if rewrite_reason is None:
         layer1_question = expanded_l1 if shorthand_expanded else cleaned
         web_q = _safe_web_query(layer1_question, cleaned)
@@ -529,9 +698,23 @@ def normalize_query(
 
     # Layer 1 fallback candidate (used if Layer 2 is disabled, offline, times out, or returns invalid JSON)
     fallback_question, disambig_l1 = _build_layer1_disambiguation(expanded_l1)
-    fallback_web_query = _safe_web_query(_disambiguate_web_query(fallback_question), cleaned)
+    followup_l1 = False
+    fallback_web_raw = _disambiguate_web_query(fallback_question)
+    if has_context and (rewrite_reason == "followup_context" or _looks_like_followup_with_history(cleaned)):
+        followup_norm, followup_web, followup_l1 = _build_followup_fallback(
+            fallback_question,
+            history,
+            rolling_summary,
+        )
+        if followup_l1:
+            fallback_question = followup_norm
+            fallback_web_raw = _disambiguate_web_query(followup_web)
+
+    fallback_web_query = _safe_web_query(fallback_web_raw, cleaned)
     bounded_timeout = max(0.1, min(float(timeout_seconds), DEFAULT_NORMALIZER_TIMEOUT_SECONDS))
     bounded_max_tokens = max(32, min(int(max_tokens), DEFAULT_NORMALIZER_MAX_TOKENS))
+
+    history_block = _format_normalizer_history(history, rolling_summary) if has_context else ""
 
     llm_called = False
     if enable_llm and (client is not None or (llm_url is not None and llm_url.strip())):
@@ -546,7 +729,13 @@ def normalize_query(
                     timeout_seconds=bounded_timeout,
                 )
 
+            history_section = (
+                f"<conversation_history>\n{history_block}\n</conversation_history>\n\n"
+                if history_block
+                else ""
+            )
             user_prompt = (
+                f"{history_section}"
                 f"[RAW_QUERY]\n{cleaned}\n\n"
                 f"[DETECTED_SIGNAL]\n{rewrite_reason}\n\n"
                 'Return ONLY JSON: {"normalized_question": "...", "web_search_query": "..."}'
@@ -591,7 +780,9 @@ def normalize_query(
 
     # Graceful Layer-1 degradation when LLM is disabled/offline/timed out/malformed
     elapsed_ms = max(0, int(round((time.perf_counter() - t0) * 1000.0)))
-    rewritten_l1 = (shorthand_expanded or disambig_l1) and _meaningfully_differs(raw_question, fallback_question)
+    rewritten_l1 = (shorthand_expanded or disambig_l1 or followup_l1) and _meaningfully_differs(
+        raw_question, fallback_question
+    )
     return NormalizedQueryResult(
         raw_question=raw_question,
         normalized_question=fallback_question,

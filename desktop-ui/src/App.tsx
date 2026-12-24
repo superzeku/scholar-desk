@@ -292,7 +292,7 @@ export function App() {
           </div>
         </aside>
 
-        <main className="workspace">
+        <main className={`workspace ${activeTab === "ask" ? "workspace-chat" : ""}`}>
           {activeTab === "ask" && <AskView />}
           {activeTab === "search" && <SearchView apiBase={settings.apiBase} />}
           {activeTab === "organize" && (

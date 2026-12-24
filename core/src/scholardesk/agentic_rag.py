@@ -522,7 +522,10 @@ class BoundedAgenticRetriever:
                 for sub_q in capped
             ]
             for idx, fut in enumerate(futures):
-                results[idx] = list(fut.result(timeout=DEFAULT_SUBQUERY_TIMEOUT_SECONDS))
+                try:
+                    results[idx] = list(fut.result(timeout=DEFAULT_SUBQUERY_TIMEOUT_SECONDS))
+                except TimeoutError:
+                    results[idx] = []
         return results, len(capped)
 
     def _plan_sub_queries(

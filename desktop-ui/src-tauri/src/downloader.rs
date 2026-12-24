@@ -9,11 +9,54 @@ use tauri::{AppHandle, Emitter};
 use tokio::fs::{self, OpenOptions};
 use tokio::io::AsyncWriteExt;
 
-pub const QWEN_MODEL_FILENAME: &str = "qwen2.5-3b-instruct-q4_k_m.gguf";
-const QWEN_MODEL_URL: &str = "https://huggingface.co/Qwen/Qwen2.5-3B-Instruct-GGUF/resolve/main/qwen2.5-3b-instruct-q4_k_m.gguf";
+pub const DEFAULT_MODEL_ID: &str = "qwen2.5-3b";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ModelDownloadSpec {
+    pub id: &'static str,
+    pub display_name: &'static str,
+    pub filename: &'static str,
+    pub url: &'static str,
+}
+
+const MODEL_DOWNLOAD_CATALOG: &[ModelDownloadSpec] = &[
+    ModelDownloadSpec {
+        id: "qwen2.5-3b",
+        display_name: "Qwen 2.5 3B Instruct",
+        filename: "qwen2.5-3b-instruct-q4_k_m.gguf",
+        url: "https://huggingface.co/Qwen/Qwen2.5-3B-Instruct-GGUF/resolve/main/qwen2.5-3b-instruct-q4_k_m.gguf",
+    },
+    ModelDownloadSpec {
+        id: "qwen2.5-7b",
+        display_name: "Qwen 2.5 7B Instruct",
+        filename: "Qwen2.5-7B-Instruct-Q4_K_M.gguf",
+        url: "https://huggingface.co/bartowski/Qwen2.5-7B-Instruct-GGUF/resolve/main/Qwen2.5-7B-Instruct-Q4_K_M.gguf",
+    },
+    ModelDownloadSpec {
+        id: "qwen2.5-14b",
+        display_name: "Qwen 2.5 14B Instruct",
+        filename: "Qwen2.5-14B-Instruct-Q4_K_M.gguf",
+        url: "https://huggingface.co/bartowski/Qwen2.5-14B-Instruct-GGUF/resolve/main/Qwen2.5-14B-Instruct-Q4_K_M.gguf",
+    },
+];
+
+pub fn resolve_model_spec(model_id: Option<&str>) -> Result<ModelDownloadSpec, String> {
+    let normalized = model_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(DEFAULT_MODEL_ID)
+        .to_ascii_lowercase();
+
+    MODEL_DOWNLOAD_CATALOG
+        .iter()
+        .copied()
+        .find(|spec| spec.id == normalized)
+        .ok_or_else(|| format!("Mã mô hình không hợp lệ hoặc không được hỗ trợ: {normalized}"))
+}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ModelDownloadProgress {
+    pub model_id: String,
     pub downloaded_bytes: u64,
     pub total_bytes: Option<u64>,
     pub percent: f64,
@@ -26,48 +69,52 @@ fn emit_progress(app: &AppHandle, payload: ModelDownloadProgress) {
     let _ = app.emit("model-download-progress", payload);
 }
 
-/// Optional, strictly user-triggered streaming download of Qwen 2.5 3B Q4_K_M GGUF.
+/// Optional, strictly user-triggered streaming download of an allowlisted Qwen 2.5 Q4_K_M GGUF.
 /// Supports HTTP Range resume, atomic `.part` -> `.gguf` rename, and clean cancellation.
 pub async fn download_qwen_model_impl(
     app: AppHandle,
     dest_dir: PathBuf,
+    model_id: Option<String>,
     cancel_flag: Arc<AtomicBool>,
 ) -> Result<String, String> {
+    let spec = resolve_model_spec(model_id.as_deref())?;
     cancel_flag.store(false, Ordering::SeqCst);
 
     fs::create_dir_all(&dest_dir)
         .await
         .map_err(|e| format!("Không thể tạo thư mục lưu mô hình: {e}"))?;
 
-    let final_path = dest_dir.join(QWEN_MODEL_FILENAME);
+    let final_path = dest_dir.join(spec.filename);
     if final_path.is_file() {
         let size = fs::metadata(&final_path).await.map(|m| m.len()).unwrap_or(0);
         let path_str = final_path.to_string_lossy().to_string();
         emit_progress(
             &app,
             ModelDownloadProgress {
+                model_id: spec.id.to_string(),
                 downloaded_bytes: size,
                 total_bytes: Some(size),
                 percent: 100.0,
                 status: "completed".to_string(),
-                message: "Tệp mô hình đã tồn tại sẵn trên máy.".to_string(),
+                message: format!("Tệp {} đã tồn tại sẵn trên máy.", spec.display_name),
                 file_path: Some(path_str.clone()),
             },
         );
         return Ok(path_str);
     }
 
-    let part_path = dest_dir.join(format!("{QWEN_MODEL_FILENAME}.part"));
+    let part_path = dest_dir.join(format!("{}.part", spec.filename));
     let existing_len = fs::metadata(&part_path).await.map(|m| m.len()).unwrap_or(0);
 
     emit_progress(
         &app,
         ModelDownloadProgress {
+            model_id: spec.id.to_string(),
             downloaded_bytes: existing_len,
             total_bytes: None,
             percent: 0.0,
             status: "starting".to_string(),
-            message: "Đang kết nối máy chủ tải mô hình Qwen 2.5 3B...".to_string(),
+            message: format!("Đang kết nối máy chủ tải mô hình {}...", spec.display_name),
             file_path: None,
         },
     );
@@ -77,7 +124,7 @@ pub async fn download_qwen_model_impl(
         .build()
         .map_err(|e| format!("Không thể khởi tạo HTTP client: {e}"))?;
 
-    let mut req = client.get(QWEN_MODEL_URL);
+    let mut req = client.get(spec.url);
     if existing_len > 0 {
         req = req.header(RANGE, format!("bytes={existing_len}-"));
     }
@@ -125,6 +172,7 @@ pub async fn download_qwen_model_impl(
             emit_progress(
                 &app,
                 ModelDownloadProgress {
+                    model_id: spec.id.to_string(),
                     downloaded_bytes: downloaded,
                     total_bytes,
                     percent: compute_percent(downloaded, total_bytes),
@@ -147,11 +195,12 @@ pub async fn download_qwen_model_impl(
             emit_progress(
                 &app,
                 ModelDownloadProgress {
+                    model_id: spec.id.to_string(),
                     downloaded_bytes: downloaded,
                     total_bytes,
                     percent: compute_percent(downloaded, total_bytes),
                     status: "downloading".to_string(),
-                    message: format!("Đang tải {QWEN_MODEL_FILENAME}..."),
+                    message: format!("Đang tải {}...", spec.filename),
                     file_path: None,
                 },
             );
@@ -171,11 +220,12 @@ pub async fn download_qwen_model_impl(
     emit_progress(
         &app,
         ModelDownloadProgress {
+            model_id: spec.id.to_string(),
             downloaded_bytes: downloaded,
             total_bytes: total_bytes.or(Some(downloaded)),
             percent: 100.0,
             status: "completed".to_string(),
-            message: "Đã tải xong mô hình Qwen 2.5 3B.".to_string(),
+            message: format!("Đã tải xong mô hình {}.", spec.display_name),
             file_path: Some(path_str.clone()),
         },
     );
@@ -186,5 +236,30 @@ fn compute_percent(downloaded: u64, total: Option<u64>) -> f64 {
     match total {
         Some(t) if t > 0 => ((downloaded as f64 / t as f64) * 100.0).min(100.0),
         _ => 0.0,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_model_spec_supports_all_three_qwen25_presets_and_rejects_unknown() {
+        let m3 = resolve_model_spec(None).expect("default preset should resolve to 3B");
+        assert_eq!(m3.id, "qwen2.5-3b");
+        assert_eq!(m3.filename, "qwen2.5-3b-instruct-q4_k_m.gguf");
+
+        let m7 = resolve_model_spec(Some("qwen2.5-7b")).expect("7B preset should resolve");
+        assert_eq!(m7.id, "qwen2.5-7b");
+        assert_eq!(m7.filename, "Qwen2.5-7B-Instruct-Q4_K_M.gguf");
+        assert!(m7.url.starts_with("https://huggingface.co/"));
+
+        let m14 = resolve_model_spec(Some("qwen2.5-14b")).expect("14B preset should resolve");
+        assert_eq!(m14.id, "qwen2.5-14b");
+        assert_eq!(m14.filename, "Qwen2.5-14B-Instruct-Q4_K_M.gguf");
+        assert!(m14.url.starts_with("https://huggingface.co/"));
+
+        assert!(resolve_model_spec(Some("https://evil.example/model.gguf")).is_err());
+        assert!(resolve_model_spec(Some("unknown-model")).is_err());
     }
 }

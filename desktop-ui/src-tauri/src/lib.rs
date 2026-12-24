@@ -81,6 +81,7 @@ async fn download_qwen_model(
     app: AppHandle,
     state: State<'_, AppState>,
     dest_dir: Option<String>,
+    model_id: Option<String>,
 ) -> Result<String, String> {
     if state
         .download_active
@@ -97,7 +98,7 @@ async fn download_qwen_model(
 
     let cancel_flag = Arc::clone(&state.download_cancel);
     let active_flag = Arc::clone(&state.download_active);
-    let result = download_qwen_model_impl(app, target_dir, cancel_flag).await;
+    let result = download_qwen_model_impl(app, target_dir, model_id, cancel_flag).await;
     active_flag.store(false, Ordering::SeqCst);
     result
 }

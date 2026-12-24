@@ -5,6 +5,7 @@ import {
   getHealth,
   getIndexStatus,
   getLatestEval,
+  getModelsCatalog,
   getSessionDetail,
   getSessions,
   pollHealthUntilReady,
@@ -31,11 +32,14 @@ import type {
   EvalMetricsRecord,
   FileOpHistoryEntry,
   HealthResponse,
+  ModelCatalogResponse,
+  ModelPreset,
+  ModelPresetId,
   StudyMessageRecord,
   StudySessionRecord,
 } from "../api/types";
 import { GroundingBadge, LeanVerdictBadge, StatusBadge } from "../components/Badge";
-import { RefreshIcon } from "../components/Icons";
+import { CheckIcon, DownloadIcon, RefreshIcon } from "../components/Icons";
 import { useI18n } from "../i18n/I18nContext";
 import { DEFAULT_LOCAL_SETTINGS, type LocalSettings } from "../utils/storage";
 
@@ -52,14 +56,16 @@ export function SystemView({
   onReopenOnboarding,
   onVaultChanged,
 }: SystemViewProps) {
-  const { t } = useI18n();
+  const { locale, t } = useI18n();
   const tauriMode = isTauriRuntime();
   const [draft, setDraft] = useState<LocalSettings>(settings);
   const [savedNotice, setSavedNotice] = useState(false);
 
   const [runtimeStatus, setRuntimeStatus] = useState<RuntimeStatus | null>(null);
+  const [modelCatalog, setModelCatalog] = useState<ModelCatalogResponse | null>(null);
   const [restarting, setRestarting] = useState(false);
-  const [downloading, setDownloading] = useState(false);
+  const [switchingModelId, setSwitchingModelId] = useState<ModelPresetId | null>(null);
+  const [downloadingModelId, setDownloadingModelId] = useState<ModelPresetId | null>(null);
   const [downloadProgress, setDownloadProgress] = useState<ModelDownloadProgress | null>(null);
   const [downloadError, setDownloadError] = useState<string | null>(null);
 
@@ -79,6 +85,8 @@ export function SystemView({
   const [sessionMessages, setSessionMessages] = useState<StudyMessageRecord[]>([]);
   const [loadingMessages, setLoadingMessages] = useState(false);
 
+  const downloading = downloadingModelId !== null;
+
   useEffect(() => {
     setDraft(settings);
   }, [settings]);
@@ -91,7 +99,7 @@ export function SystemView({
     void onModelDownloadProgress((progress) => {
       setDownloadProgress(progress);
       if (progress.status === "completed" || progress.status === "cancelled") {
-        setDownloading(false);
+        setDownloadingModelId(null);
       }
     }).then((fn) => {
       unlisten = fn;
@@ -103,44 +111,62 @@ export function SystemView({
     };
   }, [tauriMode]);
 
-  const refreshSystem = useCallback(async () => {
-    setLoading(true);
-    setHealthError(null);
-    if (tauriMode) {
-      void getRuntimeStatus()
-        .then((st) => setRuntimeStatus(st))
-        .catch(() => setRuntimeStatus(null));
-    }
-    try {
-      const h = await getHealth(settings.apiBase);
-      setHealth(h);
-
-      const [sessRes, evalRes, opsRes] = await Promise.all([
-        getSessions({ limit: 20 }, settings.apiBase).catch(() => null),
-        getLatestEval(settings.apiBase).catch(() => null),
-        getFileOpsHistory(20, settings.apiBase).catch(() => null),
-      ]);
-      setSessions(sessRes ? sessRes.sessions : []);
-      setLatestEval(evalRes ? evalRes.latest : null);
-      setFileOps(opsRes ? opsRes.operations : []);
-    } catch (err: unknown) {
-      setHealth(null);
-      setSessions([]);
-      setLatestEval(null);
-      setFileOps([]);
-      if (err instanceof ApiClientError) {
-        setHealthError(err.userMessageVi);
-      } else {
-        setHealthError("Không thể kết nối tới máy chủ cục bộ.");
+  const refreshSystem = useCallback(
+    async (overrideModelPath?: string) => {
+      setLoading(true);
+      setHealthError(null);
+      let currentRuntime: RuntimeStatus | null = runtimeStatus;
+      if (tauriMode) {
+        try {
+          currentRuntime = await getRuntimeStatus();
+          setRuntimeStatus(currentRuntime);
+        } catch {
+          currentRuntime = null;
+          setRuntimeStatus(null);
+        }
       }
-    } finally {
-      setLoading(false);
-    }
-  }, [settings.apiBase, tauriMode]);
+      try {
+        const h = await getHealth(settings.apiBase);
+        setHealth(h);
+
+        const activePath = overrideModelPath ?? settings.modelPath;
+        const [sessRes, evalRes, opsRes, catalogRes] = await Promise.all([
+          getSessions({ limit: 20 }, settings.apiBase).catch(() => null),
+          getLatestEval(settings.apiBase).catch(() => null),
+          getFileOpsHistory(20, settings.apiBase).catch(() => null),
+          getModelsCatalog(
+            {
+              modelsDir: currentRuntime?.default_models_dir,
+              activeModelPath: activePath,
+            },
+            settings.apiBase
+          ).catch(() => null),
+        ]);
+        setSessions(sessRes ? sessRes.sessions : []);
+        setLatestEval(evalRes ? evalRes.latest : null);
+        setFileOps(opsRes ? opsRes.operations : []);
+        setModelCatalog(catalogRes);
+      } catch (err: unknown) {
+        setHealth(null);
+        setSessions([]);
+        setLatestEval(null);
+        setFileOps([]);
+        setModelCatalog(null);
+        if (err instanceof ApiClientError) {
+          setHealthError(err.userMessageVi);
+        } else {
+          setHealthError("Không thể kết nối tới máy chủ cục bộ.");
+        }
+      } finally {
+        setLoading(false);
+      }
+    },
+    [runtimeStatus, settings.apiBase, settings.modelPath, tauriMode]
+  );
 
   useEffect(() => {
     void refreshSystem();
-  }, [refreshSystem]);
+  }, [settings.apiBase, settings.modelPath, tauriMode]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const handleReindex = async () => {
     if (indexing) {
@@ -157,7 +183,9 @@ export function SystemView({
           const elapsedPart = ` · ${(st.elapsed_ms / 1000).toFixed(2)}s`;
           if (st.status === "error") {
             setIndexNotice(null);
-            setIndexError(st.error ? `Lập chỉ mục thất bại: ${st.error}` : "Không thể lập chỉ mục lại Vault.");
+            setIndexError(
+              st.error ? `Lập chỉ mục thất bại: ${st.error}` : "Không thể lập chỉ mục lại Vault."
+            );
           } else if (st.status === "cancelled") {
             setIndexNotice(
               `Đã dừng lập chỉ mục (${st.processed_files}/${st.total_files} tệp · tổng ${st.total_chunks} đoạn${elapsedPart}).`
@@ -247,7 +275,7 @@ export function SystemView({
     setRestarting(true);
     setHealthError(null);
     setIndexError(null);
-    setIndexNotice("Đang khởi động dịch vụ nền...");
+    setIndexNotice("Đang khởi động lại dịch vụ nền (sdesk-server & llama-server)...");
     try {
       onUpdateSettings(target);
       const status = await startOrRestartServices(toTauriConfig(target));
@@ -258,7 +286,7 @@ export function SystemView({
         setHealth(h);
         setHealthError(null);
         onVaultChanged?.();
-        await refreshSystem();
+        await refreshSystem(target.modelPath);
         setIndexNotice("Đã khởi động lại dịch vụ nền (sdesk-server & llama-server).");
       } catch (pollErr: unknown) {
         setHealth(null);
@@ -266,7 +294,9 @@ export function SystemView({
         if (pollErr instanceof ApiClientError) {
           setHealthError(pollErr.userMessageVi);
         } else {
-          setHealthError("Dịch vụ nền vẫn chưa phản hồi sau khi khởi động lại. Hãy nhấn Làm mới.");
+          setHealthError(
+            "Dịch vụ nền vẫn chưa phản hồi sau khi khởi động lại. Hãy nhấn Làm mới."
+          );
         }
       }
     } catch (err: unknown) {
@@ -300,26 +330,57 @@ export function SystemView({
     }
   };
 
-  const handleDownloadModel = async () => {
-    if (!tauriMode || downloading) {
+  const handleUseInstalledPreset = async (preset: ModelPreset) => {
+    if (!preset.local_path || restarting || switchingModelId !== null) {
       return;
     }
-    setDownloading(true);
+    setSwitchingModelId(preset.id);
+    setDownloadError(null);
+    const next: LocalSettings = { ...draft, modelPath: preset.local_path };
+    setDraft(next);
+    onUpdateSettings(next);
+    try {
+      if (tauriMode) {
+        await handleRestartServices(next);
+      } else {
+        await refreshSystem(preset.local_path);
+        setIndexNotice(
+          locale === "vi"
+            ? `Đã chuyển cấu hình sang ${preset.name} (${preset.local_path}).`
+            : `Switched model path to ${preset.name} (${preset.local_path}).`
+        );
+      }
+    } finally {
+      setSwitchingModelId(null);
+    }
+  };
+
+  const handleDownloadPreset = async (preset: ModelPreset) => {
+    if (!tauriMode || downloading || restarting) {
+      return;
+    }
+    setDownloadingModelId(preset.id);
     setDownloadError(null);
     setDownloadProgress(null);
     try {
-      const downloadedPath = await downloadQwenModel(runtimeStatus?.default_models_dir);
+      const targetDir = runtimeStatus?.default_models_dir || modelCatalog?.models_dir;
+      const downloadedPath = await downloadQwenModel(targetDir, preset.id);
       const next: LocalSettings = { ...draft, modelPath: downloadedPath };
       setDraft(next);
       onUpdateSettings(next);
-      setIndexNotice(`Đã tải xong mô hình Qwen 2.5 3B vào: ${downloadedPath}`);
+      setIndexNotice(
+        locale === "vi"
+          ? `Đã tải xong ${preset.name} vào: ${downloadedPath}. Đang khởi động lại llama-server...`
+          : `Downloaded ${preset.name} to: ${downloadedPath}. Reloading llama-server...`
+      );
+      await handleRestartServices(next);
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err);
       if (msg !== "CANCELLED") {
         setDownloadError(`Tải mô hình thất bại: ${msg}`);
       }
     } finally {
-      setDownloading(false);
+      setDownloadingModelId(null);
     }
   };
 
@@ -341,14 +402,26 @@ export function SystemView({
       (draft.allowWebFetch !== settings.allowWebFetch ||
         draft.vaultPath !== settings.vaultPath ||
         draft.dbPath !== settings.dbPath ||
-        draft.inboxPath !== settings.inboxPath);
+        draft.inboxPath !== settings.inboxPath ||
+        draft.modelPath !== settings.modelPath);
     onUpdateSettings(draft);
     setSavedNotice(true);
     window.setTimeout(() => setSavedNotice(false), 2500);
     if (needsRestart) {
       void handleRestartServices(draft);
+    } else {
+      void refreshSystem(draft.modelPath);
     }
   };
+
+  const hw = modelCatalog?.hardware;
+  const hwSummary = hw
+    ? hw.gpu_detected && hw.gpu_name
+      ? `RAM ${hw.ram_gb.toFixed(0)} GB · ${hw.gpu_name}${
+          hw.gpu_vram_gb ? ` (${hw.gpu_vram_gb.toFixed(1)} GB VRAM)` : ""
+        }`
+      : `RAM ${hw.ram_gb.toFixed(0)} GB · ${t.system.cpuMode}`
+    : null;
 
   return (
     <div className="workspace-inner">
@@ -452,20 +525,22 @@ export function SystemView({
               />
             </div>
           </div>
-          {tauriMode && runtimeStatus && (
+          {(tauriMode && runtimeStatus) || hw ? (
             <div className="kv-item">
               <span className="kv-label">{t.system.aiHardware}</span>
               <div className="kv-value">
                 <StatusBadge
-                  ok={runtimeStatus.gpu_detected}
+                  ok={Boolean(runtimeStatus?.gpu_detected || hw?.gpu_detected)}
                   okLabel={
-                    runtimeStatus.gpu_name ? `GPU: ${runtimeStatus.gpu_name}` : "NVIDIA GPU"
+                    runtimeStatus?.gpu_name || hw?.gpu_name
+                      ? `GPU: ${runtimeStatus?.gpu_name || hw?.gpu_name}`
+                      : "NVIDIA GPU"
                   }
                   failLabel={t.system.cpuMode}
                 />
               </div>
             </div>
-          )}
+          ) : null}
         </div>
 
         {health && (
@@ -498,6 +573,139 @@ export function SystemView({
           </div>
         )}
       </div>
+
+      {/* Hardware-Aware Multi-Model Selector & Downloader (3B / 7B / 14B) */}
+      <section className="card field-stack" aria-label={t.system.modelPickerTitle}>
+        <div className="row-between" style={{ alignItems: "flex-start" }}>
+          <div>
+            <h2 className="card-title">{t.system.modelPickerTitle}</h2>
+            <div className="card-muted" style={{ marginTop: 2 }}>
+              {t.system.modelPickerSub}
+            </div>
+          </div>
+          {hwSummary && (
+            <div className="hardware-pill mono">
+              <span className="hardware-pill-label">{t.system.detectedHardwareLabel}</span>{" "}
+              <strong>{hwSummary}</strong>
+            </div>
+          )}
+        </div>
+
+        {modelCatalog && modelCatalog.models.length > 0 && (
+          <div className="model-preset-grid">
+            {modelCatalog.models.map((preset) => {
+              const isDownloadingThis = downloadingModelId === preset.id;
+              const isSwitchingThis = switchingModelId === preset.id;
+              const tierLabel = locale === "vi" ? preset.tier_label_vi : preset.tier_label_en;
+              const hwNote = locale === "vi" ? preset.hardware_note_vi : preset.hardware_note_en;
+
+              return (
+                <div
+                  key={preset.id}
+                  className={`model-preset-card ${preset.recommended ? "recommended" : ""} ${
+                    preset.active ? "active" : ""
+                  }`}
+                >
+                  <div className="model-preset-head">
+                    <div>
+                      <div className="model-preset-name">{preset.name}</div>
+                      <div className="model-preset-sub mono">
+                        {preset.quant} · ~{preset.size_gb.toFixed(1)} GB · {tierLabel}
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="model-preset-badges">
+                    {preset.recommended && (
+                      <span className="badge badge-topic">{t.system.recommendedBadge}</span>
+                    )}
+                    {preset.active && (
+                      <span className="badge badge-grounded">{t.system.activeModelBadge}</span>
+                    )}
+                    {preset.installed && !preset.active && (
+                      <span className="badge">{t.system.installedBadge}</span>
+                    )}
+                  </div>
+
+                  <div className="model-preset-hw">{hwNote}</div>
+
+                  <div className="model-preset-actions">
+                    {preset.installed ? (
+                      <button
+                        type="button"
+                        className={`btn btn-sm ${preset.active ? "btn-active" : "btn-primary"}`}
+                        disabled={preset.active || restarting || downloading || isSwitchingThis}
+                        onClick={() => void handleUseInstalledPreset(preset)}
+                        style={{ width: "100%" }}
+                      >
+                        <CheckIcon size={14} />
+                        {isSwitchingThis
+                          ? t.system.switchingModelBtn
+                          : preset.active
+                            ? t.system.activeModelBadge
+                            : t.system.useThisModelBtn}
+                      </button>
+                    ) : (
+                      <div className="row-gap" style={{ width: "100%" }}>
+                        <button
+                          type="button"
+                          className={`btn btn-sm ${preset.recommended ? "btn-primary" : ""}`}
+                          disabled={!tauriMode || downloading || restarting}
+                          title={!tauriMode ? t.system.tauriOnlyDownloadHint : undefined}
+                          onClick={() => void handleDownloadPreset(preset)}
+                          style={{ flex: "1 1 auto" }}
+                        >
+                          <DownloadIcon size={14} />
+                          {isDownloadingThis
+                            ? t.system.downloadingPresetBtn
+                            : `${t.system.downloadPresetBtn} (~${preset.size_gb.toFixed(1)} GB)`}
+                        </button>
+                        {isDownloadingThis && (
+                          <button
+                            type="button"
+                            className="btn btn-sm btn-danger"
+                            onClick={() => void handleCancelDownload()}
+                          >
+                            {t.system.cancelDownload}
+                          </button>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+
+        {downloadProgress && (
+          <div className="field-stack" style={{ gap: 6 }}>
+            <div className="row-between">
+              <span className="card-muted">{downloadProgress.message}</span>
+              <span className="mono" style={{ fontSize: 12 }}>
+                {formatBytesMB(downloadProgress.downloaded_bytes)}
+                {downloadProgress.total_bytes
+                  ? ` / ${formatBytesMB(downloadProgress.total_bytes)} (${downloadProgress.percent.toFixed(1)}%)`
+                  : ""}
+              </span>
+            </div>
+            <div
+              className="progress-track"
+              role="progressbar"
+              aria-valuenow={Math.round(downloadProgress.percent)}
+              aria-valuemin={0}
+              aria-valuemax={100}
+            >
+              <div
+                className="progress-fill"
+                style={{ width: `${Math.min(100, Math.max(0, downloadProgress.percent))}%` }}
+              />
+            </div>
+          </div>
+        )}
+
+        {downloadError && <div className="notice notice-error">{downloadError}</div>}
+      </section>
 
       {/* Configured Paths */}
       <form className="card field-stack" onSubmit={handleSaveSettings}>
@@ -597,60 +805,11 @@ export function SystemView({
           </div>
         </div>
 
-        {tauriMode && (
-          <div className="field-stack">
-            <div className="row-gap">
-              <button
-                type="button"
-                className="btn btn-sm"
-                disabled={downloading}
-                onClick={() => void handleDownloadModel()}
-              >
-                {downloading ? t.system.downloadingModel : t.system.downloadModel}
-              </button>
-              {downloading && (
-                <button
-                  type="button"
-                  className="btn btn-sm"
-                  onClick={() => void handleCancelDownload()}
-                >
-                  {t.system.cancelDownload}
-                </button>
-              )}
-            </div>
-
-            {downloadProgress && (
-              <div className="field-stack" style={{ gap: 6 }}>
-                <div className="row-between">
-                  <span className="card-muted">{downloadProgress.message}</span>
-                  <span className="mono" style={{ fontSize: 12 }}>
-                    {formatBytesMB(downloadProgress.downloaded_bytes)}
-                    {downloadProgress.total_bytes
-                      ? ` / ${formatBytesMB(downloadProgress.total_bytes)} (${downloadProgress.percent.toFixed(1)}%)`
-                      : ""}
-                  </span>
-                </div>
-                <div
-                  className="progress-track"
-                  role="progressbar"
-                  aria-valuenow={Math.round(downloadProgress.percent)}
-                  aria-valuemin={0}
-                  aria-valuemax={100}
-                >
-                  <div
-                    className="progress-fill"
-                    style={{ width: `${Math.min(100, Math.max(0, downloadProgress.percent))}%` }}
-                  />
-                </div>
-              </div>
-            )}
-
-            {downloadError && <div className="notice notice-error">{downloadError}</div>}
-          </div>
-        )}
-
         <div className="notice" style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-          <label className="checkbox-label" style={{ color: "var(--text-primary)", fontWeight: 600 }}>
+          <label
+            className="checkbox-label"
+            style={{ color: "var(--text-primary)", fontWeight: 600 }}
+          >
             <input
               type="checkbox"
               checked={draft.allowWebFetch}
@@ -801,12 +960,14 @@ export function SystemView({
                 <div
                   key={msg.message_id}
                   style={{
-                    paddingTop: 6,
+                    padding: "6px 0",
                     borderTop: "1px solid var(--border-hairline)",
                   }}
                 >
                   <div className="row-between">
-                    <strong className="mono">{msg.role}</strong>
+                    <strong className="mono">
+                      #{msg.turn_index} · {msg.role}
+                    </strong>
                     {msg.gate_verdict !== "NA" && <GroundingBadge status={msg.gate_verdict} />}
                   </div>
                   <div style={{ whiteSpace: "pre-wrap", marginTop: 4 }}>{msg.content}</div>
@@ -817,31 +978,33 @@ export function SystemView({
         )}
       </div>
 
-      {/* Latest Eval Summary (Real GET /evals/latest) */}
+      {/* Latest Behavioral Eval Summary */}
       {latestEval && (
         <div className="card" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
           <div className="card-header" style={{ marginBottom: 0 }}>
-            <h2 className="card-title">Lần đánh giá chất lượng gần nhất (Eval Metrics)</h2>
-            <span className="card-muted mono">{latestEval.dataset_version}</span>
+            <h2 className="card-title">Behavioral Eval Summary (SQLite)</h2>
+            <span className="mono card-muted">{latestEval.run_id}</span>
           </div>
           <div className="kv-grid">
             <div className="kv-item">
-              <span className="kv-label">Tỷ lệ trích dẫn</span>
-              <span className="kv-value mono">{Math.round(latestEval.citation_rate * 100)}%</span>
+              <span className="kv-label">Citation Rate</span>
+              <span className="kv-value mono">{(latestEval.citation_rate * 100).toFixed(1)}%</span>
             </div>
             <div className="kv-item">
-              <span className="kv-label">Độ chính xác từ chối</span>
+              <span className="kv-label">Search Before Answer</span>
               <span className="kv-value mono">
-                {Math.round(latestEval.refusal_accuracy * 100)}%
+                {(latestEval.search_before_answer_rate * 100).toFixed(1)}%
               </span>
             </div>
             <div className="kv-item">
-              <span className="kv-label">False-Pass</span>
-              <span className="kv-value mono">{latestEval.false_pass_count}</span>
+              <span className="kv-label">Refusal Accuracy</span>
+              <span className="kv-value mono">
+                {(latestEval.refusal_accuracy * 100).toFixed(1)}%
+              </span>
             </div>
             <div className="kv-item">
-              <span className="kv-label">VRAM đỉnh</span>
-              <span className="kv-value mono">{latestEval.peak_vram_mb.toFixed(0)} MB</span>
+              <span className="kv-label">False Pass Count</span>
+              <span className="kv-value mono">{latestEval.false_pass_count}</span>
             </div>
           </div>
         </div>

@@ -33,6 +33,12 @@ from typing import Any, Literal
 from pydantic import Field, ValidationError, field_validator
 
 from scholardesk.agentic_rag import bound_conversation_history
+from scholardesk.chat_store import (
+    DEFAULT_CHAT_TITLE,
+    DEFAULT_MEMORY_MAX_CHARS,
+    DEFAULT_MEMORY_MAX_TURNS,
+    ChatSessionStore,
+)
 from scholardesk.db import (
     connect_ro,
     get_qa_response_cache_entry,
@@ -59,6 +65,7 @@ from scholardesk.llm_runtime import (
     validate_loopback_host,
     validate_loopback_url,
 )
+from scholardesk.model_catalog import build_model_catalog, default_user_models_dir
 from scholardesk.qa_engine import (
     DEFAULT_TOP_K,
     HIGH_CONFIDENCE_GROUNDED_THRESHOLD,
@@ -182,6 +189,19 @@ class AskRequest(StrictSchema):
     async_mode: bool = False
     auto_supplement: bool = True
     use_cache: bool = True
+
+
+class CreateChatSessionRequest(StrictSchema):
+    """Strict JSON request schema for `POST /chat/sessions`."""
+
+    title: str | None = Field(default=None, max_length=120)
+    subject: str | None = Field(default=None, max_length=64)
+
+
+class RenameChatSessionRequest(StrictSchema):
+    """Strict JSON request schema for `PATCH /chat/sessions/{id}`."""
+
+    title: str = Field(min_length=1, max_length=120)
 
 
 class _AskJobCancelled(RuntimeError):
@@ -502,6 +522,27 @@ def _scan_external_inbox_files(inbox_dir: Path) -> list[Path]:
     return [entry.abs_path for entry in _scan_external_inbox_files_with_stats(inbox_dir).files]
 
 
+def _extract_effective_assistant_text(payload: dict[str, Any]) -> str:
+    """Extract the primary user-visible assistant answer text for persistent chat memory."""
+    answer = payload.get("answer")
+    answer_md = str(answer.get("answer_markdown", "")).strip() if isinstance(answer, dict) else ""
+    status = str(answer.get("status", "")) if isinstance(answer, dict) else ""
+    web_supp = payload.get("web_supplement")
+    web_summary = str(web_supp.get("summary", "")).strip() if isinstance(web_supp, dict) else ""
+    local_supp = payload.get("local_supplement")
+    local_text = str(local_supp.get("text", "")).strip() if isinstance(local_supp, dict) else ""
+
+    if status == "GROUNDED" and answer_md:
+        if web_summary:
+            return f"{answer_md}\n\n{web_summary}"
+        return answer_md
+    if web_summary:
+        return web_summary
+    if local_text:
+        return local_text
+    return answer_md
+
+
 class LocalAPIServer(ThreadingHTTPServer):
     """Loopback-only `ThreadingHTTPServer` holding validated ScholarDesk components."""
 
@@ -525,6 +566,8 @@ class LocalAPIServer(ThreadingHTTPServer):
         kernel_path: Path | None,
         inbox_dir: Path | None = None,
         web_fetcher: WebFetchClient | None = None,
+        models_dir: Path | None = None,
+        active_model_path: str | None = None,
     ) -> None:
         self.address_family = socket.AF_INET6 if ":" in server_address[0] else socket.AF_INET
         self.vault_root = vault_root
@@ -534,6 +577,16 @@ class LocalAPIServer(ThreadingHTTPServer):
             inbox_dir.resolve(strict=False)
             if inbox_dir is not None
             else (vault_root / "inbox").resolve(strict=False)
+        )
+        self.models_dir = (
+            models_dir.resolve(strict=False)
+            if models_dir is not None
+            else None
+        )
+        self.active_model_path = (
+            active_model_path.strip()
+            if active_model_path is not None and active_model_path.strip()
+            else None
         )
         self.llm_url = llm_url
         self.retriever = retriever
@@ -1521,6 +1574,8 @@ class LocalAPIServer(ThreadingHTTPServer):
         persist_session: bool,
         target_session_id: str | None,
         history: list[tuple[str, str]] | None,
+        rolling_summary: str | None = None,
+        chat_session_id: str | None = None,
         cancel_event: threading.Event | None = None,
         on_stage: Callable[[str], None] | None = None,
     ) -> dict[str, Any]:
@@ -1536,8 +1591,46 @@ class LocalAPIServer(ThreadingHTTPServer):
             if cancel_event is not None and cancel_event.is_set():
                 raise _AskJobCancelled("Q&A job cancelled by user.")
 
+        def _persist_chat_turn(
+            *,
+            resolved_id: str | None,
+            norm_q: str,
+            payload_dict: dict[str, Any],
+        ) -> str | None:
+            if not self.db_path.is_file():
+                return resolved_id
+            chat_store = ChatSessionStore(self.db_path)
+            effective_id = chat_session_id or resolved_id
+            if effective_id is None:
+                created_chat = chat_store.create_session(
+                    title=DEFAULT_CHAT_TITLE,
+                    subject=cleaned_subject,
+                )
+                effective_id = created_chat.id
+            elif chat_store.get_session(effective_id) is None:
+                chat_store.create_session(
+                    title=DEFAULT_CHAT_TITLE,
+                    subject=cleaned_subject,
+                    session_id=effective_id,
+                )
+            payload_dict["session_id"] = effective_id
+            effective_text = _extract_effective_assistant_text(payload_dict)
+            chat_store.record_turn(
+                effective_id,
+                raw_question=req.question,
+                normalized_question=norm_q,
+                assistant_content=effective_text,
+                response_payload=payload_dict,
+                auto_title_if_default=True,
+            )
+            return effective_id
+
         # 0. Vault-versioned Q&A cache lookup (< 5 ms RAM / < 15 ms SQLite) for standalone queries
-        should_cache = bool(req.use_cache) and not bool(history)
+        should_cache = (
+            bool(req.use_cache)
+            and not bool(history)
+            and not bool(rolling_summary and rolling_summary.strip())
+        )
         vault_epoch = self.current_vault_epoch()
         cache_key = self.build_qa_cache_key(
             question=req.question,
@@ -1554,7 +1647,7 @@ class LocalAPIServer(ThreadingHTTPServer):
         )
         if cached_payload is not None:
             _check_cancel()
-            resolved_session_id = target_session_id
+            resolved_session_id = target_session_id or chat_session_id
             if persist_session and self.db_path.is_file():
                 store = StudySessionStore(self.db_path)
                 if resolved_session_id is None:
@@ -1563,6 +1656,12 @@ class LocalAPIServer(ThreadingHTTPServer):
                         title=req.question.strip()[:80] or f"{cleaned_subject} Study Session",
                     )
                     resolved_session_id = created.session_id
+                elif store.get_session(resolved_session_id) is None:
+                    store.create_session(
+                        subject=cleaned_subject,
+                        title=req.question.strip()[:80] or f"{cleaned_subject} Study Session",
+                        session_id=resolved_session_id,
+                    )
                 try:
                     cached_model = QAResponse.model_validate(cached_payload)
                     from scholardesk.qa_engine import QAResult
@@ -1579,9 +1678,37 @@ class LocalAPIServer(ThreadingHTTPServer):
                     )
                 except Exception:
                     pass
-            cached_payload["session_id"] = resolved_session_id
             cached_payload["cache_hit"] = True
             cached_payload["elapsed_ms"] = max(0, int(round((time.perf_counter() - t0) * 1000.0)))
+            cached_norm_q = str(cached_payload.get("normalized_question") or req.question)
+            if chat_session_id is not None or persist_session:
+                resolved_session_id = _persist_chat_turn(
+                    resolved_id=resolved_session_id,
+                    norm_q=cached_norm_q,
+                    payload_dict=cached_payload,
+                )
+            elif self.db_path.is_file():
+                # Keep warm cache hits well under 50 ms by deferring auto-created chat persistence
+                # until after the HTTP response is flushed.
+                async_sid = f"chat_{uuid.uuid4().hex[:16]}"
+                resolved_session_id = async_sid
+                cached_payload["session_id"] = async_sid
+                payload_snapshot = dict(cached_payload)
+
+                def _bg_persist_cached() -> None:
+                    try:
+                        _persist_chat_turn(
+                            resolved_id=async_sid,
+                            norm_q=cached_norm_q,
+                            payload_dict=payload_snapshot,
+                        )
+                    except Exception:
+                        pass
+
+                bg_timer = threading.Timer(0.05, _bg_persist_cached)
+                bg_timer.daemon = True
+                bg_timer.start()
+            cached_payload["session_id"] = resolved_session_id
             cached_payload["remaining_web_quota"] = self.web_fetcher.quota.remaining(resolved_session_id)
             return cached_payload
 
@@ -1594,6 +1721,8 @@ class LocalAPIServer(ThreadingHTTPServer):
             req.question,
             llm_url=target_llm_url,
             enable_llm=True,
+            history=history,
+            rolling_summary=rolling_summary,
         )
         effective_question = norm_result.normalized_question or req.question
         outbound_web_query = norm_result.web_search_query or effective_question
@@ -1718,6 +1847,8 @@ class LocalAPIServer(ThreadingHTTPServer):
                             missing_aspects=qa_result.missing_aspects,
                             sources=sources,
                             llm_url=target_llm_url,
+                            history=history,
+                            rolling_summary=rolling_summary,
                         )
                         llm_ms = max(0, int(round((time.perf_counter() - t_llm0) * 1000.0)))
                         web_elapsed_ms = max(0, int(round((time.perf_counter() - t_web) * 1000.0)))
@@ -1761,6 +1892,8 @@ class LocalAPIServer(ThreadingHTTPServer):
                                 else None
                             ),
                             llm_url=target_llm_url,
+                            history=history,
+                            rolling_summary=rolling_summary,
                         )
                         llm_ms = max(0, int(round((time.perf_counter() - t_llm0) * 1000.0)))
                         zone3_source = "local_offline_fallback"
@@ -1778,7 +1911,7 @@ class LocalAPIServer(ThreadingHTTPServer):
 
         _check_cancel()
 
-        resolved_session_id = target_session_id
+        resolved_session_id = target_session_id or chat_session_id
         if persist_session and self.db_path.is_file():
             store = StudySessionStore(self.db_path)
             if resolved_session_id is None:
@@ -1787,6 +1920,12 @@ class LocalAPIServer(ThreadingHTTPServer):
                     title=req.question.strip()[:80] or f"{cleaned_subject} Study Session",
                 )
                 resolved_session_id = created.session_id
+            elif store.get_session(resolved_session_id) is None:
+                store.create_session(
+                    subject=cleaned_subject,
+                    title=req.question.strip()[:80] or f"{cleaned_subject} Study Session",
+                    session_id=resolved_session_id,
+                )
             store.record_qa_turn(
                 resolved_session_id,
                 question=req.question,
@@ -1826,6 +1965,12 @@ class LocalAPIServer(ThreadingHTTPServer):
             stage_timings=stage_timings,
         )
         payload = response_model.model_dump()
+        resolved_session_id = _persist_chat_turn(
+            resolved_id=resolved_session_id,
+            norm_q=effective_question,
+            payload_dict=payload,
+        )
+        payload["session_id"] = resolved_session_id
 
         # Cache completed responses except transient local-LLM-offline refusals with no Zone 3 output.
         refusal_lower = (qa_result.answer.refusal_reason or "").lower()
@@ -1848,6 +1993,8 @@ class LocalAPIServer(ThreadingHTTPServer):
         persist_session: bool,
         target_session_id: str | None,
         history: list[tuple[str, str]] | None,
+        rolling_summary: str | None = None,
+        chat_session_id: str | None = None,
     ) -> str:
         """Launch a true background daemon thread for Q&A independent of HTTP socket or window focus."""
         job_id = f"ask_{uuid.uuid4().hex[:12]}"
@@ -1895,6 +2042,8 @@ class LocalAPIServer(ThreadingHTTPServer):
                     persist_session=persist_session,
                     target_session_id=target_session_id,
                     history=history,
+                    rolling_summary=rolling_summary,
+                    chat_session_id=chat_session_id,
                     cancel_event=cancel_event,
                     on_stage=_on_stage,
                 )
@@ -2030,7 +2179,7 @@ class _LocalAPIHandler(BaseHTTPRequestHandler):
         if origin and origin in ALLOWED_CORS_ORIGINS:
             self.send_header("Access-Control-Allow-Origin", origin)
             self.send_header("Vary", "Origin")
-            self.send_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
+            self.send_header("Access-Control-Allow-Methods", "GET, POST, PATCH, DELETE, OPTIONS")
             self.send_header("Access-Control-Allow-Headers", "Content-Type")
 
     def _send_json(
@@ -2071,6 +2220,21 @@ class _LocalAPIHandler(BaseHTTPRequestHandler):
         if extra:
             payload.update(extra)
         self._send_json(status, payload, close_connection=close_connection)
+
+    def _drain_optional_body(self) -> None:
+        """Drain small POST body bytes on bodyless endpoints so Windows TCP never emits RST on close."""
+        hdr = self.headers.get("Content-Length")
+        if not hdr:
+            return
+        try:
+            length = int(hdr)
+        except ValueError:
+            return
+        if 0 < length <= MAX_REQUEST_BODY_BYTES:
+            try:
+                self.rfile.read(length)
+            except OSError:
+                pass
 
     def _drain_oversized_body(self, content_length: int) -> None:
         """Drain bounded unread bytes before closing on 413 so Windows sockets do not emit TCP RST."""
@@ -2172,6 +2336,9 @@ class _LocalAPIHandler(BaseHTTPRequestHandler):
         if len(segments) == 2 and segments[0] == "sessions":
             self._handle_delete_session(urllib.parse.unquote(segments[1]))
             return
+        if len(segments) == 3 and segments[0] == "chat" and segments[1] == "sessions":
+            self._handle_delete_chat_session(urllib.parse.unquote(segments[2]))
+            return
         self._send_error_json(
             405,
             "METHOD_NOT_ALLOWED",
@@ -2182,6 +2349,19 @@ class _LocalAPIHandler(BaseHTTPRequestHandler):
         self._send_error_json(405, "METHOD_NOT_ALLOWED", "HTTP PUT is not supported.")
 
     def do_PATCH(self) -> None:  # noqa: N802
+        try:
+            self._dispatch_patch()
+        except Exception as exc:
+            logger.exception("Unhandled PATCH error on %s", self.path)
+            self._send_error_json(500, "INTERNAL_ERROR", f"Internal server error ({type(exc).__name__}).")
+
+    def _dispatch_patch(self) -> None:
+        parsed = urllib.parse.urlparse(self.path)
+        path = parsed.path.rstrip("/") or "/"
+        segments = [seg for seg in path.split("/") if seg]
+        if len(segments) == 3 and segments[0] == "chat" and segments[1] == "sessions":
+            self._handle_rename_chat_session(urllib.parse.unquote(segments[2]))
+            return
         self._send_error_json(405, "METHOD_NOT_ALLOWED", "HTTP PATCH is not supported.")
 
     def _dispatch_get(self) -> None:
@@ -2192,6 +2372,17 @@ class _LocalAPIHandler(BaseHTTPRequestHandler):
         if path == "/health":
             self._handle_health()
             return
+        if path == "/models/catalog":
+            self._handle_models_catalog(params)
+            return
+        if path == "/chat/sessions":
+            self._handle_list_chat_sessions(params)
+            return
+        if path.startswith("/chat/sessions/"):
+            segments = [seg for seg in path.split("/") if seg]
+            if len(segments) == 3 and segments[0] == "chat" and segments[1] == "sessions":
+                self._handle_get_chat_session(urllib.parse.unquote(segments[2]))
+                return
         if path == "/index/status":
             self._handle_index_status()
             return
@@ -2234,6 +2425,9 @@ class _LocalAPIHandler(BaseHTTPRequestHandler):
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path.rstrip("/") or "/"
 
+        if path == "/chat/sessions":
+            self._handle_create_chat_session()
+            return
         if path == "/search":
             self._handle_search()
             return
@@ -2443,6 +2637,7 @@ class _LocalAPIHandler(BaseHTTPRequestHandler):
         self._send_json(200, self.server.get_index_status_snapshot())
 
     def _handle_index_cancel(self) -> None:
+        self._drain_optional_body()
         self._send_json(200, self.server.request_index_cancel())
 
     def _handle_index(self) -> None:
@@ -2594,6 +2789,175 @@ class _LocalAPIHandler(BaseHTTPRequestHandler):
             },
         )
 
+    def _handle_models_catalog(self, params: dict[str, list[str]]) -> None:
+        raw_models_dir = params.get("models_dir", [None])[0]
+        raw_active_path = params.get("active_model_path", [None])[0]
+
+        primary_dir = (
+            Path(raw_models_dir.strip()).expanduser().resolve(strict=False)
+            if isinstance(raw_models_dir, str) and raw_models_dir.strip()
+            else (self.server.models_dir or default_user_models_dir())
+        )
+        extra_dirs: list[Path] = []
+        if self.server.models_dir is not None:
+            extra_dirs.append(self.server.models_dir)
+        vault_sibling_models = (self.server.vault_root.parent / "models").resolve(strict=False)
+        extra_dirs.append(vault_sibling_models)
+        extra_dirs.append(default_user_models_dir())
+
+        active_model_path = (
+            raw_active_path.strip()
+            if isinstance(raw_active_path, str) and raw_active_path.strip()
+            else self.server.active_model_path
+        )
+        catalog = build_model_catalog(
+            models_dir=primary_dir,
+            extra_search_dirs=extra_dirs,
+            active_model_path=active_model_path,
+        )
+        self._send_json(200, catalog.model_dump())
+
+    def _handle_list_chat_sessions(self, params: dict[str, list[str]]) -> None:
+        try:
+            limit = _parse_positive_int_query(params, "limit", 50)
+        except ValueError as exc:
+            self._send_error_json(400, "INVALID_REQUEST", str(exc))
+            return
+
+        if not self.server.db_path.is_file():
+            self._send_json(200, {"ok": True, "sessions": []})
+            return
+
+        store = ChatSessionStore(self.server.db_path)
+        sessions = store.list_sessions(limit=limit)
+        self._send_json(
+            200,
+            {
+                "ok": True,
+                "sessions": [s.model_dump() for s in sessions],
+            },
+        )
+
+    def _handle_create_chat_session(self) -> None:
+        body = self._read_json_body()
+        if body is None:
+            return
+        try:
+            req = CreateChatSessionRequest.model_validate(body)
+        except ValidationError as exc:
+            self._send_error_json(400, "INVALID_REQUEST", _format_validation_error(exc))
+            return
+
+        if not self.server.db_path.is_file():
+            self._send_error_json(
+                503,
+                "DB_NOT_INITIALIZED",
+                "SQLite database is not initialized. Run 'sdesk init' first.",
+            )
+            return
+
+        store = ChatSessionStore(self.server.db_path)
+        title = req.title.strip() if req.title and req.title.strip() else DEFAULT_CHAT_TITLE
+        subject = req.subject.strip() if req.subject and req.subject.strip() else ALL_VAULT_SUBJECT
+        try:
+            created = store.create_session(title=title, subject=subject)
+        except ValueError as exc:
+            self._send_error_json(400, "INVALID_REQUEST", str(exc))
+            return
+        self._send_json(
+            201,
+            {
+                "ok": True,
+                "session": created.model_dump(),
+            },
+        )
+
+    def _handle_get_chat_session(self, session_id: str) -> None:
+        cleaned_id = session_id.strip()
+        if not cleaned_id or "\x00" in cleaned_id:
+            self._send_error_json(400, "INVALID_REQUEST", "Session ID must be non-empty.")
+            return
+        if not self.server.db_path.is_file():
+            self._send_error_json(404, "SESSION_NOT_FOUND", f"Chat session not found: {cleaned_id}")
+            return
+
+        store = ChatSessionStore(self.server.db_path)
+        session = store.get_session(cleaned_id)
+        if session is None:
+            self._send_error_json(404, "SESSION_NOT_FOUND", f"Chat session not found: {cleaned_id}")
+            return
+        messages = store.get_messages(session.id)
+        self._send_json(
+            200,
+            {
+                "messages": [m.model_dump() for m in messages],
+                "ok": True,
+                "session": session.model_dump(),
+                "session_id": session.id,
+            },
+        )
+
+    def _handle_rename_chat_session(self, session_id: str) -> None:
+        cleaned_id = session_id.strip()
+        if not cleaned_id or "\x00" in cleaned_id:
+            self._send_error_json(400, "INVALID_REQUEST", "Session ID must be non-empty.")
+            return
+        body = self._read_json_body()
+        if body is None:
+            return
+        try:
+            req = RenameChatSessionRequest.model_validate(body)
+        except ValidationError as exc:
+            self._send_error_json(400, "INVALID_REQUEST", _format_validation_error(exc))
+            return
+        if not self.server.db_path.is_file():
+            self._send_error_json(404, "SESSION_NOT_FOUND", f"Chat session not found: {cleaned_id}")
+            return
+
+        store = ChatSessionStore(self.server.db_path)
+        try:
+            updated = store.rename_session(cleaned_id, req.title)
+        except ValueError as exc:
+            self._send_error_json(400, "INVALID_REQUEST", str(exc))
+            return
+        if updated is None:
+            self._send_error_json(404, "SESSION_NOT_FOUND", f"Chat session not found: {cleaned_id}")
+            return
+        self._send_json(
+            200,
+            {
+                "ok": True,
+                "session": updated.model_dump(),
+            },
+        )
+
+    def _handle_delete_chat_session(self, session_id: str) -> None:
+        cleaned_id = session_id.strip()
+        if not cleaned_id or "\x00" in cleaned_id:
+            self._send_error_json(400, "INVALID_REQUEST", "Session ID must be non-empty.")
+            return
+        if not self.server.db_path.is_file():
+            self._send_error_json(404, "SESSION_NOT_FOUND", f"Chat session not found: {cleaned_id}")
+            return
+
+        store = ChatSessionStore(self.server.db_path)
+        try:
+            deleted = store.delete_session(cleaned_id)
+        except ValueError as exc:
+            self._send_error_json(400, "INVALID_REQUEST", str(exc))
+            return
+        if not deleted:
+            self._send_error_json(404, "SESSION_NOT_FOUND", f"Chat session not found: {cleaned_id}")
+            return
+        self._send_json(
+            200,
+            {
+                "deleted": True,
+                "ok": True,
+                "session_id": cleaned_id,
+            },
+        )
+
     def _handle_list_evals(self, params: dict[str, list[str]]) -> None:
         try:
             limit = _parse_positive_int_query(params, "limit", 20)
@@ -2734,6 +3098,7 @@ class _LocalAPIHandler(BaseHTTPRequestHandler):
         self._send_json(200, snap)
 
     def _handle_ask_cancel(self, job_id: str) -> None:
+        self._drain_optional_body()
         cleaned = job_id.strip()
         if not cleaned:
             self._send_error_json(400, "INVALID_REQUEST", "Job ID must be non-empty.")
@@ -2768,51 +3133,82 @@ class _LocalAPIHandler(BaseHTTPRequestHandler):
                 self._send_error_json(400, exc.code, str(exc))
                 return
 
-        persist_session = bool(req.session_id) or bool(req.save_session)
+        persist_session = bool(req.save_session)
         target_session_id: str | None = None
+        chat_session_id: str | None = None
         history: list[tuple[str, str]] | None = None
+        rolling_summary: str | None = None
 
-        if persist_session:
-            if not self.server.db_path.is_file():
-                self._send_error_json(
-                    503,
-                    "DB_NOT_INITIALIZED",
-                    "SQLite database is not initialized. Run 'sdesk init' first.",
-                )
-                return
-            store = StudySessionStore(self.server.db_path)
+        if self.server.db_path.is_file():
+            chat_store = ChatSessionStore(self.server.db_path)
+            study_store = StudySessionStore(self.server.db_path)
+
             if req.session_id:
-                existing = store.get_session(req.session_id)
-                if existing is not None:
-                    if existing.subject != cleaned_subject:
+                existing_chat = chat_store.get_session(req.session_id)
+                existing_study = study_store.get_session(req.session_id)
+
+                if existing_chat is not None:
+                    chat_session_id = existing_chat.id
+                    memory = chat_store.build_memory(
+                        existing_chat.id,
+                        max_turns=DEFAULT_MEMORY_MAX_TURNS,
+                        max_chars=DEFAULT_MEMORY_MAX_CHARS,
+                    )
+                    if memory.recent_turns:
+                        history = list(memory.recent_turns)
+                    if memory.rolling_summary:
+                        rolling_summary = memory.rolling_summary
+                    if existing_study is not None and existing_study.subject == cleaned_subject:
+                        persist_session = True
+                        target_session_id = existing_study.session_id
+                elif existing_study is not None:
+                    if existing_study.subject != cleaned_subject:
                         self._send_error_json(
                             409,
                             "SUBJECT_MISMATCH",
-                            f"Session '{existing.session_id}' is bound to '{existing.subject}', "
+                            f"Session '{existing_study.session_id}' is bound to '{existing_study.subject}', "
                             f"not '{cleaned_subject}'.",
                         )
                         return
-                    target_session_id = existing.session_id
-                    history = store.get_history_for_prompt(
-                        existing.session_id,
+                    persist_session = True
+                    target_session_id = existing_study.session_id
+                    chat_session_id = existing_study.session_id
+                    history = study_store.get_history_for_prompt(
+                        existing_study.session_id,
                         max_messages=MAX_HISTORY_TURNS * 2,
                     )
                 else:
-                    created = store.create_session(
+                    # Brand-new client-supplied session_id -> persist in chat_sessions
+                    # (and study_sessions when save_session=True)
+                    created_chat = chat_store.create_session(
+                        title=DEFAULT_CHAT_TITLE,
                         subject=cleaned_subject,
-                        title=req.question.strip()[:80] or f"{cleaned_subject} Study Session",
                         session_id=req.session_id,
                     )
-                    target_session_id = created.session_id
+                    chat_session_id = created_chat.id
+                    if persist_session:
+                        created_study = study_store.create_session(
+                            subject=cleaned_subject,
+                            title=req.question.strip()[:80] or f"{cleaned_subject} Study Session",
+                            session_id=req.session_id,
+                        )
+                        target_session_id = created_study.session_id
+        elif persist_session or req.session_id:
+            self._send_error_json(
+                503,
+                "DB_NOT_INITIALIZED",
+                "SQLite database is not initialized. Run 'sdesk init' first.",
+            )
+            return
 
-        if req.history:
+        if not history and req.history:
             explicit_history: list[tuple[str, str]] = []
             for turn in req.history[-MAX_HISTORY_TURNS:]:
                 explicit_history.append(("user", turn.question))
                 explicit_history.append(("assistant", turn.answer))
             history = bound_conversation_history(explicit_history)
         elif history is not None:
-            history = bound_conversation_history(history)
+            history = bound_conversation_history(history, max_turns=DEFAULT_MEMORY_MAX_TURNS)
 
         if force_async or req.async_mode:
             job_id = self.server.start_ask_job_async(
@@ -2822,6 +3218,8 @@ class _LocalAPIHandler(BaseHTTPRequestHandler):
                 persist_session=persist_session,
                 target_session_id=target_session_id,
                 history=history,
+                rolling_summary=rolling_summary,
+                chat_session_id=chat_session_id,
             )
             self._send_json(
                 202,
@@ -2845,6 +3243,8 @@ class _LocalAPIHandler(BaseHTTPRequestHandler):
                 persist_session=persist_session,
                 target_session_id=target_session_id,
                 history=history,
+                rolling_summary=rolling_summary,
+                chat_session_id=chat_session_id,
             )
         except SubjectFilterRequiredError as exc:
             self._send_error_json(400, exc.code, str(exc))
@@ -3076,6 +3476,7 @@ class _LocalAPIHandler(BaseHTTPRequestHandler):
         self._send_json(200, self.server.get_triage_status_snapshot())
 
     def _handle_triage_cancel(self) -> None:
+        self._drain_optional_body()
         self._send_json(200, self.server.request_triage_cancel())
 
     def _prepare_triage_topic_plan(self, req: TriagePreviewRequest) -> _TriageTopicPlan | None:
@@ -3459,6 +3860,8 @@ def create_local_api_server(
     allow_web_fetch: bool = True,
     inbox_dir: Path | str | None = None,
     web_fetcher: WebFetchClient | None = None,
+    models_dir: Path | str | None = None,
+    active_model_path: str | None = None,
 ) -> LocalAPIServer:
     """Create a loopback-only `LocalAPIServer` after Ring-1 host and URL validation."""
     validated_host = validate_loopback_host(host)
@@ -3509,6 +3912,12 @@ def create_local_api_server(
         kernel_path=resolved_kernel,
         inbox_dir=resolved_inbox,
         web_fetcher=active_web_fetcher,
+        models_dir=(
+            Path(models_dir).expanduser().resolve(strict=False)
+            if models_dir is not None and str(models_dir).strip()
+            else None
+        ),
+        active_model_path=active_model_path,
     )
     if warmup:
         server.start_warmup_async()

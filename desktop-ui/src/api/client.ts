@@ -16,6 +16,11 @@ import type {
   AskJobStatusResponse,
   AskRequest,
   AskResponse,
+  ChatSessionCreateResponse,
+  ChatSessionDeleteResponse,
+  ChatSessionDetailResponse,
+  ChatSessionRenameResponse,
+  ChatSessionsListResponse,
   DeleteSessionResponse,
   DocumentPageResponse,
   EvalsListResponse,
@@ -29,6 +34,7 @@ import type {
   LatestEvalResponse,
   LocalSupplementRequest,
   LocalSupplementResponse,
+  ModelCatalogResponse,
   SaveInboxNoteRequest,
   SaveInboxNoteResponse,
   SearchRequest,
@@ -168,7 +174,7 @@ function mapServerErrorToVietnamese(code: string, fallback: string, status: numb
 
 interface RequestOptions {
   apiBase?: string;
-  method: "GET" | "POST" | "DELETE";
+  method: "GET" | "POST" | "PATCH" | "DELETE";
   path: string;
   body?: unknown;
   timeoutMs: number;
@@ -749,6 +755,101 @@ export function getDocumentPage(
     apiBase,
     method: "GET",
     path: `/documents/page?${qs.toString()}`,
+    timeoutMs: FAST_READ_TIMEOUT_MS,
+    signal,
+  });
+}
+
+export function getModelsCatalog(
+  params?: { modelsDir?: string; activeModelPath?: string },
+  apiBase?: string,
+  signal?: AbortSignal
+): Promise<ModelCatalogResponse> {
+  const qs = new URLSearchParams();
+  if (params?.modelsDir && params.modelsDir.trim()) {
+    qs.set("models_dir", params.modelsDir.trim());
+  }
+  if (params?.activeModelPath && params.activeModelPath.trim()) {
+    qs.set("active_model_path", params.activeModelPath.trim());
+  }
+  const suffix = qs.toString() ? `?${qs.toString()}` : "";
+  return requestJson<ModelCatalogResponse>({
+    apiBase,
+    method: "GET",
+    path: `/models/catalog${suffix}`,
+    timeoutMs: FAST_READ_TIMEOUT_MS,
+    signal,
+  });
+}
+
+export function getChatSessions(
+  limit = 50,
+  apiBase?: string,
+  signal?: AbortSignal
+): Promise<ChatSessionsListResponse> {
+  return requestJson<ChatSessionsListResponse>({
+    apiBase,
+    method: "GET",
+    path: `/chat/sessions?limit=${encodeURIComponent(String(limit))}`,
+    timeoutMs: FAST_READ_TIMEOUT_MS,
+    signal,
+  });
+}
+
+export function createChatSession(
+  payload: { title?: string; subject?: string } = {},
+  apiBase?: string,
+  signal?: AbortSignal
+): Promise<ChatSessionCreateResponse> {
+  return requestJson<ChatSessionCreateResponse>({
+    apiBase,
+    method: "POST",
+    path: "/chat/sessions",
+    body: payload,
+    timeoutMs: FAST_READ_TIMEOUT_MS,
+    signal,
+  });
+}
+
+export function getChatSessionDetail(
+  sessionId: string,
+  apiBase?: string,
+  signal?: AbortSignal
+): Promise<ChatSessionDetailResponse> {
+  return requestJson<ChatSessionDetailResponse>({
+    apiBase,
+    method: "GET",
+    path: `/chat/sessions/${encodeURIComponent(sessionId)}`,
+    timeoutMs: FAST_READ_TIMEOUT_MS,
+    signal,
+  });
+}
+
+export function renameChatSession(
+  sessionId: string,
+  title: string,
+  apiBase?: string,
+  signal?: AbortSignal
+): Promise<ChatSessionRenameResponse> {
+  return requestJson<ChatSessionRenameResponse>({
+    apiBase,
+    method: "PATCH",
+    path: `/chat/sessions/${encodeURIComponent(sessionId)}`,
+    body: { title },
+    timeoutMs: FAST_READ_TIMEOUT_MS,
+    signal,
+  });
+}
+
+export function deleteChatSession(
+  sessionId: string,
+  apiBase?: string,
+  signal?: AbortSignal
+): Promise<ChatSessionDeleteResponse> {
+  return requestJson<ChatSessionDeleteResponse>({
+    apiBase,
+    method: "DELETE",
+    path: `/chat/sessions/${encodeURIComponent(sessionId)}`,
     timeoutMs: FAST_READ_TIMEOUT_MS,
     signal,
   });

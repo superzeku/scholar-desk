@@ -9,10 +9,11 @@ import {
 } from "react";
 import {
   ApiClientError,
-  deleteSession,
+  createChatSession,
+  deleteChatSession,
   getAskStatus,
-  getSessionDetail,
-  getSessions,
+  getChatSessionDetail,
+  getChatSessions,
   getTopics,
   postAskAsync,
   postAskCancel,
@@ -20,16 +21,17 @@ import {
   postSaveInboxNote,
   postWebPreview,
   postWebSupplement,
+  renameChatSession,
 } from "../api/client";
 import { isTauriRuntime, saveWebNoteToInbox } from "../api/tauriBridge";
 import type {
   AskJobStage,
   AskResponse,
+  ChatMessageRecord,
+  ChatSessionRecord,
   ConversationTurn,
   LocalSupplementResponse,
   QAMode,
-  StudyMessageRecord,
-  StudySessionRecord,
   WebPreviewResponse,
   WebSupplementResponse,
 } from "../api/types";
@@ -58,7 +60,7 @@ export interface AskTurn {
   elapsedMs: number;
   mode: QAMode;
   fromHistory?: boolean;
-  // Async background job state (newest-first live card at top)
+  // Async background job state (chronological oldest -> newest)
   pending?: boolean;
   jobId?: string;
   jobStage?: AskJobStage;
@@ -101,14 +103,16 @@ interface AskSessionContextValue {
   elapsedSec: number;
   highlightedChunkId: string | null;
   setHighlightedChunkId: (chunkId: string | null) => void;
-  savedSessions: StudySessionRecord[];
+  savedSessions: ChatSessionRecord[];
   loadingSessions: boolean;
   sessionsError: string | null;
   loadingSessionId: string | null;
   deletingSessionId: string | null;
   refreshSessions: () => Promise<void>;
   refreshTopics: () => Promise<void>;
+  createNewChat: () => Promise<void>;
   openSavedSession: (sessionId: string) => Promise<void>;
+  renameSavedSession: (sessionId: string, newTitle: string) => Promise<void>;
   deleteSavedSession: (sessionId: string) => Promise<void>;
   submitQuestion: () => Promise<void>;
   requestLocalSupplement: (turnId: string) => Promise<void>;
@@ -127,26 +131,38 @@ function formatSubjectLabel(subject: string): string {
   return !subject || subject.toLowerCase() === ALL_TOPICS_VALUE ? "Tất cả tài liệu" : subject;
 }
 
+function extractEffectiveTurnAnswer(turn: AskTurn): string {
+  const res = turn.response;
+  if (!res) {
+    return "";
+  }
+  const webSupp = turn.webSupplement ?? res.web_supplement;
+  const localSupp = turn.localSupplement ?? res.local_supplement;
+  if (res.answer.status === "GROUNDED" && res.answer.answer_markdown.trim()) {
+    return webSupp?.summary?.trim()
+      ? `${res.answer.answer_markdown.trim()}\n\n${webSupp.summary.trim()}`
+      : res.answer.answer_markdown.trim();
+  }
+  if (webSupp?.summary?.trim()) {
+    return webSupp.summary.trim();
+  }
+  if (localSupp?.text?.trim()) {
+    return localSupp.text.trim();
+  }
+  return res.answer.answer_markdown.trim();
+}
+
 /**
- * Turns are stored newest-first for rendering, so extract up to the newest 3 completed
- * turns and reverse them into chronological order for the LLM multi-turn history payload.
+ * Turns are stored chronologically (oldest -> newest). Extract up to the last 6 completed turns
+ * for multi-turn continuity backup alongside SQLite per-session memory.
  */
 function buildBoundedHistory(turns: AskTurn[]): ConversationTurn[] {
   return turns
-    .filter(
-      (t) =>
-        !t.pending &&
-        t.question.trim().length > 0 &&
-        t.response !== undefined &&
-        t.response.answer.answer_markdown.trim().length > 0
-    )
-    .slice(0, MAX_HISTORY_TURNS)
-    .reverse()
+    .filter((t) => !t.pending && t.question.trim().length > 0 && extractEffectiveTurnAnswer(t).length > 0)
+    .slice(-MAX_HISTORY_TURNS)
     .map((t) => ({
       question: t.question.trim().slice(0, MAX_HISTORY_QUESTION_CHARS),
-      answer: (t.response?.answer.answer_markdown ?? "")
-        .trim()
-        .slice(0, MAX_HISTORY_ANSWER_CHARS),
+      answer: extractEffectiveTurnAnswer(t).slice(0, MAX_HISTORY_ANSWER_CHARS),
     }));
 }
 
@@ -178,23 +194,23 @@ function buildWebNoteMarkdown(turn: AskTurn, web: WebSupplementResponse): string
   ].join("\n");
 }
 
-function messagesToAskTurns(
-  session: StudySessionRecord,
-  messages: StudyMessageRecord[]
+function chatMessagesToAskTurns(
+  session: ChatSessionRecord,
+  messages: ChatMessageRecord[]
 ): AskTurn[] {
   const chronological: AskTurn[] = [];
-  const subjectLabel = formatSubjectLabel(session.subject);
-  let pendingUser: StudyMessageRecord | null = null;
+  const defaultSubjectLabel = formatSubjectLabel(session.subject);
+  let pendingUser: ChatMessageRecord | null = null;
 
   for (const msg of messages) {
     if (msg.role === "user") {
       if (pendingUser) {
         chronological.push({
-          id: pendingUser.message_id,
-          question: pendingUser.content,
-          subjectLabel,
+          id: pendingUser.id,
+          question: pendingUser.raw_question || pendingUser.content,
+          subjectLabel: defaultSubjectLabel,
           elapsedMs: 0,
-          mode: "strict",
+          mode: "hybrid",
           fromHistory: true,
         });
       }
@@ -203,45 +219,57 @@ function messagesToAskTurns(
     }
 
     if (msg.role === "assistant") {
-      const status = msg.gate_verdict === "GROUNDED" ? "GROUNDED" : "REFUSED";
-      const response: AskResponse = {
+      const storedResp = msg.response;
+      const questionText =
+        pendingUser?.raw_question || pendingUser?.content || msg.raw_question || session.title;
+      const mode: QAMode = storedResp?.mode ?? "hybrid";
+      const subjectLabel = storedResp?.answer?.subject
+        ? formatSubjectLabel(storedResp.answer.subject)
+        : defaultSubjectLabel;
+
+      const response: AskResponse = storedResp ?? {
         ok: true,
-        session_id: session.session_id,
-        retrieved_count: msg.chunk_ids.length,
+        session_id: session.id,
+        retrieved_count: 0,
         answer: {
           answer_markdown: msg.content,
-          citations: msg.citations,
-          confidence: status === "GROUNDED" ? 1 : 0,
-          refusal_reason:
-            status === "REFUSED"
-              ? "Câu trả lời trong phiên trước đã bị từ chối bởi cổng Fail-Closed."
-              : null,
-          status,
-          subject: session.subject,
+          citations: [],
+          confidence: 0,
+          refusal_reason: null,
+          status: "REFUSED",
+          subject: session.subject || ALL_TOPICS_VALUE,
         },
         trace: {
           events: ["hybrid_search", "grounding_gate"],
-          subject: session.subject,
-          retrieved_chunk_ids: msg.chunk_ids,
+          subject: session.subject || ALL_TOPICS_VALUE,
+          retrieved_chunk_ids: [],
           top_rrf_score: 0,
           cycles_used: 0,
-          gate_verdict: status,
+          gate_verdict: "REFUSED",
         },
-        agent_trace: null,
-        mode: "strict",
-        missing_aspects: [],
-        can_use_local_supplement: false,
-        can_use_web_supplement: false,
+        mode,
+        local_supplement: {
+          ok: true,
+          label: "UNVERIFIED_LOCAL_AI",
+          text: msg.content,
+          warning: "",
+          elapsed_ms: 0,
+        },
+        zone3_source: "local_offline_fallback",
+        raw_question: questionText,
+        normalized_question: msg.normalized_question || questionText,
       };
 
       chronological.push({
-        id: msg.message_id,
-        question: pendingUser ? pendingUser.content : session.title,
+        id: msg.id,
+        question: questionText,
         subjectLabel,
-        elapsedMs: 0,
-        mode: "strict",
+        elapsedMs: response.elapsed_ms ?? 0,
+        mode,
         fromHistory: true,
         response,
+        webSupplement: response.web_supplement ?? undefined,
+        localSupplement: response.local_supplement ?? undefined,
       });
       pendingUser = null;
     }
@@ -249,21 +277,21 @@ function messagesToAskTurns(
 
   if (pendingUser) {
     chronological.push({
-      id: pendingUser.message_id,
-      question: pendingUser.content,
-      subjectLabel,
+      id: pendingUser.id,
+      question: pendingUser.raw_question || pendingUser.content,
+      subjectLabel: defaultSubjectLabel,
       elapsedMs: 0,
-      mode: "strict",
+      mode: "hybrid",
       fromHistory: true,
     });
   }
 
-  // Render newest-first at the top.
-  return chronological.reverse();
+  // Keep chronological oldest -> newest order for chatbot UX.
+  return chronological;
 }
 
 function sanitizeTurnsForStorage(turns: AskTurn[]): AskTurn[] {
-  return turns.slice(0, 25).map((t) => ({
+  return turns.slice(-30).map((t) => ({
     ...t,
     localSupplementLoading: false,
     webPreviewLoading: false,
@@ -295,7 +323,7 @@ export function AskSessionProvider({
   const [draftQuestion, setDraftQuestion] = useState("");
   const [topK, setTopK] = useState(5);
   const [saveSession, setSaveSession] = useState(true);
-  const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
+  const [activeSessionId, setActiveSessionId] = useState<string | null>(() => loadLastSessionId());
 
   const [activeJob, setActiveJob] = useState<PersistedAskJob | null>(() => loadActiveAskJob());
   const [activeJobStage, setActiveJobStage] = useState<AskJobStage | null>(() =>
@@ -307,6 +335,7 @@ export function AskSessionProvider({
     const savedJob = loadActiveAskJob();
     if (savedJob && !cached.some((t) => t.id === savedJob.turnId)) {
       return [
+        ...cached,
         {
           id: savedJob.turnId,
           question: savedJob.question,
@@ -318,7 +347,6 @@ export function AskSessionProvider({
           jobStage: "retrieving",
           startedAtMs: savedJob.startedAtMs,
         },
-        ...cached,
       ];
     }
     return cached;
@@ -331,7 +359,7 @@ export function AskSessionProvider({
   });
   const [highlightedChunkId, setHighlightedChunkId] = useState<string | null>(null);
 
-  const [savedSessions, setSavedSessions] = useState<StudySessionRecord[]>([]);
+  const [savedSessions, setSavedSessions] = useState<ChatSessionRecord[]>([]);
   const [loadingSessions, setLoadingSessions] = useState(false);
   const [sessionsError, setSessionsError] = useState<string | null>(null);
   const [loadingSessionId, setLoadingSessionId] = useState<string | null>(null);
@@ -347,7 +375,6 @@ export function AskSessionProvider({
     saveQaMode(mode);
   }, []);
 
-  // Persist Q&A history in localStorage whenever turns change (survives tab switch / reload / Chrome switch).
   useEffect(() => {
     savePersistedAskTurns(sanitizeTurnsForStorage(turns));
   }, [turns]);
@@ -358,13 +385,6 @@ export function AskSessionProvider({
 
   const setSelectedTopic = useCallback((topic: string) => {
     setSelectedTopicState(topic);
-    setActiveSessionId((prev) => {
-      if (prev) {
-        saveLastSessionId(null);
-        return null;
-      }
-      return prev;
-    });
   }, []);
 
   const refreshTopics = useCallback(async () => {
@@ -380,18 +400,47 @@ export function AskSessionProvider({
     setLoadingSessions(true);
     setSessionsError(null);
     try {
-      const res = await getSessions({ limit: 30 }, apiBase);
+      const res = await getChatSessions(50, apiBase);
       setSavedSessions(res.sessions);
     } catch (err: unknown) {
       if (err instanceof ApiClientError) {
         setSessionsError(err.userMessageVi);
       } else {
-        setSessionsError("Không thể tải danh sách phiên hỏi đáp.");
+        setSessionsError("Không thể tải danh sách đoạn chat.");
       }
     } finally {
       setLoadingSessions(false);
     }
   }, [apiBase]);
+
+  const createNewChat = useCallback(async () => {
+    if (inFlight) {
+      return;
+    }
+    setSessionsError(null);
+    try {
+      const created = await createChatSession(
+        {
+          subject: selectedTopic === ALL_TOPICS_VALUE ? ALL_TOPICS_VALUE : selectedTopic,
+        },
+        apiBase
+      );
+      setActiveSessionId(created.session.id);
+      saveLastSessionId(created.session.id);
+      setTurns([]);
+      setHighlightedChunkId(null);
+      setSavedSessions((prev) => [
+        created.session,
+        ...prev.filter((s) => s.id !== created.session.id),
+      ]);
+    } catch {
+      // Fallback gracefully when backend is temporarily offline
+      setActiveSessionId(null);
+      saveLastSessionId(null);
+      setTurns([]);
+      setHighlightedChunkId(null);
+    }
+  }, [apiBase, inFlight, selectedTopic]);
 
   const openSavedSession = useCallback(
     async (sessionId: string) => {
@@ -401,10 +450,10 @@ export function AskSessionProvider({
       setLoadingSessionId(sessionId);
       setSessionsError(null);
       try {
-        const detail = await getSessionDetail(sessionId, apiBase);
-        const restoredTurns = messagesToAskTurns(detail.session, detail.messages);
-        setActiveSessionId(detail.session.session_id);
-        saveLastSessionId(detail.session.session_id);
+        const detail = await getChatSessionDetail(sessionId, apiBase);
+        const restoredTurns = chatMessagesToAskTurns(detail.session, detail.messages);
+        setActiveSessionId(detail.session.id);
+        saveLastSessionId(detail.session.id);
         setSelectedTopicState(
           detail.session.subject.toLowerCase() === ALL_TOPICS_VALUE
             ? ALL_TOPICS_VALUE
@@ -416,13 +465,36 @@ export function AskSessionProvider({
         if (err instanceof ApiClientError) {
           setSessionsError(err.userMessageVi);
         } else {
-          setSessionsError("Không thể mở phiên hỏi đáp đã lưu.");
+          setSessionsError("Không thể mở đoạn chat đã lưu.");
         }
       } finally {
         setLoadingSessionId(null);
       }
     },
     [apiBase, inFlight, loadingSessionId]
+  );
+
+  const renameSavedSession = useCallback(
+    async (sessionId: string, newTitle: string) => {
+      const trimmed = newTitle.trim();
+      if (!trimmed) {
+        return;
+      }
+      setSessionsError(null);
+      try {
+        const res = await renameChatSession(sessionId, trimmed, apiBase);
+        setSavedSessions((prev) =>
+          prev.map((s) => (s.id === sessionId ? res.session : s))
+        );
+      } catch (err: unknown) {
+        if (err instanceof ApiClientError) {
+          setSessionsError(err.userMessageVi);
+        } else {
+          setSessionsError("Không thể đổi tên đoạn chat.");
+        }
+      }
+    },
+    [apiBase]
   );
 
   // Load real indexed topics from GET /topics.
@@ -434,32 +506,34 @@ export function AskSessionProvider({
     return () => controller.abort();
   }, [apiBase, vaultVersion]);
 
-  // Load saved SQLite sessions and restore last open session on boot if local cache is empty.
+  // Load saved SQLite chat sessions and restore active session on boot.
   useEffect(() => {
     const controller = new AbortController();
     setLoadingSessions(true);
     setSessionsError(null);
-    void getSessions({ limit: 30 }, apiBase, controller.signal)
+    void getChatSessions(50, apiBase, controller.signal)
       .then((res) => {
         setSavedSessions(res.sessions);
-        if (
-          !restoredOnBootRef.current &&
-          turns.length === 0 &&
-          activeSessionId === null &&
-          activeJobRef.current === null
-        ) {
+        if (!restoredOnBootRef.current && activeJobRef.current === null) {
           restoredOnBootRef.current = true;
           const lastId = loadLastSessionId();
-          if (lastId && res.sessions.some((s) => s.session_id === lastId)) {
-            void getSessionDetail(lastId, apiBase, controller.signal)
+          const targetId =
+            lastId && res.sessions.some((s) => s.id === lastId)
+              ? lastId
+              : turns.length === 0
+                ? (res.sessions[0]?.id ?? null)
+                : null;
+          if (targetId) {
+            void getChatSessionDetail(targetId, apiBase, controller.signal)
               .then((detail) => {
-                setActiveSessionId(detail.session.session_id);
+                setActiveSessionId(detail.session.id);
+                saveLastSessionId(detail.session.id);
                 setSelectedTopicState(
                   detail.session.subject.toLowerCase() === ALL_TOPICS_VALUE
                     ? ALL_TOPICS_VALUE
                     : detail.session.subject
                 );
-                setTurns(messagesToAskTurns(detail.session, detail.messages));
+                setTurns(chatMessagesToAskTurns(detail.session, detail.messages));
               })
               .catch(() => {
                 saveLastSessionId(null);
@@ -476,7 +550,7 @@ export function AskSessionProvider({
     return () => controller.abort();
   }, [apiBase]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  // Resilient poll of active background Q&A job (works across Chrome/app switching, tab switch, F5 reload).
+  // Resilient poll of active background Q&A job.
   const pollActiveJobOnce = useCallback(async () => {
     const job = activeJobRef.current;
     if (!job || pollInFlightRef.current) {
@@ -485,7 +559,6 @@ export function AskSessionProvider({
     pollInFlightRef.current = true;
     try {
       const snap = await getAskStatus(job.jobId, apiBase);
-      // Verify the job wasn't cleared or superseded while polling.
       if (activeJobRef.current?.jobId !== job.jobId) {
         return;
       }
@@ -534,11 +607,9 @@ export function AskSessionProvider({
               : t
           )
         );
-        if (job.saveSession) {
-          void getSessions({ limit: 30 }, apiBase)
-            .then((listRes) => setSavedSessions(listRes.sessions))
-            .catch(() => {});
-        }
+        void getChatSessions(50, apiBase)
+          .then((listRes) => setSavedSessions(listRes.sessions))
+          .catch(() => {});
       } else if (snap.status === "cancelled") {
         setTurns((prev) =>
           prev.map((t) =>
@@ -572,7 +643,6 @@ export function AskSessionProvider({
       if (activeJobRef.current?.jobId !== job.jobId) {
         return;
       }
-      // If job no longer exists on server (e.g. backend restarted), stop polling cleanly.
       if (err instanceof ApiClientError && err.code === "JOB_NOT_FOUND") {
         saveActiveAskJob(null);
         setActiveJob(null);
@@ -590,13 +660,11 @@ export function AskSessionProvider({
           )
         );
       }
-      // Transient network hiccup: keep activeJob and retry on next poll or visibility wakeup.
     } finally {
       pollInFlightRef.current = false;
     }
   }, [apiBase]);
 
-  // Active polling loop + instant wakeup on visibilitychange / window focus (Chrome switch-back).
   useEffect(() => {
     if (!activeJob) {
       return;
@@ -677,8 +745,8 @@ export function AskSessionProvider({
       setDeletingSessionId(sessionId);
       setSessionsError(null);
       try {
-        await deleteSession(sessionId, apiBase);
-        setSavedSessions((prev) => prev.filter((s) => s.session_id !== sessionId));
+        await deleteChatSession(sessionId, apiBase);
+        setSavedSessions((prev) => prev.filter((s) => s.id !== sessionId));
         if (activeSessionId === sessionId) {
           setActiveSessionId(null);
           saveLastSessionId(null);
@@ -689,7 +757,7 @@ export function AskSessionProvider({
         if (err instanceof ApiClientError) {
           setSessionsError(err.userMessageVi);
         } else {
-          setSessionsError("Không thể xóa phiên hỏi đáp.");
+          setSessionsError("Không thể xóa đoạn chat.");
         }
       } finally {
         setDeletingSessionId(null);
@@ -716,8 +784,9 @@ export function AskSessionProvider({
     setHighlightedChunkId(null);
     setDraftQuestion("");
 
-    // Prepend live pending card at the VERY TOP (newest-first) and scroll smoothly to top.
+    // Append pending turn chronologically at the bottom (modern AI chat flow).
     setTurns((prev) => [
+      ...prev,
       {
         id: turnId,
         question: cleanQuestion,
@@ -728,12 +797,7 @@ export function AskSessionProvider({
         jobStage: "queued",
         startedAtMs,
       },
-      ...prev,
     ]);
-    const workspaceEl = document.querySelector(".workspace");
-    if (workspaceEl && typeof workspaceEl.scrollTo === "function") {
-      workspaceEl.scrollTo({ top: 0, behavior: "smooth" });
-    }
 
     try {
       const started = await postAskAsync(
@@ -742,7 +806,7 @@ export function AskSessionProvider({
           subject: selectedTopic === ALL_TOPICS_VALUE ? null : selectedTopic,
           top_k: topK,
           llm_url: llmUrl.trim() || null,
-          session_id: saveSession ? activeSessionId : null,
+          session_id: activeSessionId,
           save_session: saveSession,
           mode: currentMode,
           history: boundedHistory,
@@ -1107,7 +1171,9 @@ export function AskSessionProvider({
         deletingSessionId,
         refreshSessions,
         refreshTopics,
+        createNewChat,
         openSavedSession,
+        renameSavedSession,
         deleteSavedSession,
         submitQuestion,
         requestLocalSupplement,

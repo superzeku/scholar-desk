@@ -24,7 +24,7 @@ import urllib.parse
 import urllib.request
 import uuid
 from collections import OrderedDict
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path, PurePosixPath
@@ -40,10 +40,14 @@ from scholardesk.chat_store import (
     ChatSessionStore,
 )
 from scholardesk.db import (
+    SEMANTIC_CACHE_SIMILARITY_THRESHOLD,
     connect_ro,
+    cosine_similarity,
     get_qa_response_cache_entry,
     get_vault_documents_fingerprint,
+    lookup_semantic_cache_entry,
     put_qa_response_cache_entry,
+    put_semantic_cache_entry,
 )
 from scholardesk.eval_runner import list_eval_runs
 from scholardesk.file_ops import FileOpsEngine
@@ -60,6 +64,7 @@ from scholardesk.llm_runtime import (
     DEFAULT_PORT as DEFAULT_LLM_PORT,
 )
 from scholardesk.llm_runtime import (
+    DEFAULT_STREAM_IDLE_TIMEOUT_SECONDS,
     LlamaRuntimeError,
     LoopbackOnlyError,
     validate_loopback_host,
@@ -69,21 +74,32 @@ from scholardesk.model_catalog import build_model_catalog, default_user_models_d
 from scholardesk.qa_engine import (
     DEFAULT_TOP_K,
     HIGH_CONFIDENCE_GROUNDED_THRESHOLD,
+    LOCAL_UNVERIFIED_WARNING_VI,
     WEB_EXTERNAL_WARNING_VI,
     GroundedQAEngine,
     GroundingGate,
+    _build_refusal_answer,
+    _canonicalize_inline_citations,
+    _check_hybrid_vault_relevance,
+    analyze_missing_aspects,
     generate_local_unverified_supplement,
     is_high_confidence_grounded,
+    stream_grounded_vault_answer,
+    stream_local_unverified_supplement,
+    stream_web_sources_locally,
     summarize_web_sources_locally,
 )
 from scholardesk.query_normalizer import normalize_query
 from scholardesk.rag_schemas import (
     MAX_HISTORY_TURNS,
+    Citation,
     ConversationTurn,
+    GroundedAnswer,
     LocalSupplementRequest,
     LocalSupplementResponse,
     QAMode,
     QAResponse,
+    QATrace,
     RetrievalHit,
     SaveInboxNoteRequest,
     SaveInboxNoteResponse,
@@ -92,10 +108,11 @@ from scholardesk.rag_schemas import (
     WebSupplementResponse,
 )
 from scholardesk.reranker import (
+    DEFAULT_EARLY_REFUSAL_THRESHOLD,
     DEFAULT_LIVE_GROUNDING_THRESHOLD_X1000,
     LeanGroundingVerifier,
-    LexicalOverlapReranker,
     Reranker,
+    build_best_available_reranker,
 )
 from scholardesk.retrieval import (
     ALL_VAULT_SUBJECT,
@@ -298,11 +315,19 @@ class _RerankingRetrieverAdapter:
         self._retriever = retriever
         self._reranker = reranker
 
-    def search(self, query: str, *, subject: str, top_k: int = DEFAULT_TOP_K) -> list[RetrievalHit]:
+    def search(
+        self,
+        query: str,
+        *,
+        subject: str,
+        top_k: int = DEFAULT_TOP_K,
+        search_keywords: Sequence[str] | None = None,
+    ) -> list[RetrievalHit]:
         return self._retriever.search(
             query,
             subject=subject,
             top_k=top_k,
+            search_keywords=search_keywords,
             reranker=self._reranker,
         )
 
@@ -610,6 +635,9 @@ class LocalAPIServer(ThreadingHTTPServer):
         self._vault_index_epoch: int = 0
         self._qa_cache_lock = threading.Lock()
         self._qa_cache: OrderedDict[tuple[str, str], dict[str, Any]] = OrderedDict()
+        self._semantic_cache_mem: OrderedDict[
+            tuple[str, str], list[tuple[str, list[float], dict[str, Any], list[dict[str, Any]]]]
+        ] = OrderedDict()
         self._qa_cache_max_entries: int = 256
         self._ask_jobs_lock = threading.Lock()
         self._ask_jobs: OrderedDict[str, dict[str, Any]] = OrderedDict()
@@ -1435,10 +1463,147 @@ class LocalAPIServer(ThreadingHTTPServer):
         return job_id, False
 
     def bump_vault_index_epoch(self) -> None:
-        """Increment Vault index epoch and evict in-memory Q&A cache entries."""
+        """Increment Vault index epoch and evict in-memory Q&A + Semantic Cache entries."""
         with self._qa_cache_lock:
             self._vault_index_epoch += 1
             self._qa_cache.clear()
+            self._semantic_cache_mem.clear()
+
+    def build_semantic_cache_zone(
+        self,
+        *,
+        subject: str,
+        mode: QAMode,
+        top_k: int,
+        agentic: bool,
+        auto_supplement: bool,
+        min_threshold_x1000: int,
+    ) -> str:
+        """Build deterministic scope/zone key for Semantic Cache isolation."""
+        return (
+            f"sub={subject}|mode={mode}|k={int(top_k)}|ag={int(bool(agentic))}"
+            f"|sup={int(bool(auto_supplement))}|thr={int(min_threshold_x1000)}"
+            f"|web={int(bool(self.web_fetcher.enabled))}"
+        )
+
+    def _embed_for_semantic_cache(self, text: str) -> list[float]:
+        """Compute normalized query embedding for Semantic Cache without raising."""
+        cleaned = " ".join(text.strip().casefold().split())
+        if not cleaned:
+            return []
+        try:
+            return self.retriever._embed_query_cached(cleaned)
+        except Exception:
+            return []
+
+    def lookup_semantic_cache(
+        self,
+        *,
+        query_hash: str,
+        query_text: str,
+        vault_epoch: str,
+        zone: str,
+        threshold: float = SEMANTIC_CACHE_SIMILARITY_THRESHOLD,
+    ) -> tuple[dict[str, Any], list[dict[str, Any]]] | None:
+        """Look up Semantic Cache (RAM vector index first, then SQLite `semantic_cache` via `connect_ro`)."""
+        # 1. Exact hash RAM/SQLite check
+        exact = self.lookup_qa_cache(query_hash, vault_epoch=vault_epoch)
+        if exact is not None:
+            sources = self._extract_sources_from_payload(exact)
+            return exact, sources
+
+        query_vec = self._embed_for_semantic_cache(query_text)
+        if not query_vec:
+            return None
+
+        # 2. In-memory vector scan for current (vault_epoch, zone)
+        bucket_key = (vault_epoch, zone)
+        with self._qa_cache_lock:
+            bucket = list(self._semantic_cache_mem.get(bucket_key, ()))
+        best_sim = -1.0
+        best_match: tuple[dict[str, Any], list[dict[str, Any]]] | None = None
+        for _qh, cached_vec, cached_payload, cached_sources in bucket:
+            sim = cosine_similarity(query_vec, cached_vec)
+            if sim >= threshold and sim > best_sim:
+                best_sim = sim
+                best_match = (
+                    json.loads(json.dumps(cached_payload, ensure_ascii=False)),
+                    json.loads(json.dumps(cached_sources, ensure_ascii=False)),
+                )
+        if best_match is not None:
+            return best_match
+
+        # 3. Persistent SQLite `semantic_cache` lookup strictly via `connect_ro`
+        db_hit = lookup_semantic_cache_entry(
+            self.db_path,
+            query_hash=query_hash,
+            query_embedding=query_vec,
+            vault_index_version=vault_epoch,
+            zone=zone,
+            threshold=threshold,
+        )
+        if db_hit is None:
+            return None
+        raw_payload, raw_sources, _sim = db_hit
+        try:
+            parsed_payload = json.loads(raw_payload)
+            parsed_sources = json.loads(raw_sources) if raw_sources else []
+            if not isinstance(parsed_payload, dict):
+                return None
+            if not isinstance(parsed_sources, list):
+                parsed_sources = self._extract_sources_from_payload(parsed_payload)
+        except json.JSONDecodeError:
+            return None
+        return parsed_payload, parsed_sources
+
+    @staticmethod
+    def _extract_sources_from_payload(payload: dict[str, Any]) -> list[dict[str, Any]]:
+        answer = payload.get("answer")
+        if isinstance(answer, dict) and isinstance(answer.get("citations"), list):
+            return [c for c in answer["citations"] if isinstance(c, dict)]
+        return []
+
+    def store_semantic_cache(
+        self,
+        *,
+        query_hash: str,
+        normalized_query: str,
+        vault_epoch: str,
+        zone: str,
+        payload: dict[str, Any],
+        sources: list[dict[str, Any]] | None = None,
+    ) -> None:
+        """Persist response to both RAM vector cache and SQLite `semantic_cache` table."""
+        self.store_qa_cache(query_hash, vault_epoch=vault_epoch, payload=payload)
+        query_vec = self._embed_for_semantic_cache(normalized_query)
+        if not query_vec:
+            return
+        resolved_sources = sources if sources is not None else self._extract_sources_from_payload(payload)
+        snapshot = json.loads(json.dumps(payload, ensure_ascii=False))
+        src_snapshot = json.loads(json.dumps(resolved_sources, ensure_ascii=False))
+        bucket_key = (vault_epoch, zone)
+        with self._qa_cache_lock:
+            bucket = self._semantic_cache_mem.setdefault(bucket_key, [])
+            bucket[:] = [item for item in bucket if item[0] != query_hash]
+            bucket.append((query_hash, query_vec, snapshot, src_snapshot))
+            if len(bucket) > self._qa_cache_max_entries:
+                del bucket[:-self._qa_cache_max_entries]
+            self._semantic_cache_mem.move_to_end(bucket_key)
+            while len(self._semantic_cache_mem) > 32:
+                self._semantic_cache_mem.popitem(last=False)
+        try:
+            put_semantic_cache_entry(
+                self.db_path,
+                query_hash=query_hash,
+                normalized_query=normalized_query,
+                query_embedding=query_vec,
+                vault_index_version=vault_epoch,
+                zone=zone,
+                response_payload=json.dumps(snapshot, sort_keys=True, ensure_ascii=False),
+                sources_json=json.dumps(src_snapshot, sort_keys=True, ensure_ascii=False),
+            )
+        except Exception:
+            pass
 
     def current_vault_epoch(self) -> str:
         """Compute a fast Vault-versioned epoch string that changes on any Vault index update."""
@@ -1625,13 +1790,21 @@ class LocalAPIServer(ThreadingHTTPServer):
             )
             return effective_id
 
-        # 0. Vault-versioned Q&A cache lookup (< 5 ms RAM / < 15 ms SQLite) for standalone queries
+        # 0. Vault-versioned Semantic Cache lookup (< 100 ms) for standalone queries
         should_cache = (
             bool(req.use_cache)
             and not bool(history)
             and not bool(rolling_summary and rolling_summary.strip())
         )
         vault_epoch = self.current_vault_epoch()
+        semantic_zone = self.build_semantic_cache_zone(
+            subject=cleaned_subject,
+            mode=req.mode,
+            top_k=req.top_k,
+            agentic=req.agentic,
+            auto_supplement=req.auto_supplement,
+            min_threshold_x1000=threshold_x1000,
+        )
         cache_key = self.build_qa_cache_key(
             question=req.question,
             subject=cleaned_subject,
@@ -1642,9 +1815,17 @@ class LocalAPIServer(ThreadingHTTPServer):
             min_threshold_x1000=threshold_x1000,
             history=history,
         )
-        cached_payload = (
-            self.lookup_qa_cache(cache_key, vault_epoch=vault_epoch) if should_cache else None
+        semantic_hit = (
+            self.lookup_semantic_cache(
+                query_hash=cache_key,
+                query_text=req.question,
+                vault_epoch=vault_epoch,
+                zone=semantic_zone,
+            )
+            if should_cache
+            else None
         )
+        cached_payload = semantic_hit[0] if semantic_hit is not None else None
         if cached_payload is not None:
             _check_cancel()
             resolved_session_id = target_session_id or chat_session_id
@@ -1679,6 +1860,7 @@ class LocalAPIServer(ThreadingHTTPServer):
                 except Exception:
                     pass
             cached_payload["cache_hit"] = True
+            cached_payload["cached"] = True
             cached_payload["elapsed_ms"] = max(0, int(round((time.perf_counter() - t0) * 1000.0)))
             cached_norm_q = str(cached_payload.get("normalized_question") or req.question)
             if chat_session_id is not None or persist_session:
@@ -1782,6 +1964,7 @@ class LocalAPIServer(ThreadingHTTPServer):
                 history=history,
                 agentic=req.agentic,
                 mode=req.mode,
+                search_keywords=norm_result.search_keywords or None,
                 on_retrieval_complete=_on_retrieval_complete,
             )
             vault_ms = max(0, int(round((time.perf_counter() - t_vault0) * 1000.0)))
@@ -1980,7 +2163,13 @@ class LocalAPIServer(ThreadingHTTPServer):
             and zone3_source == "none"
         )
         if should_cache and not is_transient_llm_offline:
-            self.store_qa_cache(cache_key, vault_epoch=vault_epoch, payload=payload)
+            self.store_semantic_cache(
+                query_hash=cache_key,
+                normalized_query=effective_question,
+                vault_epoch=vault_epoch,
+                zone=semantic_zone,
+                payload=payload,
+            )
 
         return payload
 
@@ -2433,6 +2622,9 @@ class _LocalAPIHandler(BaseHTTPRequestHandler):
             return
         if path == "/ask":
             self._handle_ask(force_async=False)
+            return
+        if path == "/ask/stream":
+            self._handle_ask_stream()
             return
         if path == "/ask/jobs":
             self._handle_ask(force_async=True)
@@ -3109,6 +3301,504 @@ class _LocalAPIHandler(BaseHTTPRequestHandler):
             return
         self._send_json(200, res)
 
+    def _start_sse_response(self) -> None:
+        self.close_connection = True
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Cache-Control", "no-cache, no-store")
+        self.send_header("X-Accel-Buffering", "no")
+        self.send_header("Connection", "close")
+        self._apply_cors_headers()
+        self.end_headers()
+
+    def _emit_sse(self, event_name: str, data: dict[str, Any]) -> bool:
+        frame = (
+            f"event: {event_name}\n"
+            f"data: {json.dumps(data, sort_keys=True, ensure_ascii=False)}\n\n"
+        ).encode()
+        try:
+            self.wfile.write(frame)
+            self.wfile.flush()
+            return True
+        except OSError:
+            return False
+
+    @staticmethod
+    def _hits_to_citations(hits: Sequence[RetrievalHit]) -> list[Citation]:
+        citations: list[Citation] = []
+        for hit in hits:
+            clean_lines = [
+                ln.strip()
+                for ln in hit.text.splitlines()
+                if ln.strip() and not ln.strip().startswith("[File:")
+            ]
+            excerpt_src = " ".join(clean_lines) if clean_lines else hit.text.strip()
+            quote = excerpt_src[:240].strip() or hit.filename
+            citations.append(
+                Citation(
+                    chunk_id=hit.chunk_id,
+                    filename=hit.filename,
+                    rel_path=hit.rel_path,
+                    page_number=hit.page_start,
+                    page_start=hit.page_start,
+                    page_end=hit.page_end,
+                    quote_span=quote,
+                )
+            )
+        return citations
+
+    def _handle_ask_stream(self) -> None:
+        """End-to-end SSE streaming Q&A endpoint with Fast-Path Vault citations and idle-token timeout.
+
+        Emits:
+        1. `event: sources` — emitted immediately after Hybrid RAG (< 200ms) or Semantic Cache hit.
+        2. `event: token`   — live Markdown deltas (`{"delta": "..."}`) with 20s idle-token timeout.
+        3. `event: done`    — complete verified `QAResponse` payload after SQLite persistence.
+        """
+        t0 = time.perf_counter()
+        body = self._read_json_body()
+        if body is None:
+            return
+        try:
+            req = AskRequest.model_validate(body)
+        except ValidationError as exc:
+            self._send_error_json(400, "INVALID_REQUEST", _format_validation_error(exc))
+            return
+
+        cleaned_subject, err = _resolve_subject_or_topic(req.subject, req.topic)
+        if err is not None or cleaned_subject is None:
+            status_code, code, message = err or (400, "SUBJECT_FILTER_REQUIRED", "Missing subject.")
+            self._send_error_json(status_code, code, message)
+            return
+
+        target_llm_url = self.server.llm_url
+        if req.llm_url is not None:
+            try:
+                target_llm_url = validate_loopback_url(req.llm_url)
+            except LoopbackOnlyError as exc:
+                self._send_error_json(400, exc.code, str(exc))
+                return
+
+        chat_session_id: str | None = None
+        history: list[tuple[str, str]] | None = None
+        rolling_summary: str | None = None
+
+        if self.server.db_path.is_file():
+            chat_store = ChatSessionStore(self.server.db_path)
+            if req.session_id:
+                existing_chat = chat_store.get_session(req.session_id)
+                if existing_chat is not None:
+                    chat_session_id = existing_chat.id
+                    memory = chat_store.build_memory(
+                        existing_chat.id,
+                        max_turns=DEFAULT_MEMORY_MAX_TURNS,
+                        max_chars=DEFAULT_MEMORY_MAX_CHARS,
+                    )
+                    if memory.recent_turns:
+                        history = list(memory.recent_turns)
+                    if memory.rolling_summary:
+                        rolling_summary = memory.rolling_summary
+                else:
+                    created_chat = chat_store.create_session(
+                        title=DEFAULT_CHAT_TITLE,
+                        subject=cleaned_subject,
+                        session_id=req.session_id,
+                    )
+                    chat_session_id = created_chat.id
+
+        if not history and req.history:
+            raw_turns: list[tuple[str, str]] = []
+            for turn in req.history:
+                raw_turns.append(("user", turn.question))
+                raw_turns.append(("assistant", turn.answer))
+            bounded = bound_conversation_history(raw_turns)
+            if bounded:
+                history = bounded
+
+        threshold_x1000 = (
+            req.min_threshold_x1000
+            if req.min_threshold_x1000 is not None
+            else self.server.min_threshold_x1000
+        )
+
+        self._start_sse_response()
+
+        def _persist_chat(norm_q: str, payload_dict: dict[str, Any]) -> str | None:
+            if not self.server.db_path.is_file():
+                return chat_session_id
+            store = ChatSessionStore(self.server.db_path)
+            effective_id = chat_session_id or payload_dict.get("session_id")
+            if not effective_id:
+                effective_id = store.create_session(
+                    title=DEFAULT_CHAT_TITLE,
+                    subject=cleaned_subject,
+                ).id
+            elif store.get_session(str(effective_id)) is None:
+                store.create_session(
+                    title=DEFAULT_CHAT_TITLE,
+                    subject=cleaned_subject,
+                    session_id=str(effective_id),
+                )
+            payload_dict["session_id"] = str(effective_id)
+            store.record_turn(
+                str(effective_id),
+                raw_question=req.question,
+                normalized_question=norm_q,
+                assistant_content=_extract_effective_assistant_text(payload_dict),
+                response_payload=payload_dict,
+                auto_title_if_default=True,
+            )
+            return str(effective_id)
+
+        # 1. Semantic Cache Fast-Path (< 100 ms) for standalone queries
+        should_cache = (
+            bool(req.use_cache)
+            and not bool(history)
+            and not bool(rolling_summary and rolling_summary.strip())
+        )
+        vault_epoch = self.server.current_vault_epoch()
+        semantic_zone = self.server.build_semantic_cache_zone(
+            subject=cleaned_subject,
+            mode=req.mode,
+            top_k=req.top_k,
+            agentic=req.agentic,
+            auto_supplement=req.auto_supplement,
+            min_threshold_x1000=threshold_x1000,
+        )
+        cache_key = self.server.build_qa_cache_key(
+            question=req.question,
+            subject=cleaned_subject,
+            mode=req.mode,
+            top_k=req.top_k,
+            agentic=req.agentic,
+            auto_supplement=req.auto_supplement,
+            min_threshold_x1000=threshold_x1000,
+            history=history,
+        )
+        if should_cache:
+            sem_hit = self.server.lookup_semantic_cache(
+                query_hash=cache_key,
+                query_text=req.question,
+                vault_epoch=vault_epoch,
+                zone=semantic_zone,
+            )
+            if sem_hit is not None:
+                cached_payload, cached_sources = sem_hit
+                cached_payload["cache_hit"] = True
+                cached_payload["cached"] = True
+                cached_payload["elapsed_ms"] = max(0, int(round((time.perf_counter() - t0) * 1000.0)))
+                cached_norm = str(cached_payload.get("normalized_question") or req.question)
+                self._emit_sse(
+                    "sources",
+                    {
+                        "cached": True,
+                        "normalized_question": cached_norm,
+                        "query_rewritten": bool(cached_payload.get("query_rewritten")),
+                        "raw_question": req.question,
+                        "retrieved_count": int(cached_payload.get("retrieved_count", len(cached_sources))),
+                        "sources": cached_sources,
+                    },
+                )
+                cached_text = _extract_effective_assistant_text(cached_payload)
+                if cached_text:
+                    self._emit_sse("token", {"delta": cached_text, "zone": "cached"})
+                if chat_session_id is not None or req.save_session:
+                    _persist_chat(cached_norm, cached_payload)
+                self._emit_sse("done", cached_payload)
+                return
+
+        # 2. Tier 1 Query Normalizer + Tier 3-5 Hybrid RAG Retrieval
+        norm_result = normalize_query(
+            req.question,
+            llm_url=target_llm_url,
+            enable_llm=True,
+            history=history,
+            rolling_summary=rolling_summary,
+        )
+        effective_question = norm_result.normalized_question or req.question
+        outbound_web_query = norm_result.web_search_query or effective_question
+        normalize_ms = norm_result.normalize_ms
+
+        t_ret0 = time.perf_counter()
+        hits = self.server.reranking_retriever.search(
+            effective_question,
+            subject=cleaned_subject,
+            top_k=req.top_k,
+            search_keywords=norm_result.search_keywords or None,
+        )
+        vault_ret_ms = max(0, int(round((time.perf_counter() - t_ret0) * 1000.0)))
+        fast_citations = self._hits_to_citations(hits)
+        fast_sources_dicts = [c.model_dump() for c in fast_citations]
+
+        # Fast-Path UI: emit Vault citation cards IMMEDIATELY (< 200ms) before any LLM token generation!
+        if not self._emit_sse(
+            "sources",
+            {
+                "cached": False,
+                "normalized_question": effective_question,
+                "query_rewritten": norm_result.query_rewritten,
+                "raw_question": req.question,
+                "retrieval_ms": vault_ret_ms,
+                "retrieved_count": len(hits),
+                "search_keywords": norm_result.search_keywords,
+                "sources": fast_sources_dicts,
+            },
+        ):
+            return
+
+        # 3. Tier 5 Early Refusal Check
+        lean_verifier = LeanGroundingVerifier(
+            kernel_path=self.server.kernel_path,
+            min_threshold_x1000=threshold_x1000,
+        )
+        min_rerank_thr = min(DEFAULT_EARLY_REFUSAL_THRESHOLD, threshold_x1000 / 1000.0)
+        gate = GroundingGate(
+            min_rerank_threshold=min_rerank_thr,
+            external_verifier=lean_verifier,
+        )
+        if req.mode == "hybrid":
+            retrieval_ok, retrieval_reason = _check_hybrid_vault_relevance(
+                effective_question,
+                hits,
+                min_score_threshold=gate.min_score_threshold,
+                min_threshold_x1000=gate.effective_min_threshold_x1000(),
+            )
+            top_rrf = max((h.rrf_score for h in hits), default=0.0)
+        else:
+            retrieval_ok, top_rrf, retrieval_reason = gate.check_retrieval(hits)
+
+        retrieved_chunk_ids = [h.chunk_id for h in hits]
+        web_supplement: WebSupplementResponse | None = None
+        local_supplement: LocalSupplementResponse | None = None
+        zone3_source: Literal["none", "web", "local_offline_fallback"] = "none"
+        zone3_fallback_reason: str | None = None
+        search_ms = 0
+        deep_fetch_ms = 0
+        llm_ms = 0
+        cycles_used = 0
+
+        if retrieval_ok:
+            # Grounded Vault streaming path
+            t_llm0 = time.perf_counter()
+            cycles_used = 1
+            chunks_acc: list[str] = []
+            try:
+                for delta in stream_grounded_vault_answer(
+                    subject=cleaned_subject,
+                    question=effective_question,
+                    hits=hits,
+                    llm_url=target_llm_url,
+                    history=history,
+                    rolling_summary=rolling_summary,
+                    idle_timeout_seconds=DEFAULT_STREAM_IDLE_TIMEOUT_SECONDS,
+                ):
+                    chunks_acc.append(delta)
+                    if not self._emit_sse("token", {"delta": delta, "zone": "vault"}):
+                        return
+            except LlamaRuntimeError as exc:
+                self._emit_sse("error", {"code": "LLM_STREAM_ERROR", "error": str(exc), "ok": False})
+                return
+
+            llm_ms = max(0, int(round((time.perf_counter() - t_llm0) * 1000.0)))
+            raw_md = "".join(chunks_acc).strip()
+            canonical_md = _canonicalize_inline_citations(raw_md, fast_citations)
+
+            # Determine cited subset (or attach retrieved top citation if inline marker present)
+            matched_cits = [
+                cit
+                for cit in fast_citations
+                if f"[{cit.filename} - Page {cit.page_start}]".lower() in canonical_md.lower()
+            ]
+            active_cits = matched_cits if matched_cits else fast_citations[: min(3, len(fast_citations))]
+            if active_cits and not matched_cits and canonical_md:
+                tag = f"[{active_cits[0].filename} - Page {active_cits[0].page_start}]"
+                canonical_md = f"{canonical_md} {tag}"
+
+            top_conf = max(
+                (h.rerank_score if h.rerank_score is not None else min(0.9, h.rrf_score * 25.0))
+                for h in hits
+            )
+            candidate_answer = GroundedAnswer(
+                answer_markdown=canonical_md or "No grounded answer generated.",
+                citations=active_cits,
+                confidence=min(1.0, max(0.0, float(top_conf))),
+                refusal_reason=None,
+                status="GROUNDED",
+                subject=cleaned_subject,
+            )
+            ok_lean, lean_reason = lean_verifier(candidate_answer, hits)
+            if ok_lean:
+                final_answer = candidate_answer
+            else:
+                final_answer = _build_refusal_answer(
+                    subject=cleaned_subject,
+                    reason=lean_reason or "Lean GroundingKernel refused streamed answer",
+                )
+        else:
+            # Early refusal short-circuit (0 Vault LLM calls)
+            final_answer = _build_refusal_answer(
+                subject=cleaned_subject,
+                reason=retrieval_reason or "insufficient_evidence",
+            )
+            if req.mode == "strict":
+                self._emit_sse("token", {"delta": final_answer.answer_markdown, "zone": "refused"})
+            elif req.mode == "hybrid" and req.auto_supplement:
+                # Stream Zone 3 (Web-First -> Local AI Offline fallback)
+                fallback_reason: str | None = None
+                if self.server.web_fetcher.enabled:
+                    t_web = time.perf_counter()
+                    try:
+                        sources, clean_query, web_timings = self.server.web_fetcher.search_auto_with_timings(
+                            question=effective_question,
+                            precomputed_query=outbound_web_query,
+                            session_id=chat_session_id,
+                        )
+                        search_ms = int(web_timings.get("search_ms", 0))
+                        deep_fetch_ms = int(web_timings.get("deep_fetch_ms", 0))
+                    except Exception as exc:
+                        sources = []
+                        clean_query = ""
+                        fallback_reason = (
+                            f"Không thể tìm kiếm Web ({exc}) — tự động chuyển sang AI Local (Qwen · Offline)."
+                        )
+
+                    if sources:
+                        t_llm0 = time.perf_counter()
+                        web_chunks: list[str] = []
+                        try:
+                            for delta in stream_web_sources_locally(
+                                question=effective_question,
+                                missing_aspects=[],
+                                sources=sources,
+                                llm_url=target_llm_url,
+                                history=history,
+                                rolling_summary=rolling_summary,
+                                idle_timeout_seconds=DEFAULT_STREAM_IDLE_TIMEOUT_SECONDS,
+                            ):
+                                web_chunks.append(delta)
+                                if not self._emit_sse("token", {"delta": delta, "zone": "web"}):
+                                    return
+                        except LlamaRuntimeError as exc:
+                            self._emit_sse("error", {"code": "LLM_STREAM_ERROR", "error": str(exc), "ok": False})
+                            return
+                        llm_ms = max(0, int(round((time.perf_counter() - t_llm0) * 1000.0)))
+                        web_elapsed_ms = max(0, int(round((time.perf_counter() - t_web) * 1000.0)))
+                        web_supplement = WebSupplementResponse(
+                            label="WEB_EXTERNAL_UNVERIFIED",
+                            sanitized_query=clean_query,
+                            summary="".join(web_chunks).strip() or "Web summary unavailable.",
+                            sources=sources,
+                            deep_fetched_count=sum(1 for s in sources if s.deep_fetched),
+                            remaining_quota=self.server.web_fetcher.quota.remaining(chat_session_id),
+                            warning=WEB_EXTERNAL_WARNING_VI,
+                            elapsed_ms=web_elapsed_ms,
+                            search_ms=search_ms,
+                            deep_fetch_ms=deep_fetch_ms,
+                            llm_ms=llm_ms,
+                        )
+                        zone3_source = "web"
+                    elif fallback_reason is None:
+                        fallback_reason = (
+                            "Tìm kiếm Web không trả về kết quả phù hợp — "
+                            "tự động chuyển sang AI Local (Qwen · Offline)."
+                        )
+                else:
+                    fallback_reason = (
+                        "Tra cứu Web đang tắt trong cấu hình — tự động sử dụng AI Local (Qwen · Offline)."
+                    )
+
+                if web_supplement is None:
+                    t_llm0 = time.perf_counter()
+                    local_chunks: list[str] = []
+                    try:
+                        for delta in stream_local_unverified_supplement(
+                            question=effective_question,
+                            missing_aspects=[],
+                            llm_url=target_llm_url,
+                            history=history,
+                            rolling_summary=rolling_summary,
+                            idle_timeout_seconds=DEFAULT_STREAM_IDLE_TIMEOUT_SECONDS,
+                        ):
+                            local_chunks.append(delta)
+                            if not self._emit_sse("token", {"delta": delta, "zone": "local"}):
+                                return
+                        llm_ms = max(0, int(round((time.perf_counter() - t_llm0) * 1000.0)))
+                        local_supplement = LocalSupplementResponse(
+                            label="UNVERIFIED_LOCAL_AI",
+                            text="".join(local_chunks).strip() or "Local AI response unavailable.",
+                            warning=LOCAL_UNVERIFIED_WARNING_VI,
+                            elapsed_ms=llm_ms,
+                        )
+                        zone3_source = "local_offline_fallback"
+                        zone3_fallback_reason = fallback_reason
+                    except LlamaRuntimeError as exc:
+                        self._emit_sse("error", {"code": "LLM_STREAM_ERROR", "error": str(exc), "ok": False})
+                        return
+
+        elapsed_ms = max(0, int(round((time.perf_counter() - t0) * 1000.0)))
+        missing_aspects = analyze_missing_aspects(
+            question=effective_question,
+            answer=final_answer,
+            hits=hits,
+            agent_trace=None,
+        )
+        trace = QATrace(
+            events=["hybrid_search", *(("llm_complete",) if cycles_used else ()), "grounding_gate"],
+            subject=cleaned_subject,
+            retrieved_chunk_ids=retrieved_chunk_ids,
+            top_rrf_score=top_rrf,
+            cycles_used=cycles_used,
+            gate_verdict=final_answer.status,
+        )
+        response_model = QAResponse(
+            answer=final_answer,
+            retrieved_count=len(hits),
+            session_id=chat_session_id,
+            trace=trace,
+            mode=req.mode,
+            missing_aspects=missing_aspects,
+            can_use_local_supplement=(req.mode == "hybrid")
+            and (final_answer.status == "REFUSED" or len(missing_aspects) > 0),
+            can_use_web_supplement=(req.mode == "hybrid")
+            and self.server.web_fetcher.enabled
+            and not is_high_confidence_grounded(final_answer, missing_aspects),
+            remaining_web_quota=self.server.web_fetcher.quota.remaining(chat_session_id),
+            web_supplement=web_supplement,
+            local_supplement=local_supplement,
+            zone3_source=zone3_source,
+            zone3_fallback_reason=zone3_fallback_reason,
+            cache_hit=False,
+            cached=False,
+            elapsed_ms=elapsed_ms,
+            raw_question=req.question,
+            normalized_question=effective_question,
+            query_rewritten=norm_result.query_rewritten,
+            normalize_ms=normalize_ms,
+            stage_timings={
+                "normalize_ms": normalize_ms,
+                "vault_ms": vault_ret_ms,
+                "search_ms": search_ms,
+                "deep_fetch_ms": deep_fetch_ms,
+                "llm_ms": llm_ms,
+                "total_ms": elapsed_ms,
+            },
+        )
+        done_payload = response_model.model_dump()
+        resolved_sid = _persist_chat(effective_question, done_payload)
+        done_payload["session_id"] = resolved_sid
+
+        if should_cache:
+            self.server.store_semantic_cache(
+                query_hash=cache_key,
+                normalized_query=effective_question,
+                vault_epoch=vault_epoch,
+                zone=semantic_zone,
+                payload=done_payload,
+                sources=fast_sources_dicts,
+            )
+
+        self._emit_sse("done", done_payload)
+
     def _handle_ask(self, *, force_async: bool = False) -> None:
         body = self._read_json_body()
         if body is None:
@@ -3776,6 +4466,7 @@ class _LocalAPIHandler(BaseHTTPRequestHandler):
         )
         result = self.server.file_ops.execute_verified_move(move_req)
         if result.status == "COMMITTED":
+            self.server.bump_vault_index_epoch()
             self._send_json(
                 200,
                 {
@@ -3825,6 +4516,7 @@ class _LocalAPIHandler(BaseHTTPRequestHandler):
 
         result = self.server.file_ops.rollback_file_op(target_op_id)
         if result.status == "ROLLED_BACK":
+            self.server.bump_vault_index_epoch()
             self._send_json(
                 200,
                 {
@@ -3883,7 +4575,7 @@ def create_local_api_server(
     )
 
     active_embedder = embedder if embedder is not None else DeterministicHashEmbedder()
-    active_reranker = reranker if reranker is not None else LexicalOverlapReranker()
+    active_reranker = reranker if reranker is not None else build_best_available_reranker(models_dir=models_dir)
     active_web_fetcher = (
         web_fetcher
         if web_fetcher is not None

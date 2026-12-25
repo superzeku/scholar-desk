@@ -45,6 +45,105 @@ fn apply_hidden_window(cmd: &mut Command) {
 
 const NVIDIA_SMI_PROBE_TIMEOUT_SECS: u64 = 5;
 const LLAMA_DEVICE_PROBE_TIMEOUT_SECS: u64 = 3;
+const MIN_SPECULATIVE_RAM_GB: u64 = 12;
+
+#[cfg(target_os = "windows")]
+#[repr(C)]
+struct MemoryStatusEx {
+    dw_length: u32,
+    dw_memory_load: u32,
+    ull_total_phys: u64,
+    ull_avail_phys: u64,
+    ull_total_page_file: u64,
+    ull_avail_page_file: u64,
+    ull_total_virtual: u64,
+    ull_avail_virtual: u64,
+    ull_avail_extended_virtual: u64,
+}
+
+#[cfg(target_os = "windows")]
+extern "system" {
+    fn GlobalMemoryStatusEx(lpBuffer: *mut MemoryStatusEx) -> i32;
+}
+
+/// Detect total installed system RAM in GiB (rounded down); returns 0 if unavailable.
+pub fn detect_total_ram_gb() -> u64 {
+    #[cfg(target_os = "windows")]
+    {
+        let mut status = MemoryStatusEx {
+            dw_length: std::mem::size_of::<MemoryStatusEx>() as u32,
+            dw_memory_load: 0,
+            ull_total_phys: 0,
+            ull_avail_phys: 0,
+            ull_total_page_file: 0,
+            ull_avail_page_file: 0,
+            ull_total_virtual: 0,
+            ull_avail_virtual: 0,
+            ull_avail_extended_virtual: 0,
+        };
+        let ok = unsafe { GlobalMemoryStatusEx(&mut status) };
+        if ok != 0 && status.ull_total_phys > 0 {
+            return status.ull_total_phys / (1024 * 1024 * 1024);
+        }
+    }
+    0
+}
+
+/// Validate that a candidate draft model exists as a regular non-empty file with GGUF magic header.
+pub fn is_valid_gguf_file(path: &Path) -> bool {
+    use std::io::Read;
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() || meta.len() < 4 {
+        return false;
+    }
+    let Ok(mut file) = fs::File::open(path) else {
+        return false;
+    };
+    let mut magic = [0u8; 4];
+    file.read_exact(&mut magic).is_ok() && &magic == b"GGUF"
+}
+
+/// Discover an optional local speculative decoding draft model (e.g. `Qwen2.5-0.5B-Instruct*.gguf`)
+/// inside `models_dir`, validating its GGUF header and ensuring it differs from `main_model`.
+pub fn discover_valid_draft_model(models_dir: &Path, main_model: &Path) -> Option<PathBuf> {
+    let entries = fs::read_dir(models_dir).ok()?;
+    let main_canon = fs::canonicalize(main_model).ok();
+    let mut candidates: Vec<PathBuf> = Vec::new();
+
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(fname) = path.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let lower = fname.to_ascii_lowercase();
+        if !lower.ends_with(".gguf") {
+            continue;
+        }
+        let looks_like_draft =
+            lower.contains("0.5b") || lower.contains("0_5b") || lower.contains("draft");
+        if !looks_like_draft {
+            continue;
+        }
+        if let (Some(ref mc), Ok(cc)) = (&main_canon, fs::canonicalize(&path)) {
+            if &cc == mc {
+                continue;
+            }
+        } else if path == main_model {
+            continue;
+        }
+        if is_valid_gguf_file(&path) {
+            candidates.push(path);
+        }
+    }
+
+    candidates.sort();
+    candidates.into_iter().next()
+}
 
 fn score_llama_device(device_id: &str, description: &str) -> Option<u32> {
     let id = device_id.trim();
@@ -188,6 +287,36 @@ pub fn probe_preferred_llama_device(llama_exe: &Path) -> Option<String> {
             }
         }
     }
+}
+
+/// Build CLI arguments for `llama-server`, optionally attaching `-md <draft_model.gguf>` for
+/// speculative decoding ONLY when hardware is eligible (RAM >= 12 GB or discrete GPU active)
+/// and the draft model file exists and passes GGUF magic validation.
+pub fn build_llama_server_args_with_speculative(
+    config: &AppConfig,
+    gpu_detected: bool,
+    preferred_device: Option<&str>,
+    total_ram_gb: u64,
+    draft_model_path: Option<&Path>,
+) -> Vec<String> {
+    let mut args = build_llama_server_args(config, gpu_detected, preferred_device);
+    let hardware_eligible = gpu_detected || total_ram_gb >= MIN_SPECULATIVE_RAM_GB;
+    if !hardware_eligible {
+        return args;
+    }
+    let Some(draft_path) = draft_model_path else {
+        return args;
+    };
+    let main_path = Path::new(config.model_path.trim());
+    if draft_path == main_path || !is_valid_gguf_file(draft_path) {
+        return args;
+    }
+    let draft_str = draft_path.to_string_lossy().trim().to_string();
+    if !draft_str.is_empty() {
+        args.push("-md".to_string());
+        args.push(draft_str);
+    }
+    args
 }
 
 /// Build CLI arguments for `llama-server`, pinning `-dev <id>` when a GPU device is detected.
@@ -530,10 +659,26 @@ impl ProcessManager {
                     self.device_probed = true;
                 }
                 let use_gpu = self.gpu.detected || self.preferred_llama_device.is_some();
-                let llama_args = build_llama_server_args(
+                let total_ram_gb = detect_total_ram_gb();
+                let explicit_draft = if !self.config.draft_model_path.trim().is_empty() {
+                    Some(PathBuf::from(self.config.draft_model_path.trim()))
+                } else {
+                    None
+                };
+                let draft_model = explicit_draft
+                    .filter(|p| is_valid_gguf_file(p))
+                    .or_else(|| {
+                        model_path
+                            .parent()
+                            .and_then(|dir| discover_valid_draft_model(dir, &model_path))
+                    })
+                    .or_else(|| discover_valid_draft_model(&self.default_models_dir, &model_path));
+                let llama_args = build_llama_server_args_with_speculative(
                     &self.config,
                     use_gpu,
                     self.preferred_llama_device.as_deref(),
+                    total_ram_gb,
+                    draft_model.as_deref(),
                 );
                 let mut cmd = Command::new(&llama_exe);
                 cmd.args(&llama_args);
@@ -659,5 +804,83 @@ Available devices:
         let cpu_args = build_llama_server_args(&cfg, false, None);
         assert!(!cpu_args.iter().any(|a| a == "-dev"));
         assert!(cpu_args.windows(2).any(|w| w == ["-ngl", "0"]));
+    }
+
+    #[test]
+    fn speculative_decoding_attaches_md_only_with_valid_draft_and_eligible_hardware() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "sdesk_spec_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::create_dir_all(&tmp_dir);
+        let main_model = tmp_dir.join("Qwen2.5-7B-Instruct-Q4_K_M.gguf");
+        let valid_draft = tmp_dir.join("Qwen2.5-0.5B-Instruct-Q4_K_M.gguf");
+        let invalid_draft = tmp_dir.join("Qwen2.5-0.5B-corrupt.gguf");
+        fs::write(&main_model, b"GGUF\x03\x00\x00\x00main_model_bytes").unwrap();
+        fs::write(&valid_draft, b"GGUF\x03\x00\x00\x00draft_model_bytes").unwrap();
+        fs::write(&invalid_draft, b"NOT_GGUF_HEADER").unwrap();
+
+        let mut cfg = AppConfig::default_for_dir(&tmp_dir);
+        cfg.model_path = main_model.to_string_lossy().to_string();
+
+        // 1. Eligible hardware (16 GB RAM or discrete GPU) + valid draft model -> attaches `-md`
+        let gpu_args = build_llama_server_args_with_speculative(
+            &cfg,
+            true,
+            Some("Vulkan1"),
+            16,
+            Some(&valid_draft),
+        );
+        assert!(gpu_args
+            .windows(2)
+            .any(|w| w[0] == "-md" && w[1] == valid_draft.to_string_lossy()));
+
+        // 2. Eligible RAM (>= 12 GB) CPU-only + valid draft -> attaches `-md`
+        let high_ram_cpu_args = build_llama_server_args_with_speculative(
+            &cfg,
+            false,
+            None,
+            16,
+            Some(&valid_draft),
+        );
+        assert!(high_ram_cpu_args
+            .windows(2)
+            .any(|w| w[0] == "-md" && w[1] == valid_draft.to_string_lossy()));
+
+        // 3. Low-RAM (8 GB) CPU-only laptop -> MUST omit `-md`
+        let low_ram_cpu_args = build_llama_server_args_with_speculative(
+            &cfg,
+            false,
+            None,
+            8,
+            Some(&valid_draft),
+        );
+        assert!(!low_ram_cpu_args.iter().any(|a| a == "-md"));
+
+        // 4. Missing draft model -> MUST omit `-md`
+        let missing_args = build_llama_server_args_with_speculative(
+            &cfg,
+            true,
+            Some("Vulkan1"),
+            16,
+            None,
+        );
+        assert!(!missing_args.iter().any(|a| a == "-md"));
+
+        // 5. Invalid non-GGUF draft model -> MUST omit `-md`
+        let invalid_args = build_llama_server_args_with_speculative(
+            &cfg,
+            true,
+            Some("Vulkan1"),
+            16,
+            Some(&invalid_draft),
+        );
+        assert!(!invalid_args.iter().any(|a| a == "-md"));
+
+        // 6. Auto-discovery finds valid Qwen2.5-0.5B draft in models dir and skips invalid ones
+        let discovered = discover_valid_draft_model(&tmp_dir, &main_model);
+        assert_eq!(discovered.as_deref(), Some(valid_draft.as_path()));
+
+        let _ = fs::remove_dir_all(&tmp_dir);
     }
 }

@@ -319,6 +319,7 @@ class QAResponse(StrictSchema):
     zone3_source: Literal["none", "web", "local_offline_fallback"] = "none"
     zone3_fallback_reason: str | None = None
     cache_hit: bool = False
+    cached: bool = False
     elapsed_ms: int = Field(default=0, ge=0)
     raw_question: str | None = None
     normalized_question: str | None = None

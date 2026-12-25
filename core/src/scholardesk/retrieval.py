@@ -13,7 +13,9 @@ import hashlib
 import json
 import math
 import re
+import sqlite3
 import threading
+import unicodedata
 import urllib.error
 import urllib.request
 from collections import Counter, OrderedDict
@@ -26,6 +28,7 @@ from typing import Any, Protocol
 import lancedb
 import pyarrow as pa
 
+from scholardesk.db import connect_ro, connect_rw
 from scholardesk.llm_runtime import (
     DEFAULT_HOST,
     DEFAULT_PORT,
@@ -40,8 +43,10 @@ from scholardesk.schemas import DocType
 
 DEFAULT_EMBEDDING_DIM = 1024
 DEFAULT_RRF_K = 60
+DEFAULT_W_VEC = 0.6
+DEFAULT_W_BM25 = 0.4
 DEFAULT_TABLE_NAME = "document_chunks"
-DEFAULT_CANDIDATE_K = 25
+DEFAULT_CANDIDATE_K = 20
 DEFAULT_EMBEDDING_CACHE_SIZE = 256
 DEFAULT_BM25_CACHE_SIZE = 32
 DEFAULT_BRANCH_TIMEOUT_SECONDS = 15.0
@@ -52,6 +57,8 @@ ALL_VAULT_SUBJECT = "all"
 
 _TOKEN_RE = re.compile(r"\w+", flags=re.UNICODE)
 _SHA256_RE = re.compile(r"^[a-f0-9]{64}$")
+_FTS5_PRIMARY_WEIGHT = 1.0
+_FTS5_KEYWORD_WEIGHT = 0.35
 
 
 class SubjectFilterRequiredError(ValueError):
@@ -76,9 +83,28 @@ class Embedder(Protocol):
     def embed_query(self, text: str) -> list[float]: ...
 
 
+def strip_vietnamese_diacritics(text: str) -> str:
+    """Fold Vietnamese diacritics (including đ/Đ) into unaccented lowercase ASCII for dual FTS5/BM25."""
+    replaced = text.replace("đ", "d").replace("Đ", "D")
+    decomposed = unicodedata.normalize("NFD", replaced)
+    stripped = "".join(ch for ch in decomposed if unicodedata.category(ch) != "Mn")
+    return stripped.casefold()
+
+
 def tokenize_text(text: str) -> list[str]:
     """Extract normalized Unicode word tokens (handles Vietnamese diacritics and LaTeX identifiers)."""
     return _TOKEN_RE.findall(text.casefold())
+
+
+def _tokenize_dual(text: str) -> list[str]:
+    """Return accented tokens plus distinct unaccented equivalents for bilingual/Vietnamese matching."""
+    accented = tokenize_text(text)
+    unaccented = tokenize_text(strip_vietnamese_diacritics(text))
+    combined = list(accented)
+    for orig, folded in zip(accented, unaccented, strict=False):
+        if folded and folded != orig:
+            combined.append(folded)
+    return combined
 
 
 def _l2_normalize(vector: list[float]) -> list[float]:
@@ -107,8 +133,12 @@ class DeterministicHashEmbedder:
             vec[0] = 1.0
             return vec
 
-        # Combine unigrams and bigrams via signed blake2b feature hashing.
+        # Combine accented + unaccented unigrams and bigrams via signed blake2b feature hashing.
         features: list[tuple[str, float]] = [(tok, 1.0) for tok in tokens]
+        folded_tokens = tokenize_text(strip_vietnamese_diacritics(text))
+        for orig, folded in zip(tokens, folded_tokens, strict=False):
+            if folded and folded != orig:
+                features.append((folded, 0.55))
         for idx in range(len(tokens) - 1):
             features.append((f"{tokens[idx]}::{tokens[idx + 1]}", 0.5))
 
@@ -236,7 +266,7 @@ class OkapiBM25Index:
         self._doc_freq: Counter[str] = Counter()
 
         for doc_id, text in documents:
-            tokens = tokenize_text(text)
+            tokens = _tokenize_dual(text)
             tf = Counter(tokens)
             self._doc_ids.append(doc_id)
             self._doc_term_freqs.append(tf)
@@ -254,12 +284,21 @@ class OkapiBM25Index:
         # Non-negative Okapi BM25 IDF variant so small-corpus matches always score > 0.
         return math.log(1.0 + (self._num_docs - df + 0.5) / (df + 0.5))
 
-    def score_all(self, query: str) -> dict[str, float]:
-        """Compute BM25 scores for all indexed documents."""
+    def score_all(
+        self,
+        query: str,
+        *,
+        search_keywords: Sequence[str] | None = None,
+    ) -> dict[str, float]:
+        """Compute BM25 scores for all indexed documents (normalized_query higher weight + keywords lower)."""
         if self._num_docs == 0:
             return {}
-        query_terms = tokenize_text(query)
-        if not query_terms or self._avg_doc_len <= 0.0:
+        query_terms = _tokenize_dual(query)
+        kw_terms: list[str] = []
+        if search_keywords:
+            for kw in search_keywords:
+                kw_terms.extend(_tokenize_dual(kw))
+        if (not query_terms and not kw_terms) or self._avg_doc_len <= 0.0:
             return {doc_id: 0.0 for doc_id in self._doc_ids}
 
         scores: dict[str, float] = {}
@@ -273,13 +312,25 @@ class OkapiBM25Index:
                 if tf == 0:
                     continue
                 idf = self._idf(term)
-                total += idf * ((tf * (self.k1 + 1.0)) / (tf + norm_factor))
+                total += _FTS5_PRIMARY_WEIGHT * idf * ((tf * (self.k1 + 1.0)) / (tf + norm_factor))
+            for term in kw_terms:
+                tf = tf_map.get(term, 0)
+                if tf == 0:
+                    continue
+                idf = self._idf(term)
+                total += _FTS5_KEYWORD_WEIGHT * idf * ((tf * (self.k1 + 1.0)) / (tf + norm_factor))
             scores[doc_id] = total
         return scores
 
-    def search(self, query: str, *, top_k: int | None = None) -> list[tuple[str, float]]:
+    def search(
+        self,
+        query: str,
+        *,
+        search_keywords: Sequence[str] | None = None,
+        top_k: int | None = None,
+    ) -> list[tuple[str, float]]:
         """Return matching (doc_id, bm25_score) pairs with score > 0 sorted deterministically."""
-        scores = self.score_all(query)
+        scores = self.score_all(query, search_keywords=search_keywords)
         ranked = [(doc_id, score) for doc_id, score in scores.items() if score > 0.0]
         ranked.sort(key=lambda item: (-item[1], item[0]))
         if top_k is not None:
@@ -287,17 +338,228 @@ class OkapiBM25Index:
         return ranked
 
 
+_CHUNKS_FTS5_DDL = """
+CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5(
+    chunk_id UNINDEXED,
+    file_sha256 UNINDEXED,
+    subject UNINDEXED,
+    doc_type UNINDEXED,
+    text_accented,
+    text_unaccented,
+    tokenize='unicode61 remove_diacritics 0'
+);
+"""
+
+
+def _build_fts5_or_query(terms: Sequence[str]) -> str:
+    """Build a safe, injection-proof SQLite FTS5 OR MATCH query string from word tokens."""
+    unique_tokens: list[str] = []
+    seen: set[str] = set()
+    for raw in terms:
+        for tok in tokenize_text(raw):
+            if len(tok) < 1 or tok in seen:
+                continue
+            seen.add(tok)
+            escaped = tok.replace('"', '""')
+            unique_tokens.append(f'"{escaped}"')
+        for tok in tokenize_text(strip_vietnamese_diacritics(raw)):
+            if len(tok) < 1 or tok in seen:
+                continue
+            seen.add(tok)
+            escaped = tok.replace('"', '""')
+            unique_tokens.append(f'"{escaped}"')
+    return " OR ".join(unique_tokens[:48])
+
+
+class _ChunksFTS5Store:
+    """Embedded SQLite FTS5 store indexing accented + unaccented chunk text (read paths strictly `mode=ro`)."""
+
+    def __init__(self, db_path: Path) -> None:
+        self.db_path = db_path
+        self._lock = threading.RLock()
+
+    def _ensure_schema(self, conn: sqlite3.Connection) -> None:
+        conn.executescript(_CHUNKS_FTS5_DDL)
+
+    def delete_by_sha256s(self, file_sha256s: Sequence[str]) -> None:
+        cleaned = [sha for sha in set(file_sha256s) if _SHA256_RE.match(sha)]
+        if not cleaned or not self.db_path.is_file():
+            return
+        with self._lock:
+            conn = connect_rw(self.db_path, bulk=True)
+            try:
+                self._ensure_schema(conn)
+                for start in range(0, len(cleaned), DEFAULT_LANCEDB_DELETE_BATCH_SIZE):
+                    batch = cleaned[start : start + DEFAULT_LANCEDB_DELETE_BATCH_SIZE]
+                    placeholders = ", ".join("?" for _ in batch)
+                    conn.execute(
+                        f"DELETE FROM chunks_fts WHERE file_sha256 IN ({placeholders})",
+                        batch,
+                    )
+                conn.commit()
+            finally:
+                conn.close()
+
+    def upsert_chunks(
+        self,
+        chunks: Sequence[DocumentChunk],
+        *,
+        delete_sha256s: Sequence[str] = (),
+    ) -> None:
+        if not chunks and not delete_sha256s:
+            return
+        with self._lock:
+            self.db_path.parent.mkdir(parents=True, exist_ok=True)
+            conn = connect_rw(self.db_path, bulk=True)
+            try:
+                self._ensure_schema(conn)
+                shas_to_clear = sorted(
+                    {sha for sha in delete_sha256s if _SHA256_RE.match(sha)}
+                    | {c.file_sha256 for c in chunks}
+                )
+                for start in range(0, len(shas_to_clear), DEFAULT_LANCEDB_DELETE_BATCH_SIZE):
+                    batch = shas_to_clear[start : start + DEFAULT_LANCEDB_DELETE_BATCH_SIZE]
+                    placeholders = ", ".join("?" for _ in batch)
+                    conn.execute(
+                        f"DELETE FROM chunks_fts WHERE file_sha256 IN ({placeholders})",
+                        batch,
+                    )
+                if chunks:
+                    rows = [
+                        (
+                            c.chunk_id,
+                            c.file_sha256,
+                            c.subject,
+                            c.doc_type,
+                            c.text,
+                            strip_vietnamese_diacritics(c.text),
+                        )
+                        for c in chunks
+                    ]
+                    conn.executemany(
+                        """
+                        INSERT INTO chunks_fts (
+                            chunk_id, file_sha256, subject, doc_type, text_accented, text_unaccented
+                        ) VALUES (?, ?, ?, ?, ?, ?)
+                        """,
+                        rows,
+                    )
+                conn.commit()
+            finally:
+                conn.close()
+
+    def search(
+        self,
+        query: str,
+        *,
+        search_keywords: Sequence[str] | None = None,
+        subject: str,
+        doc_type: DocType | None = None,
+        limit: int = 40,
+    ) -> list[tuple[str, float]] | None:
+        """Query FTS5 strictly via `connect_ro` combining normalized_query (1.0x) OR search_keywords (0.35x).
+
+        Returns `None` when the FTS5 store does not exist or is empty so caller can fall back to OkapiBM25Index.
+        """
+        if not self.db_path.is_file():
+            return None
+
+        primary_match = _build_fts5_or_query([query])
+        kw_match = _build_fts5_or_query(list(search_keywords)) if search_keywords else ""
+        if not primary_match and not kw_match:
+            return []
+
+        where_extra: list[str] = []
+        extra_params: list[Any] = []
+        if subject.casefold() != ALL_VAULT_SUBJECT:
+            where_extra.append("subject = ?")
+            extra_params.append(subject)
+        if doc_type is not None:
+            where_extra.append("doc_type = ?")
+            extra_params.append(doc_type)
+        extra_sql = (" AND " + " AND ".join(where_extra)) if where_extra else ""
+
+        try:
+            conn = connect_ro(self.db_path)
+            try:
+                has_tbl = conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'chunks_fts';"
+                ).fetchone()
+                if has_tbl is None:
+                    return None
+                has_any = conn.execute("SELECT 1 FROM chunks_fts LIMIT 1;").fetchone()
+                if has_any is None:
+                    return None
+
+                scores: dict[str, float] = {}
+                fetch_limit = max(limit * 2, 40)
+
+                if primary_match:
+                    rows = conn.execute(
+                        f"""
+                        SELECT chunk_id, bm25(chunks_fts, 0.0, 0.0, 0.0, 0.0, 1.0, 0.85) AS rank_score
+                        FROM chunks_fts
+                        WHERE chunks_fts MATCH ?{extra_sql}
+                        ORDER BY rank_score ASC
+                        LIMIT ?
+                        """,
+                        [primary_match, *extra_params, fetch_limit],
+                    ).fetchall()
+                    for row in rows:
+                        cid = str(row["chunk_id"])
+                        bm25_pos = max(0.0001, -float(row["rank_score"]))
+                        scores[cid] = scores.get(cid, 0.0) + (_FTS5_PRIMARY_WEIGHT * bm25_pos)
+
+                if kw_match:
+                    kw_rows = conn.execute(
+                        f"""
+                        SELECT chunk_id, bm25(chunks_fts, 0.0, 0.0, 0.0, 0.0, 1.0, 0.85) AS rank_score
+                        FROM chunks_fts
+                        WHERE chunks_fts MATCH ?{extra_sql}
+                        ORDER BY rank_score ASC
+                        LIMIT ?
+                        """,
+                        [kw_match, *extra_params, fetch_limit],
+                    ).fetchall()
+                    for row in kw_rows:
+                        cid = str(row["chunk_id"])
+                        bm25_pos = max(0.0001, -float(row["rank_score"]))
+                        scores[cid] = scores.get(cid, 0.0) + (_FTS5_KEYWORD_WEIGHT * bm25_pos)
+            finally:
+                conn.close()
+        except sqlite3.Error:
+            return None
+
+        ranked = sorted(scores.items(), key=lambda item: (-item[1], item[0]))
+        return ranked[:limit]
+
+
 def rrf_fuse(
     ranked_lists: Sequence[Sequence[str]],
     *,
     k: int = DEFAULT_RRF_K,
+    weights: Sequence[float] | None = None,
 ) -> list[tuple[str, float]]:
-    """Fuse multiple ranked ID lists via Reciprocal Rank Fusion (default k=60)."""
+    """Fuse multiple ranked ID lists via Weighted Reciprocal Rank Fusion (default k=60)."""
     if k < 1:
         raise ValueError(f"RRF constant k must be >= 1; got {k}.")
 
+    if weights is None:
+        effective_weights = [1.0] * len(ranked_lists)
+    else:
+        if len(weights) != len(ranked_lists):
+            raise ValueError(
+                f"weights length ({len(weights)}) must match ranked_lists length ({len(ranked_lists)})."
+            )
+        effective_weights = [float(w) for w in weights]
+        for w in effective_weights:
+            if not math.isfinite(w) or w < 0.0:
+                raise ValueError(f"RRF weights must be finite and >= 0.0; got {w}.")
+
     fused: dict[str, float] = {}
-    for ranked in ranked_lists:
+    for ranked, weight in zip(ranked_lists, effective_weights, strict=True):
+        if weight <= 0.0:
+            continue
         seen_in_list: set[str] = set()
         rank = 0
         for doc_id in ranked:
@@ -305,7 +567,7 @@ def rrf_fuse(
                 continue
             seen_in_list.add(doc_id)
             rank += 1
-            fused[doc_id] = fused.get(doc_id, 0.0) + (1.0 / (k + rank))
+            fused[doc_id] = fused.get(doc_id, 0.0) + (weight / (k + rank))
 
     return sorted(fused.items(), key=lambda item: (-item[1], item[0]))
 
@@ -383,11 +645,17 @@ class HybridRetriever:
         embedder: Embedder | None = None,
         table_name: str = DEFAULT_TABLE_NAME,
         rrf_k: int = DEFAULT_RRF_K,
+        w_vec: float = DEFAULT_W_VEC,
+        w_bm25: float = DEFAULT_W_BM25,
         embedding_cache_size: int = DEFAULT_EMBEDDING_CACHE_SIZE,
         bm25_cache_size: int = DEFAULT_BM25_CACHE_SIZE,
     ) -> None:
         if rrf_k < 1:
             raise ValueError(f"rrf_k must be >= 1; got {rrf_k}.")
+        if not math.isfinite(w_vec) or w_vec < 0.0:
+            raise ValueError(f"w_vec must be finite and >= 0.0; got {w_vec}.")
+        if not math.isfinite(w_bm25) or w_bm25 < 0.0:
+            raise ValueError(f"w_bm25 must be finite and >= 0.0; got {w_bm25}.")
         if embedding_cache_size < 0:
             raise ValueError(f"embedding_cache_size must be >= 0; got {embedding_cache_size}.")
         if bm25_cache_size < 0:
@@ -411,6 +679,9 @@ class HybridRetriever:
         self.embedder: Embedder = embedder if embedder is not None else DeterministicHashEmbedder()
         self.table_name: str = table_name
         self.rrf_k: int = rrf_k
+        self.w_vec: float = float(w_vec)
+        self.w_bm25: float = float(w_bm25)
+        self._fts_store = _ChunksFTS5Store(self.lancedb_dir / "chunks_fts.sqlite")
 
         # Persistent LanceDB connection/table handles & bounded caches for low-latency warm queries.
         self._lock = threading.RLock()
@@ -678,6 +949,7 @@ class HybridRetriever:
             else:
                 quoted = ", ".join(f"'{_escape_sql_literal(s)}'" for s in batch)
                 table.delete(f"file_sha256 IN ({quoted})")
+        self._fts_store.delete_by_sha256s(cleaned)
         self._invalidate_caches()
 
     def index_chunks(
@@ -766,6 +1038,7 @@ class HybridRetriever:
             table.add(records)
             total_written += len(records)
 
+        self._fts_store.upsert_chunks(chunk_list, delete_sha256s=stale_shas)
         self._invalidate_caches()
         return total_written
 
@@ -881,6 +1154,30 @@ class HybridRetriever:
             window_size=window_size,
         )
 
+    def _fetch_rows_by_chunk_ids(
+        self,
+        table: lancedb.table.Table,
+        chunk_ids: Sequence[str],
+        columns: Sequence[str],
+        predicate: str | None,
+    ) -> dict[str, dict[str, Any]]:
+        """Fetch LanceDB metadata rows for specific FTS5-matched chunk IDs without full table scans."""
+        unique_ids = sorted({cid for cid in chunk_ids if cid})
+        if not unique_ids:
+            return {}
+        rows_by_id: dict[str, dict[str, Any]] = {}
+        for start in range(0, len(unique_ids), 100):
+            batch = unique_ids[start : start + 100]
+            quoted = ", ".join(f"'{_escape_sql_literal(cid)}'" for cid in batch)
+            id_pred = f"chunk_id IN ({quoted})"
+            full_pred = f"({predicate}) AND ({id_pred})" if predicate is not None else id_pred
+            batch_rows: list[dict[str, Any]] = (
+                table.search().where(full_pred).select(list(columns)).limit(len(batch)).to_list()
+            )
+            for row in batch_rows:
+                rows_by_id[str(row["chunk_id"])] = row
+        return rows_by_id
+
     def search(
         self,
         query: str,
@@ -889,9 +1186,10 @@ class HybridRetriever:
         top_k: int = 5,
         doc_type: DocType | None = None,
         candidate_k: int = DEFAULT_CANDIDATE_K,
+        search_keywords: Sequence[str] | None = None,
         reranker: _RerankerProtocol | None = None,
     ) -> list[RetrievalHit]:
-        """Run subject-isolated LanceDB dense + pure-Python Okapi BM25 + RRF hybrid retrieval."""
+        """Run 5-Tier Hybrid Retrieval: Accented+Unaccented FTS5 + Multilingual Vector + Weighted RRF + Reranker."""
         cleaned_subject = _validate_subject(subject)
         if top_k < 1:
             raise ValueError(f"top_k must be >= 1; got {top_k}.")
@@ -923,13 +1221,34 @@ class HybridRetriever:
         ]
 
         effective_candidate_k = min(max(candidate_k, top_k), scoped_count)
+        kw_list = [kw.strip() for kw in (search_keywords or ()) if isinstance(kw, str) and kw.strip()]
 
         def _run_bm25_branch() -> tuple[dict[str, float], list[str], dict[str, dict[str, Any]]]:
+            fts_ranked = self._fts_store.search(
+                query,
+                search_keywords=kw_list or None,
+                subject=cleaned_subject,
+                doc_type=doc_type,
+                limit=effective_candidate_k,
+            )
+            if fts_ranked is not None:
+                ids = [doc_id for doc_id, _ in fts_ranked]
+                fetched_rows = (
+                    self._fetch_rows_by_chunk_ids(table, ids, columns, predicate) if ids else {}
+                )
+                return dict(fts_ranked), [cid for cid in ids if cid in fetched_rows], fetched_rows
+
+            # Transparent fallback for pre-existing LanceDB stores created before chunks_fts.sqlite
             bm25_index, cached_rows = self._get_or_build_bm25(table, predicate, columns, scoped_count)
-            bm25_ranked = bm25_index.search(query)
+            bm25_ranked = bm25_index.search(
+                query,
+                search_keywords=kw_list or None,
+                top_k=effective_candidate_k,
+            )
             return dict(bm25_ranked), [doc_id for doc_id, _ in bm25_ranked], cached_rows
 
         def _run_dense_branch() -> tuple[list[str], dict[str, float], dict[str, dict[str, Any]]]:
+            # Tier 3 Law: feed ONLY normalized_query into vector encoding (NEVER search_keywords).
             query_vector = self._embed_query_cached(query)
             dense_query = table.search(query_vector).metric("cosine")
             if predicate is not None:
@@ -949,9 +1268,7 @@ class HybridRetriever:
                 dense_rows_by_id[cid] = row
             return dense_ids_local, vector_scores_local, dense_rows_by_id
 
-        # Run independent BM25 and Dense Vector retrieval branches concurrently with graceful timeout degradation.
-        # On very large cold Vaults (e.g., 70k+ chunks), building in-memory BM25 may take longer than
-        # DEFAULT_BRANCH_TIMEOUT_SECONDS; degrade cleanly to the fast dense branch instead of crashing /ask.
+        # Run independent FTS5/BM25 and Dense Vector branches concurrently with graceful timeout degradation.
         dense_future = self._branch_executor.submit(_run_dense_branch)
         bm25_future = self._branch_executor.submit(_run_bm25_branch)
 
@@ -977,13 +1294,19 @@ class HybridRetriever:
             if cid not in rows_by_id:
                 rows_by_id[cid] = row
 
-        # 3. Fuse dense and BM25 rankings via Reciprocal Rank Fusion (k=60).
-        fused = rrf_fuse([dense_ids, bm25_ids], k=self.rrf_k)
+        # Tier 4: Weighted Reciprocal Rank Fusion (k=60, w_vec=0.6, w_bm25=0.4). Never add raw scores.
+        fused = rrf_fuse(
+            [dense_ids, bm25_ids],
+            k=self.rrf_k,
+            weights=[self.w_vec, self.w_bm25],
+        )
         limit = effective_candidate_k if reranker is not None else top_k
 
         hits: list[RetrievalHit] = []
         for chunk_id, rrf_score in fused[:limit]:
-            row = rows_by_id[chunk_id]
+            row = rows_by_id.get(chunk_id)
+            if row is None:
+                continue
             hits.append(
                 RetrievalHit(
                     chunk_id=chunk_id,
@@ -1002,5 +1325,6 @@ class HybridRetriever:
                 )
             )
         if reranker is not None:
+            # Tier 5 Law: score Top 15-20 candidates strictly against normalized_query (NEVER search_keywords).
             return reranker.rerank(query, hits, top_k=top_k)
         return hits

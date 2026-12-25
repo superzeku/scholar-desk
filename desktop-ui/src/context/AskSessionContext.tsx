@@ -15,8 +15,8 @@ import {
   getChatSessionDetail,
   getChatSessions,
   getTopics,
-  postAskAsync,
   postAskCancel,
+  postAskStream,
   postAskSupplementLocal,
   postSaveInboxNote,
   postWebPreview,
@@ -29,6 +29,7 @@ import type {
   AskResponse,
   ChatMessageRecord,
   ChatSessionRecord,
+  Citation,
   ConversationTurn,
   LocalSupplementResponse,
   QAMode,
@@ -60,8 +61,15 @@ export interface AskTurn {
   elapsedMs: number;
   mode: QAMode;
   fromHistory?: boolean;
-  // Async background job state (chronological oldest -> newest)
+  // Async / SSE streaming state (chronological oldest -> newest)
   pending?: boolean;
+  streaming?: boolean;
+  streamingText?: string;
+  streamingZone?: "vault" | "web" | "local" | "refused" | "cached";
+  fastPathSources?: Citation[];
+  fastPathNormalizedQuestion?: string;
+  fastPathQueryRewritten?: boolean;
+  fastPathRetrievedCount?: number;
   jobId?: string;
   jobStage?: AskJobStage;
   startedAtMs?: number;
@@ -329,6 +337,9 @@ export function AskSessionProvider({
   const [activeJobStage, setActiveJobStage] = useState<AskJobStage | null>(() =>
     loadActiveAskJob() ? "retrieving" : null
   );
+  const [streamingTurnId, setStreamingTurnId] = useState<string | null>(null);
+  const streamAbortRef = useRef<AbortController | null>(null);
+  const streamStartMsRef = useRef<number>(0);
 
   const [turns, setTurns] = useState<AskTurn[]>(() => {
     const cached = loadPersistedAskTurns<AskTurn>();
@@ -352,7 +363,7 @@ export function AskSessionProvider({
     return cached;
   });
 
-  const inFlight = activeJob !== null;
+  const inFlight = activeJob !== null || streamingTurnId !== null;
   const [elapsedSec, setElapsedSec] = useState<number>(() => {
     const saved = loadActiveAskJob();
     return saved ? Math.max(0, Math.floor((Date.now() - saved.startedAtMs) / 1000)) : 0;
@@ -704,7 +715,44 @@ export function AskSessionProvider({
     };
   }, [activeJob, pollActiveJobOnce]);
 
+  useEffect(() => {
+    if (!streamingTurnId) {
+      return;
+    }
+    const updateTimer = () => {
+      if (streamStartMsRef.current > 0) {
+        setElapsedSec(Math.max(0, Math.floor((Date.now() - streamStartMsRef.current) / 1000)));
+      }
+    };
+    updateTimer();
+    const tickId = window.setInterval(updateTimer, 500);
+    return () => window.clearInterval(tickId);
+  }, [streamingTurnId]);
+
   const stopRequest = useCallback(() => {
+    if (streamAbortRef.current) {
+      streamAbortRef.current.abort();
+      streamAbortRef.current = null;
+      const tid = streamingTurnId;
+      setStreamingTurnId(null);
+      setActiveJobStage(null);
+      if (tid) {
+        setTurns((prev) =>
+          prev.map((t) =>
+            t.id === tid
+              ? {
+                  ...t,
+                  pending: false,
+                  streaming: false,
+                  jobStage: "cancelled",
+                  error: "Bạn đã dừng yêu cầu đang chạy.",
+                }
+              : t
+          )
+        );
+      }
+      return;
+    }
     const job = activeJobRef.current;
     if (!job) {
       return;
@@ -725,7 +773,7 @@ export function AskSessionProvider({
       )
     );
     void postAskCancel(job.jobId, apiBase).catch(() => {});
-  }, [apiBase]);
+  }, [apiBase, streamingTurnId]);
 
   const resetSession = useCallback(() => {
     if (inFlight) {
@@ -767,7 +815,7 @@ export function AskSessionProvider({
   );
 
   const submitQuestion = useCallback(async () => {
-    if (activeJobRef.current !== null) {
+    if (activeJobRef.current !== null || streamAbortRef.current !== null) {
       return;
     }
     const cleanQuestion = draftQuestion.trim();
@@ -783,8 +831,15 @@ export function AskSessionProvider({
 
     setHighlightedChunkId(null);
     setDraftQuestion("");
+    setElapsedSec(0);
+    streamStartMsRef.current = startedAtMs;
+    setStreamingTurnId(turnId);
+    setActiveJobStage("retrieving");
 
-    // Append pending turn chronologically at the bottom (modern AI chat flow).
+    const controller = new AbortController();
+    streamAbortRef.current = controller;
+
+    // Append pending streaming turn chronologically at the bottom (modern AI chat flow).
     setTurns((prev) => [
       ...prev,
       {
@@ -794,13 +849,16 @@ export function AskSessionProvider({
         elapsedMs: 0,
         mode: currentMode,
         pending: true,
-        jobStage: "queued",
+        streaming: true,
+        streamingText: "",
+        fastPathSources: [],
+        jobStage: "retrieving",
         startedAtMs,
       },
     ]);
 
     try {
-      const started = await postAskAsync(
+      const finalRes = await postAskStream(
         {
           question: cleanQuestion,
           subject: selectedTopic === ALL_TOPICS_VALUE ? null : selectedTopic,
@@ -810,36 +868,75 @@ export function AskSessionProvider({
           save_session: saveSession,
           mode: currentMode,
           history: boundedHistory,
-          async_mode: true,
           auto_supplement: currentMode === "hybrid",
         },
-        apiBase
+        {
+          onSources: (srcEv) => {
+            setActiveJobStage("synthesizing");
+            setTurns((prev) =>
+              prev.map((t) =>
+                t.id === turnId
+                  ? {
+                      ...t,
+                      jobStage: "synthesizing",
+                      fastPathSources: srcEv.sources,
+                      fastPathRetrievedCount: srcEv.retrieved_count,
+                      fastPathNormalizedQuestion: srcEv.normalized_question,
+                      fastPathQueryRewritten: srcEv.query_rewritten,
+                    }
+                  : t
+              )
+            );
+          },
+          onToken: (tokEv) => {
+            if (tokEv.zone === "web" || tokEv.zone === "local") {
+              setActiveJobStage("supplementing");
+            }
+            setTurns((prev) =>
+              prev.map((t) =>
+                t.id === turnId
+                  ? {
+                      ...t,
+                      streaming: true,
+                      streamingZone: tokEv.zone,
+                      streamingText: `${t.streamingText ?? ""}${tokEv.delta}`,
+                      elapsedMs: Date.now() - startedAtMs,
+                    }
+                  : t
+              )
+            );
+          },
+        },
+        apiBase,
+        controller.signal
       );
 
-      const job: PersistedAskJob = {
-        jobId: started.job_id,
-        turnId,
-        question: cleanQuestion,
-        subjectLabel,
-        mode: currentMode,
-        startedAtMs,
-        saveSession,
-      };
-      saveActiveAskJob(job);
-      setActiveJob(job);
-      setActiveJobStage(started.stage);
+      if (finalRes.session_id) {
+        setActiveSessionId(finalRes.session_id);
+        saveLastSessionId(finalRes.session_id);
+      }
       setTurns((prev) =>
         prev.map((t) =>
           t.id === turnId
             ? {
                 ...t,
-                jobId: started.job_id,
-                jobStage: started.stage,
+                pending: false,
+                streaming: false,
+                jobStage: "done",
+                elapsedMs: finalRes.elapsed_ms ?? Date.now() - startedAtMs,
+                response: finalRes,
+                error: undefined,
+                webSupplement: finalRes.web_supplement ?? undefined,
+                localSupplement: finalRes.local_supplement ?? undefined,
               }
             : t
         )
       );
+      void getChatSessions(50, apiBase)
+        .then((listRes) => setSavedSessions(listRes.sessions))
+        .catch(() => {});
     } catch (err: unknown) {
+      const isAborted = err instanceof ApiClientError && err.isAborted;
       const message =
         err instanceof ApiClientError
           ? err.userMessageVi
@@ -850,13 +947,20 @@ export function AskSessionProvider({
             ? {
                 ...t,
                 pending: false,
-                jobStage: "error",
+                streaming: false,
+                jobStage: isAborted ? "cancelled" : "error",
                 elapsedMs: Date.now() - startedAtMs,
                 error: message,
               }
             : t
         )
       );
+    } finally {
+      if (streamAbortRef.current === controller) {
+        streamAbortRef.current = null;
+      }
+      setStreamingTurnId((cur) => (cur === turnId ? null : cur));
+      setActiveJobStage(null);
     }
   }, [
     activeSessionId,

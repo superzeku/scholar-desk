@@ -69,6 +69,8 @@ export const en = {
     cacheBadge: "Instant Cache",
     cacheBadgeTitle: "Served instantly from Vault-versioned Q&A cache",
     runningBadge: "Running",
+    streamingLive: "Streaming answer live…",
+    fastPathSourcesLabel: "Vault Sources Found (Fast-Path)",
     confidenceLabel: "Confidence",
     pendingFallbackTitle: "Processing question…",
     pendingSub:

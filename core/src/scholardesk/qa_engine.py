@@ -9,12 +9,13 @@ Binding contracts:
 
 from __future__ import annotations
 
+import inspect
 import json
 import math
 import re
 import time
-from collections.abc import Callable, Sequence
-from typing import Protocol
+from collections.abc import Callable, Iterator, Sequence
+from typing import Any, Protocol
 
 from pydantic import Field, ValidationError
 
@@ -27,6 +28,8 @@ from scholardesk.llm_runtime import (
     DEFAULT_HOST,
     DEFAULT_PORT,
     DEFAULT_REQUEST_TIMEOUT_SECONDS,
+    DEFAULT_STREAM_IDLE_TIMEOUT_SECONDS,
+    DEFAULT_STREAM_MAX_TOTAL_SECONDS,
     LlamaRuntimeError,
     LlamaServerClient,
     validate_loopback_url,
@@ -684,6 +687,238 @@ def summarize_web_sources_locally(
     return "\n".join(bullets)
 
 
+# Static KV-cache-safe prompt for live SSE streaming of grounded Vault answers (ZERO dynamic timestamps).
+QA_STREAM_SYSTEM_PROMPT: str = (
+    "You are ScholarDesk's offline grounded academic study assistant. "
+    "Answer the user's question directly in clean Markdown (with headings, bullet points, or Markdown tables "
+    "when helpful) strictly using ONLY the provided retrieved document chunks. "
+    "CRITICAL CITATION RULE: Every retrieved chunk includes an exact `citation_tag` such as [filename - Page X]. "
+    "You MUST include the matching `citation_tag` verbatim inline in EVERY factual paragraph "
+    "(including the first paragraph). "
+    "Never invent filenames, pages, or facts not supported by [RETRIEVED_CHUNKS]. "
+    "Respond in the same language as the user's question."
+)
+
+
+def build_qa_stream_user_prompt(
+    *,
+    subject: str,
+    question: str,
+    hits: Sequence[RetrievalHit],
+    rolling_summary: str | None = None,
+) -> str:
+    """Build KV-cache-safe streaming user prompt for Vault-grounded Markdown synthesis."""
+    parts: list[str] = []
+    if rolling_summary and rolling_summary.strip():
+        parts.append(f"[CONVERSATION_SUMMARY]\n{rolling_summary.strip()[:900]}")
+    chunk_payloads = [
+        {
+            "chunk_id": hit.chunk_id,
+            "citation_tag": f"[{hit.filename} - Page {hit.page_start}]",
+            "filename": hit.filename,
+            "page_start": hit.page_start,
+            "rel_path": hit.rel_path,
+            "text": hit.text,
+        }
+        for hit in hits
+    ]
+    parts.append("[RETRIEVED_CHUNKS]\n" + json.dumps(chunk_payloads, sort_keys=True, ensure_ascii=False))
+    parts.append(
+        f"[GOAL]\nSubject: {subject}\nQuestion: {question}\n"
+        "Write a clear, complete Markdown answer grounded strictly in [RETRIEVED_CHUNKS] "
+        "with verbatim inline [filename - Page X] citations on every factual paragraph."
+    )
+    return "\n\n".join(parts)
+
+
+def stream_grounded_vault_answer(
+    *,
+    subject: str,
+    question: str,
+    hits: Sequence[RetrievalHit],
+    llm_url: str = f"http://{DEFAULT_HOST}:{DEFAULT_PORT}",
+    client: LlamaServerClient | None = None,
+    history: Sequence[tuple[str, str]] | None = None,
+    rolling_summary: str | None = None,
+    max_tokens: int = DEFAULT_ZONE3_MAX_TOKENS,
+    idle_timeout_seconds: float = DEFAULT_STREAM_IDLE_TIMEOUT_SECONDS,
+    max_total_seconds: float = DEFAULT_STREAM_MAX_TOTAL_SECONDS,
+    cancel_event: Any = None,
+) -> Iterator[str]:
+    """Stream grounded Markdown answer tokens from local llama-server with CAG and idle-token timeout."""
+    if client is not None:
+        validate_loopback_url(client.base_url)
+        active_client = client
+    else:
+        validated = validate_loopback_url(llm_url)
+        active_client = LlamaServerClient(base_url=validated, timeout_seconds=idle_timeout_seconds)
+
+    user_prompt = build_qa_stream_user_prompt(
+        subject=subject,
+        question=question,
+        hits=hits,
+        rolling_summary=rolling_summary,
+    )
+    yield from active_client.stream_text(
+        system_prompt=QA_STREAM_SYSTEM_PROMPT,
+        user_prompt=user_prompt,
+        history=history,
+        temperature=0.1,
+        max_tokens=max_tokens,
+        idle_timeout_seconds=idle_timeout_seconds,
+        max_total_seconds=max_total_seconds,
+        cancel_event=cancel_event,
+    )
+
+
+def stream_local_unverified_supplement(
+    *,
+    question: str,
+    missing_aspects: Sequence[str],
+    grounded_summary: str | None = None,
+    llm_url: str = f"http://{DEFAULT_HOST}:{DEFAULT_PORT}",
+    client: LlamaServerClient | None = None,
+    max_tokens: int = DEFAULT_ZONE3_MAX_TOKENS,
+    idle_timeout_seconds: float = DEFAULT_STREAM_IDLE_TIMEOUT_SECONDS,
+    max_total_seconds: float = DEFAULT_STREAM_MAX_TOTAL_SECONDS,
+    history: Sequence[tuple[str, str]] | None = None,
+    rolling_summary: str | None = None,
+    cancel_event: Any = None,
+) -> Iterator[str]:
+    """Stream opt-in offline UNVERIFIED_LOCAL_AI tokens via loopback llama-server with idle timeout."""
+    if client is not None:
+        validate_loopback_url(client.base_url)
+        active_client = client
+    else:
+        validated = validate_loopback_url(llm_url)
+        active_client = LlamaServerClient(base_url=validated, timeout_seconds=idle_timeout_seconds)
+
+    clean_subtopics = _filter_clean_subtopics(missing_aspects)
+    focus_block = (
+        "\n[FOCUS_POINTS]\n" + "\n".join(f"- {item}" for item in clean_subtopics) + "\n"
+        if clean_subtopics
+        else ""
+    )
+    grounded_block = (
+        f"\n[ALREADY_COVERED_IN_VAULT]\n{grounded_summary.strip()[:1200]}\n"
+        if grounded_summary and grounded_summary.strip()
+        else ""
+    )
+    summary_block = (
+        f"\n[CONVERSATION_SUMMARY]\n{rolling_summary.strip()[:900]}\n"
+        if rolling_summary and rolling_summary.strip()
+        else ""
+    )
+    depth_instruction = (
+        "Đây là yêu cầu học tập / hướng dẫn / liệt kê bảng: hãy trình bày bài hướng dẫn ĐẦY ĐỦ, "
+        "rõ ràng bằng bảng Markdown hoàn chỉnh (KHÔNG rút gọn hoặc cắt bớt ký tự/mục bằng '...'), "
+        "kèm quy tắc sử dụng và ví dụ cụ thể bằng ngôn ngữ của người hỏi. "
+        if _is_instructional_or_table_request(question)
+        else "Trả lời trực tiếp, rõ ràng, có cấu trúc (gạch đầu dòng hoặc bảng Markdown) đúng vào câu hỏi trên "
+        "bằng ngôn ngữ của người hỏi. "
+    )
+    user_prompt = (
+        f"{summary_block}"
+        f"[QUESTION]\n{question.strip()}\n"
+        f"{grounded_block}"
+        f"{focus_block}\n"
+        f"{depth_instruction}"
+        "Bắt đầu ngay bằng nội dung chính, không mở đầu vòng vo, không bịa tên tệp hay số trang Vault."
+    )
+    yield from active_client.stream_text(
+        system_prompt=LOCAL_SUPPLEMENT_SYSTEM_PROMPT,
+        user_prompt=user_prompt,
+        history=history,
+        max_tokens=max_tokens,
+        idle_timeout_seconds=idle_timeout_seconds,
+        max_total_seconds=max_total_seconds,
+        cancel_event=cancel_event,
+    )
+
+
+def stream_web_sources_locally(
+    *,
+    question: str,
+    missing_aspects: Sequence[str],
+    sources: Sequence[WebSource],
+    llm_url: str = f"http://{DEFAULT_HOST}:{DEFAULT_PORT}",
+    client: LlamaServerClient | None = None,
+    max_tokens: int = DEFAULT_ZONE3_MAX_TOKENS,
+    idle_timeout_seconds: float = DEFAULT_STREAM_IDLE_TIMEOUT_SECONDS,
+    max_total_seconds: float = DEFAULT_STREAM_MAX_TOTAL_SECONDS,
+    history: Sequence[tuple[str, str]] | None = None,
+    rolling_summary: str | None = None,
+    cancel_event: Any = None,
+) -> Iterator[str]:
+    """Stream local synthesis over `<untrusted_web_evidence>` blocks with idle-token timeout."""
+    if not sources:
+        yield "Không tìm thấy nguồn tham khảo phù hợp trên Web cho cụm từ khóa đã làm sạch."
+        return
+
+    evidence_blocks: list[str] = []
+    for idx, src in enumerate(sources, start=1):
+        body_raw = src.content.strip() if (src.content and src.content.strip()) else src.snippet.strip()
+        safe_body = _escape_untrusted_web_text(body_raw)
+        safe_title = _escape_xml_attr(src.title.strip())
+        safe_url = _escape_xml_attr(src.url.strip())
+        evidence_blocks.append(
+            f'<untrusted_web_evidence index="{idx}" title="{safe_title}" url="{safe_url}">\n'
+            f"{safe_body}\n"
+            "</untrusted_web_evidence>"
+        )
+    excerpts_block = "\n\n".join(evidence_blocks)
+    summary_block = (
+        f"[CONVERSATION_SUMMARY]\n{rolling_summary.strip()[:900]}\n\n"
+        if rolling_summary and rolling_summary.strip()
+        else ""
+    )
+    depth_instruction = (
+        "Đây là yêu cầu học tập / hướng dẫn / liệt kê bảng: hãy xuất bài hướng dẫn ĐẦY ĐỦ, chuẩn xác "
+        "với các bảng Markdown hoàn chỉnh (ví dụ với bảng chữ cái tiếng Nhật, liệt kê ĐẦY ĐỦ cả bảng "
+        "46 ký tự Hiragana và bảng 46 ký tự Katakana kèm Romaji, KHÔNG rút gọn hay bỏ sót, kèm cách dùng và ví dụ).\n"
+        if _is_instructional_or_table_request(question)
+        else "Trả lời TRỰC TIẾP và có cấu trúc (gạch đầu dòng hoặc bảng Markdown) đúng vào câu hỏi của người dùng "
+        "bằng ngôn ngữ của câu hỏi.\n"
+    )
+    user_prompt = (
+        f"{summary_block}"
+        f"[QUESTION]\n{question.strip()}\n\n"
+        f"{excerpts_block}\n\n"
+        f"{depth_instruction}"
+        "QUY TẮC CHÍNH XÁC QUAN TRỌNG: Trước khi trích từ <untrusted_web_evidence>, hãy kiểm tra xem trích đoạn Web "
+        "có thực sự nói về ĐÚNG khía cạnh được hỏi hay chỉ là định nghĩa/ví dụ chung. "
+        "Tuyệt đối KHÔNG gán nhầm nhược điểm của phương pháp đối lập hoặc điều kiện áp dụng thành điểm yếu. "
+        "Bắt đầu ngay bằng câu trả lời cụ thể, KHÔNG mở đầu vòng vo, KHÔNG liệt kê từng trang web một."
+    )
+
+    try:
+        if client is not None:
+            validate_loopback_url(client.base_url)
+            active_client = client
+        else:
+            validated = validate_loopback_url(llm_url)
+            active_client = LlamaServerClient(base_url=validated, timeout_seconds=idle_timeout_seconds)
+        emitted = False
+        for delta in active_client.stream_text(
+            system_prompt=WEB_SUMMARY_SYSTEM_PROMPT,
+            user_prompt=user_prompt,
+            history=history,
+            max_tokens=max_tokens,
+            idle_timeout_seconds=idle_timeout_seconds,
+            max_total_seconds=max_total_seconds,
+            cancel_event=cancel_event,
+        ):
+            emitted = True
+            yield delta
+        if emitted:
+            return
+    except LlamaRuntimeError:
+        pass
+
+    bullets = [f"- **{src.title}** [{idx}]: {src.snippet}" for idx, src in enumerate(sources, start=1)]
+    yield "\n".join(bullets)
+
+
 def _validate_non_empty_subject(subject: str) -> str:
     if not isinstance(subject, str) or not subject.strip():
         raise SubjectFilterRequiredError()
@@ -862,20 +1097,32 @@ class GroundingGate:
         self,
         *,
         min_score_threshold: float = DEFAULT_MIN_SCORE_THRESHOLD,
+        min_rerank_threshold: float | None = None,
         external_verifier: ExternalGroundingVerifier | None = None,
     ) -> None:
         if not math.isfinite(min_score_threshold) or min_score_threshold < 0.0:
             raise ValueError(
                 f"min_score_threshold must be a finite number >= 0.0; got {min_score_threshold}."
             )
+        if min_rerank_threshold is not None and (
+            not math.isfinite(min_rerank_threshold) or not (0.0 <= min_rerank_threshold <= 1.0)
+        ):
+            raise ValueError(
+                f"min_rerank_threshold must be in [0.0, 1.0]; got {min_rerank_threshold}."
+            )
         self.min_score_threshold = float(min_score_threshold)
+        self.min_rerank_threshold = float(min_rerank_threshold) if min_rerank_threshold is not None else None
         self.external_verifier = external_verifier
 
     def effective_min_threshold_x1000(self) -> int | None:
-        """Return integer min_threshold_x1000 from attached external verifier (e.g. LeanGroundingVerifier)."""
+        """Return integer min_threshold_x1000 from attached external verifier or min_rerank_threshold."""
         raw = getattr(self.external_verifier, "min_threshold_x1000", None)
         if isinstance(raw, int) and not isinstance(raw, bool) and 0 <= raw <= 1000:
+            if self.min_rerank_threshold is not None:
+                return max(raw, score_to_x1000(self.min_rerank_threshold))
             return raw
+        if self.min_rerank_threshold is not None:
+            return score_to_x1000(self.min_rerank_threshold)
         return None
 
     def check_retrieval(
@@ -895,6 +1142,25 @@ class GroundingGate:
                     f"is below threshold {self.min_score_threshold:.4f}"
                 ),
             )
+
+        # Tier 5 early refusal threshold on calibrated reranker score (short-circuit before LLM).
+        if self.min_rerank_threshold is not None:
+            rerank_scores = [
+                hit.rerank_score
+                for hit in hits
+                if hit.rerank_score is not None and math.isfinite(hit.rerank_score)
+            ]
+            if rerank_scores:
+                top_rerank = max(rerank_scores)
+                if top_rerank < self.min_rerank_threshold:
+                    return (
+                        False,
+                        top_score,
+                        (
+                            f"SCORE_BELOW_THRESHOLD: top reranker score {top_rerank:.3f} "
+                            f"is below early refusal threshold {self.min_rerank_threshold:.3f}"
+                        ),
+                    )
 
         # Fail-closed pre-synthesis gate matching Lean 4 GroundingKernel's exact integer score_x1000 check.
         # Prevents wasting local llama-server inference cycles on hits guaranteed to fail SCORE_BELOW_THRESHOLD.
@@ -1042,6 +1308,28 @@ class GroundedQAEngine:
             else GroundingGate(min_score_threshold=min_score_threshold)
         )
 
+    def _search_with_optional_keywords(
+        self,
+        query: str,
+        *,
+        subject: str,
+        top_k: int,
+        search_keywords: Sequence[str] | None = None,
+    ) -> list[RetrievalHit]:
+        if search_keywords:
+            try:
+                sig = inspect.signature(self.retriever.search)
+                if "search_keywords" in sig.parameters:
+                    return self.retriever.search(  # type: ignore[call-arg]
+                        query,
+                        subject=subject,
+                        top_k=top_k,
+                        search_keywords=search_keywords,
+                    )
+            except (TypeError, ValueError):
+                pass
+        return self.retriever.search(query, subject=subject, top_k=top_k)
+
     def ask(
         self,
         question: str,
@@ -1051,6 +1339,7 @@ class GroundedQAEngine:
         history: Sequence[tuple[str, str]] | None = None,
         agentic: bool = False,
         mode: QAMode = "strict",
+        search_keywords: Sequence[str] | None = None,
         on_retrieval_complete: Callable[[list[RetrievalHit], bool, float], None] | None = None,
     ) -> QAResult:
         """Execute search-before-answer grounded Q&A; fail closed to REFUSED on any gate failure."""
@@ -1104,7 +1393,12 @@ class GroundedQAEngine:
             # without wasting llama-server planner/rewriter or Vault JSON synthesis cycles.
             t_probe = time.perf_counter()
             probe_query = contextualize_followup_query(question, bounded_history)
-            probe_hits = self.retriever.search(probe_query, subject=cleaned_subject, top_k=effective_top_k)
+            probe_hits = self._search_with_optional_keywords(
+                probe_query,
+                subject=cleaned_subject,
+                top_k=effective_top_k,
+                search_keywords=search_keywords,
+            )
             probe_ms = max(0, int(round((time.perf_counter() - t_probe) * 1000.0)))
             probe_ok, probe_reason = _check_hybrid_vault_relevance(
                 question,
@@ -1164,7 +1458,12 @@ class GroundedQAEngine:
             agent_trace = agentic_result.agent_trace
         else:
             search_query = contextualize_followup_query(question, bounded_history)
-            hits = self.retriever.search(search_query, subject=cleaned_subject, top_k=effective_top_k)
+            hits = self._search_with_optional_keywords(
+                search_query,
+                subject=cleaned_subject,
+                top_k=effective_top_k,
+                search_keywords=search_keywords,
+            )
 
         events.append("hybrid_search")
         retrieved_chunk_ids = [hit.chunk_id for hit in hits]

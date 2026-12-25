@@ -40,6 +40,14 @@ DEFAULT_NORMALIZER_MAX_TOKENS = 96
 DEFAULT_NORMALIZER_TIMEOUT_SECONDS = 2.5
 MAX_NORMALIZED_QUESTION_CHARS = 300
 MAX_WEB_SEARCH_QUERY_CHARS = 120
+MAX_SEARCH_KEYWORDS = 5
+MAX_SEARCH_KEYWORD_CHARS = 64
+
+_CASUAL_ZONE3_RE = re.compile(
+    r"^(?:xin\s*ch[àa]o|ch[àa]o(?:\s+b[ạa]n)?|hello|hi|hey|c[ảa]m\s*[ơo]n|thanks?|thank\s+you|"
+    r"t[ạa]m\s*bi[ệe]t|bye|ok(?:ay)?|good\s+(?:morning|afternoon|evening))[\s!?.]*$",
+    re.IGNORECASE,
+)
 
 _VIETNAMESE_DIACRITIC_RE = re.compile(
     r"[àáảãạăằắẳẵặâầấẩẫậđèéẻẽẹêềếểễệìíỉĩịòóỏõọôồốổỗộơờớởỡợùúủũụưừứửữựỳýỷỹỵ]",
@@ -266,45 +274,102 @@ _COMPLETE_QUESTION_PHRASES: tuple[str, ...] = (
 # Static KV-cache-safe system prompt (ZERO dynamic timestamps, dates, or session IDs).
 QUERY_NORMALIZER_SYSTEM_PROMPT: str = (
     "Normalize academic queries into JSON: "
-    '{"normalized_question":"...","web_search_query":"..."}. '
+    '{"normalized_question":"...","web_search_query":"...","search_keywords":["..."]}. '
     "1) Restore Vietnamese diacritics & fix typos. "
     "2) Expand ultra-short terms (<=4 words) into a full Vietnamese academic question "
     "(e.g. 'katakana' -> "
     '{"normalized_question":"Liệt kê bảng chữ cái Katakana tiếng Nhật và cách đọc cơ bản?",'
-    '"web_search_query":"bảng chữ cái katakana tiếng nhật cách đọc"}). '
+    '"web_search_query":"bảng chữ cái katakana tiếng nhật cách đọc",'
+    '"search_keywords":["Katakana","Hiragana","Japanese alphabet","bảng chữ cái"]}). '
     "3) Disambiguate CS terms ('quy hoạch động' -> 'Thuật toán quy hoạch động (Dynamic Programming)', "
     "never urban planning). "
-    "4) If <conversation_history> is provided and the query is a follow-up referencing earlier turns "
+    "4) Populate search_keywords with 3 to 5 concise bilingual Vietnamese/English equivalents, acronyms, "
+    "and aspect synonyms for Vault lexical lookup (e.g. 'quy hoạch động có nhược điểm gì' -> "
+    '["Dynamic Programming","DP","nhược điểm","disadvantages"]). '
+    "Return search_keywords: [] for casual greetings or Zone-3 prompts that do not require Vault lookup. "
+    "5) If <conversation_history> is provided and the query is a follow-up referencing earlier turns "
     "(e.g. 'giải thích thêm', 'cho ví dụ', '2 bảng đó', 'bảng thứ nhất', 'bảng thứ hai', 'nó', 'cái vừa nói'), "
     "resolve all pronouns/references explicitly using the topic from <conversation_history> so both "
     "normalized_question and web_search_query are completely self-contained. "
-    "5) Keep aspect words (điểm yếu, nhược điểm, hạn chế, so sánh, disadvantages, limitations) "
+    "6) Keep aspect words (điểm yếu, nhược điểm, hạn chế, so sánh, disadvantages, limitations) "
     "and output 3-7 clean keywords in web_search_query with zero paths or PII."
 )
 
-# Compact GBNF grammar constraining llama-server to emit exact 2-key JSON cleanly.
-QUERY_NORMALIZER_GBNF: str = r"""
-root ::= "{" ws "\"normalized_question\"" ws ":" ws string "," ws "\"web_search_query\"" ws ":" ws string ws "}"
-string ::= "\"" ( [^"\\\x00-\x1f] | "\\" ( ["\\/bfnrt] | "u" [0-9a-fA-F] [0-9a-fA-F] [0-9a-fA-F] [0-9a-fA-F] ) )* "\""
-ws ::= [ \t\n\r]*
-"""
+# Compact GBNF grammar constraining llama-server to emit exact 3-key JSON cleanly
+# (single-line rules compatible with llama.cpp, capping search_keywords at 0..5 items).
+QUERY_NORMALIZER_GBNF: str = "\n".join(
+    [
+        (
+            r'root ::= "{" ws "\"normalized_question\"" ws ":" ws string "," ws '
+            r'"\"web_search_query\"" ws ":" ws string "," ws '
+            r'"\"search_keywords\"" ws ":" ws kw-list ws "}"'
+        ),
+        (
+            r'kw-list ::= "[" ws "]" | "[" ws string '
+            r'( "," ws string )? ( "," ws string )? ( "," ws string )? ( "," ws string )? ws "]"'
+        ),
+        (
+            r'string ::= "\"" ( [^"\\\x00-\x1f] | "\\" '
+            r'( ["\\/bfnrt] | "u" [0-9a-fA-F] [0-9a-fA-F] [0-9a-fA-F] [0-9a-fA-F] ) )* "\""'
+        ),
+        r'ws ::= [ \t\n\r]*',
+    ]
+)
 
 
 class _LLMNormalizedPayload(StrictSchema):
     normalized_question: str = Field(min_length=1, max_length=MAX_NORMALIZED_QUESTION_CHARS)
     web_search_query: str = Field(min_length=1, max_length=MAX_WEB_SEARCH_QUERY_CHARS)
+    search_keywords: list[str] = Field(default_factory=list)
 
 
 class NormalizedQueryResult(StrictSchema):
-    """Structured output of the 2-layer Smart Input Preprocessor."""
+    """Structured output of the 2-layer Smart Input Preprocessor (with Tier-1 bilingual keywords)."""
 
     raw_question: str
     normalized_question: str
     web_search_query: str
+    search_keywords: list[str] = Field(default_factory=list)
     query_rewritten: bool = False
     rewrite_llm_called: bool = False
     rewrite_reason: str | None = None
     normalize_ms: int = Field(default=0, ge=0)
+
+
+def _is_casual_zone3_prompt(text: str) -> bool:
+    return bool(_CASUAL_ZONE3_RE.match(text.strip()))
+
+
+def _sanitize_search_keywords(
+    raw_keywords: Sequence[str],
+    *,
+    is_casual: bool = False,
+    max_items: int = MAX_SEARCH_KEYWORDS,
+) -> list[str]:
+    """Deduplicate, clean, and strictly cap bilingual search_keywords (0..5 items, zero paths/PII)."""
+    if is_casual or not raw_keywords:
+        return []
+    cleaned: list[str] = []
+    seen: set[str] = set()
+    for item in raw_keywords:
+        if not isinstance(item, str):
+            continue
+        tok = _collapse_whitespace_and_punctuation(item).strip(" ,.;:!?\"'")
+        if not tok or len(tok) < 2:
+            continue
+        if len(tok) > MAX_SEARCH_KEYWORD_CHARS:
+            tok = tok[:MAX_SEARCH_KEYWORD_CHARS].rstrip()
+        # Reject file paths, URLs, or emails inside search keywords
+        if any(marker in tok for marker in (":\\", "/", "@", "http:", "https:")):
+            continue
+        key = tok.casefold()
+        if key in seen:
+            continue
+        seen.add(key)
+        cleaned.append(tok)
+        if len(cleaned) >= max_items:
+            break
+    return cleaned
 
 
 def _collapse_whitespace_and_punctuation(text: str) -> str:
@@ -738,7 +803,7 @@ def normalize_query(
                 f"{history_section}"
                 f"[RAW_QUERY]\n{cleaned}\n\n"
                 f"[DETECTED_SIGNAL]\n{rewrite_reason}\n\n"
-                'Return ONLY JSON: {"normalized_question": "...", "web_search_query": "..."}'
+                'Return ONLY JSON: {"normalized_question": "...", "web_search_query": "...", "search_keywords": [...]}'
             )
             llm_called = True
             raw_json = active_client.complete_json(
@@ -765,11 +830,17 @@ def normalize_query(
             if not final_web:
                 final_web = fallback_web_query
 
+            final_keywords = _sanitize_search_keywords(
+                validated_payload.search_keywords,
+                is_casual=_is_casual_zone3_prompt(cleaned),
+            )
+
             elapsed_ms = max(0, int(round((time.perf_counter() - t0) * 1000.0)))
             return NormalizedQueryResult(
                 raw_question=raw_question,
                 normalized_question=final_norm,
                 web_search_query=final_web,
+                search_keywords=final_keywords,
                 query_rewritten=_meaningfully_differs(raw_question, final_norm),
                 rewrite_llm_called=True,
                 rewrite_reason=rewrite_reason,

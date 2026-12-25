@@ -12,6 +12,7 @@ from __future__ import annotations
 import importlib
 import json
 import math
+import os
 import re
 import subprocess
 import sys
@@ -30,13 +31,19 @@ from scholardesk.rag_schemas import (
     GroundingRetrievedHit,
     RetrievalHit,
 )
-from scholardesk.retrieval import DEFAULT_EMBEDDING_DIM, _l2_normalize, tokenize_text
+from scholardesk.retrieval import (
+    DEFAULT_EMBEDDING_DIM,
+    _l2_normalize,
+    strip_vietnamese_diacritics,
+    tokenize_text,
+)
 from scholardesk.safety_gate import resolve_kernel_binary
 
 DEFAULT_GROUNDING_THRESHOLD_X1000 = 650
 # Calibrated live API/CLI default for Vietnamese/bilingual academic documents where valid
 # top-5 LexicalOverlapReranker hits typically score ~0.50-0.60 while weak/off-topic hits fall < 0.45.
 DEFAULT_LIVE_GROUNDING_THRESHOLD_X1000 = 450
+DEFAULT_EARLY_REFUSAL_THRESHOLD = 0.35
 DEFAULT_GROUNDING_TIMEOUT_SECONDS = 5.0
 DEFAULT_RERANK_TOP_K = 5
 
@@ -125,6 +132,9 @@ class LexicalOverlapReranker:
         q_tokens = tokenize_text(query)
         q_unique = set(q_tokens)
         q_bigrams = {(q_tokens[idx], q_tokens[idx + 1]) for idx in range(len(q_tokens) - 1)}
+        q_folded = tokenize_text(strip_vietnamese_diacritics(query))
+        q_folded_unique = set(q_folded)
+        q_folded_bigrams = {(q_folded[idx], q_folded[idx + 1]) for idx in range(len(q_folded) - 1)}
         max_rrf = max((hit.rrf_score for hit in hits), default=0.0)
 
         scored: list[tuple[float, str, RetrievalHit]] = []
@@ -132,21 +142,47 @@ class LexicalOverlapReranker:
             d_tokens = tokenize_text(hit.text)
             d_unique = set(d_tokens)
             d_bigrams = {(d_tokens[idx], d_tokens[idx + 1]) for idx in range(len(d_tokens) - 1)}
+            d_folded = tokenize_text(strip_vietnamese_diacritics(hit.text))
+            d_folded_unique = set(d_folded)
+            d_folded_bigrams = {(d_folded[idx], d_folded[idx + 1]) for idx in range(len(d_folded) - 1)}
 
             if q_unique:
-                unigram_overlap = len(q_unique & d_unique) / len(q_unique)
+                acc_uni = len(q_unique & d_unique) / len(q_unique)
+                fold_uni = (
+                    len(q_folded_unique & d_folded_unique) / len(q_folded_unique)
+                    if q_folded_unique
+                    else 0.0
+                )
+                unigram_overlap = max(acc_uni, fold_uni * 0.96)
             else:
                 unigram_overlap = 0.0
 
             if q_bigrams:
-                bigram_overlap = len(q_bigrams & d_bigrams) / len(q_bigrams)
+                acc_bi = len(q_bigrams & d_bigrams) / len(q_bigrams)
+                fold_bi = (
+                    len(q_folded_bigrams & d_folded_bigrams) / len(q_folded_bigrams)
+                    if q_folded_bigrams
+                    else 0.0
+                )
+                bigram_overlap = max(acc_bi, fold_bi * 0.96)
             else:
                 bigram_overlap = unigram_overlap
 
             if len(q_tokens) >= 2:
-                phrase_boost = 1.0 if _contains_contiguous_subsequence(d_tokens, q_tokens) else 0.0
+                phrase_boost = (
+                    1.0
+                    if (
+                        _contains_contiguous_subsequence(d_tokens, q_tokens)
+                        or _contains_contiguous_subsequence(d_folded, q_folded)
+                    )
+                    else 0.0
+                )
             elif len(q_tokens) == 1:
-                phrase_boost = 1.0 if q_tokens[0] in d_unique else 0.0
+                phrase_boost = (
+                    1.0
+                    if (q_tokens[0] in d_unique or (q_folded and q_folded[0] in d_folded_unique))
+                    else 0.0
+                )
             else:
                 phrase_boost = 0.0
 
@@ -271,8 +307,20 @@ class FlashRankReranker:
         return [item[2] for item in scored[:top_k]]
 
 
+def _load_optional_local_tokenizer(model_dir: Path) -> Any | None:
+    """Load local `tokenizer.json` via HuggingFace `tokenizers` if installed & present locally (zero network)."""
+    tok_file = model_dir / "tokenizer.json"
+    if not tok_file.is_file():
+        return None
+    try:
+        tok_mod = importlib.import_module("tokenizers")
+        return tok_mod.Tokenizer.from_file(str(tok_file))
+    except Exception:
+        return None
+
+
 class LocalOnnxEmbedder:
-    """Strict local-only ONNX Runtime CPU embedder (Qwen3-Embedding-0.6B AVX-VNNI target)."""
+    """Strict local-only ONNX Runtime CPU embedder (supports Qwen3-Embedding & multilingual-e5 prefixes)."""
 
     def __init__(
         self,
@@ -280,12 +328,19 @@ class LocalOnnxEmbedder:
         model_dir: Path | str,
         model_filename: str = "model.onnx",
         dim: int = DEFAULT_EMBEDDING_DIM,
+        use_e5_prefixes: bool | None = None,
     ) -> None:
         if dim < 1:
             raise ValueError(f"Embedding dimension must be >= 1; got {dim}.")
         self.dim = dim
         self.model_dir = _validate_local_model_dir(model_dir, required_filename=model_filename)
         self.model_path = self.model_dir / model_filename
+        self.use_e5_prefixes: bool = (
+            bool(use_e5_prefixes)
+            if use_e5_prefixes is not None
+            else ("e5" in self.model_dir.name.lower())
+        )
+        self._tokenizer = _load_optional_local_tokenizer(self.model_dir)
 
         ort = _import_optional_backend("onnxruntime", "scholardesk[onnx-rag]")
         self._session = ort.InferenceSession(
@@ -294,6 +349,12 @@ class LocalOnnxEmbedder:
         )
 
     def _encode_tokens(self, text: str, max_length: int = 256) -> tuple[list[int], list[int]]:
+        if self._tokenizer is not None:
+            enc = self._tokenizer.encode(text)
+            ids = list(enc.ids[:max_length])
+            mask = list(enc.attention_mask[:max_length])
+            if ids:
+                return ids, mask
         tokens = tokenize_text(text)[:max_length]
         if not tokens:
             return [0], [1]
@@ -325,11 +386,15 @@ class LocalOnnxEmbedder:
         max_len = max(len(ids) for ids, _ in encoded)
         batch_ids = [ids + [0] * (max_len - len(ids)) for ids, _ in encoded]
         batch_mask = [mask + [0] * (max_len - len(mask)) for _, mask in encoded]
+        batch_type_ids = [[0] * max_len for _ in encoded]
 
         inputs: dict[str, Any] = {}
         for inp in self._session.get_inputs():
-            if "mask" in inp.name:
+            name_low = inp.name.lower()
+            if "mask" in name_low:
                 inputs[inp.name] = batch_mask
+            elif "type" in name_low:
+                inputs[inp.name] = batch_type_ids
             else:
                 inputs[inp.name] = batch_ids
         outputs = self._session.run(None, inputs)
@@ -342,7 +407,13 @@ class LocalOnnxEmbedder:
     def embed_documents(self, texts: Sequence[str], *, batch_size: int = 64) -> list[list[float]]:
         if not texts:
             return []
-        text_list = list(texts)
+        if self.use_e5_prefixes:
+            text_list = [
+                t if t.startswith("passage: ") else f"passage: {t}"
+                for t in texts
+            ]
+        else:
+            text_list = list(texts)
         vectors: list[list[float]] = []
         step = max(1, batch_size)
         for start in range(0, len(text_list), step):
@@ -350,11 +421,13 @@ class LocalOnnxEmbedder:
         return vectors
 
     def embed_query(self, text: str) -> list[float]:
-        return self._embed_one(text)
+        formatted = text if (not self.use_e5_prefixes or text.startswith("query: ")) else f"query: {text}"
+        return self._embed_one(formatted)
 
 
-# Alias for callers referencing OnnxEmbedder.
+# Aliases for callers referencing OnnxEmbedder / MultilingualOnnxEmbedder.
 OnnxEmbedder = LocalOnnxEmbedder
+MultilingualOnnxEmbedder = LocalOnnxEmbedder
 
 
 class OnnxReranker:
@@ -368,6 +441,7 @@ class OnnxReranker:
     ) -> None:
         self.model_dir = _validate_local_model_dir(model_dir, required_filename=model_filename)
         self.model_path = self.model_dir / model_filename
+        self._tokenizer = _load_optional_local_tokenizer(self.model_dir)
 
         ort = _import_optional_backend("onnxruntime", "scholardesk[onnx-rag]")
         self._session = ort.InferenceSession(
@@ -376,16 +450,27 @@ class OnnxReranker:
         )
 
     def _score_pair(self, query: str, text: str) -> float:
-        q_tokens = tokenize_text(query)[:64]
-        d_tokens = tokenize_text(text)[:192]
-        pair_ids = [1 + (sum(ord(ch) for ch in tok) % 30000) for tok in (q_tokens + d_tokens)]
-        if not pair_ids:
-            pair_ids = [0]
-        attention_mask = [1] * len(pair_ids)
+        if self._tokenizer is not None:
+            enc = self._tokenizer.encode(query, text)
+            pair_ids = list(enc.ids[:384]) or [0]
+            attention_mask = list(enc.attention_mask[:384]) or [1]
+            type_ids = list(enc.type_ids[:384]) if getattr(enc, "type_ids", None) else [0] * len(pair_ids)
+        else:
+            q_tokens = tokenize_text(query)[:64]
+            d_tokens = tokenize_text(text)[:192]
+            pair_ids = [1 + (sum(ord(ch) for ch in tok) % 30000) for tok in (q_tokens + d_tokens)]
+            if not pair_ids:
+                pair_ids = [0]
+            attention_mask = [1] * len(pair_ids)
+            type_ids = [0] * len(pair_ids)
+
         inputs: dict[str, Any] = {}
         for inp in self._session.get_inputs():
-            if "mask" in inp.name:
+            name_low = inp.name.lower()
+            if "mask" in name_low:
                 inputs[inp.name] = [attention_mask]
+            elif "type" in name_low:
+                inputs[inp.name] = [type_ids]
             else:
                 inputs[inp.name] = [pair_ids]
         outputs = self._session.run(None, inputs)
@@ -419,6 +504,37 @@ class OnnxReranker:
 
         scored.sort(key=lambda item: (-item[0], item[1]))
         return [item[2] for item in scored[:top_k]]
+
+
+def build_best_available_reranker(models_dir: Path | str | None = None) -> Reranker:
+    """Return local ONNX Cross-Encoder reranker when weights exist on disk; degrade cleanly otherwise."""
+    candidates: list[Path] = []
+    env_dir = os.environ.get("SCHOLARDESK_RERANKER_DIR", "").strip()
+    if env_dir:
+        candidates.append(Path(env_dir).expanduser())
+    if models_dir is not None:
+        base = Path(models_dir).expanduser()
+        candidates.extend(
+            [
+                base / "reranker",
+                base / "cross-encoder",
+                base / "bge-reranker-v2-m3-onnx",
+                base / "ms-marco-MiniLM-L-6-v2-onnx",
+            ]
+        )
+
+    for candidate in candidates:
+        if not candidate.is_dir():
+            continue
+        onnx_file = candidate / "model.onnx"
+        if not onnx_file.is_file():
+            continue
+        try:
+            return OnnxReranker(model_dir=candidate, model_filename="model.onnx")
+        except (LocalModelNotFoundError, OfflineBackendUnavailableError, OSError, RuntimeError, ValueError):
+            continue
+
+    return LexicalOverlapReranker()
 
 
 def _has_inline_citations(answer_markdown: str, citations: Sequence[Citation]) -> bool:

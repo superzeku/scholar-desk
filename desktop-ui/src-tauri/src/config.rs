@@ -17,6 +17,8 @@ pub struct AppConfig {
     pub db_path: String,
     pub model_path: String,
     #[serde(default)]
+    pub draft_model_path: String,
+    #[serde(default)]
     pub inbox_path: String,
     #[serde(default = "default_allow_web_fetch")]
     pub allow_web_fetch: bool,
@@ -34,6 +36,7 @@ impl AppConfig {
             vault_path: vault_dir.to_string_lossy().to_string(),
             db_path: db_file.to_string_lossy().to_string(),
             model_path: String::new(),
+            draft_model_path: String::new(),
             inbox_path: String::new(),
             allow_web_fetch: true,
             config_version: CURRENT_CONFIG_VERSION,
@@ -55,6 +58,7 @@ impl AppConfig {
             self.db_path = self.db_path.trim().to_string();
         }
         self.model_path = self.model_path.trim().to_string();
+        self.draft_model_path = self.draft_model_path.trim().to_string();
         self.inbox_path = self.inbox_path.trim().to_string();
         // Upgrade legacy pre-v2 saved configs (where allow_web_fetch defaulted to false)
         // so Hybrid Web Search works immediately out of the box.

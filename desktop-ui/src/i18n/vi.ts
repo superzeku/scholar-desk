@@ -72,6 +72,8 @@ export const vi: Translations = {
     cacheBadge: "Cache tức thì",
     cacheBadgeTitle: "Trả về tức thì từ bộ nhớ đệm theo phiên bản Vault",
     runningBadge: "Đang chạy",
+    streamingLive: "Đang truyền trực tiếp câu trả lời…",
+    fastPathSourcesLabel: "Nguồn Vault tìm thấy (Hiển thị tức thì)",
     confidenceLabel: "Độ tin cậy",
     pendingFallbackTitle: "Đang xử lý câu hỏi…",
     pendingSub:

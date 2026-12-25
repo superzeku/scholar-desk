@@ -8,7 +8,10 @@ Binding contracts:
 
 from __future__ import annotations
 
+import json
+import math
 import sqlite3
+from collections.abc import Sequence
 from pathlib import Path
 
 SCHEMA_DDL = """
@@ -428,6 +431,189 @@ def put_qa_response_cache_entry(
             )
             """,
             (MAX_QA_CACHE_ROWS,),
+        )
+        conn.commit()
+        return True
+    except sqlite3.Error:
+        return False
+    finally:
+        conn.close()
+
+
+SEMANTIC_CACHE_SIMILARITY_THRESHOLD = 0.94
+MAX_SEMANTIC_CACHE_ROWS = 512
+
+SEMANTIC_CACHE_DDL = """
+CREATE TABLE IF NOT EXISTS semantic_cache (
+    query_hash          TEXT PRIMARY KEY,
+    normalized_query    TEXT NOT NULL,
+    query_embedding     TEXT NOT NULL,
+    vault_index_version TEXT NOT NULL,
+    zone                TEXT NOT NULL,
+    response_payload    TEXT NOT NULL,
+    sources_json        TEXT NOT NULL DEFAULT '[]',
+    created_at          TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+);
+CREATE INDEX IF NOT EXISTS idx_semantic_cache_version
+    ON semantic_cache (vault_index_version, zone);
+"""
+
+
+def ensure_semantic_cache_table(conn: sqlite3.Connection) -> None:
+    """Lazily create `semantic_cache` without altering `init_db` core 5 tables."""
+    conn.executescript(SEMANTIC_CACHE_DDL)
+
+
+def cosine_similarity(vec_a: Sequence[float], vec_b: Sequence[float]) -> float:
+    """Compute bounded cosine similarity in [-1.0, 1.0] between two float vectors."""
+    if not vec_a or len(vec_a) != len(vec_b):
+        return 0.0
+    dot = 0.0
+    norm_a = 0.0
+    norm_b = 0.0
+    for a, b in zip(vec_a, vec_b, strict=True):
+        fa = float(a)
+        fb = float(b)
+        dot += fa * fb
+        norm_a += fa * fa
+        norm_b += fb * fb
+    if norm_a <= 0.0 or norm_b <= 0.0:
+        return 0.0
+    sim = dot / math.sqrt(norm_a * norm_b)
+    if not math.isfinite(sim):
+        return 0.0
+    return max(-1.0, min(1.0, sim))
+
+
+def lookup_semantic_cache_entry(
+    db_path: Path | str,
+    *,
+    query_hash: str,
+    query_embedding: Sequence[float],
+    vault_index_version: str,
+    zone: str,
+    threshold: float = SEMANTIC_CACHE_SIMILARITY_THRESHOLD,
+) -> tuple[str, str, float] | None:
+    """Look up a version-matched Semantic Cache hit strictly via `connect_ro`.
+
+    Returns `(response_payload, sources_json, similarity)` on hit (`>= threshold`), else `None`.
+    """
+    resolved = Path(db_path).resolve()
+    if not resolved.is_file():
+        return None
+    try:
+        conn = connect_ro(resolved)
+        try:
+            exists = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'semantic_cache';"
+            ).fetchone()
+            if exists is None:
+                return None
+
+            # 1. Exact hash fast-path (O(1) PK lookup)
+            if query_hash:
+                exact = conn.execute(
+                    """
+                    SELECT response_payload, sources_json
+                    FROM semantic_cache
+                    WHERE query_hash = ? AND vault_index_version = ? AND zone = ?
+                    """,
+                    (query_hash, vault_index_version, zone),
+                ).fetchone()
+                if exact is not None:
+                    return str(exact["response_payload"]), str(exact["sources_json"] or "[]"), 1.0
+
+            # 2. Vector cosine similarity lookup across entries matching (vault_index_version, zone)
+            if not query_embedding:
+                return None
+            rows = conn.execute(
+                """
+                SELECT query_embedding, response_payload, sources_json
+                FROM semantic_cache
+                WHERE vault_index_version = ? AND zone = ?
+                ORDER BY created_at DESC
+                LIMIT ?
+                """,
+                (vault_index_version, zone, MAX_SEMANTIC_CACHE_ROWS),
+            ).fetchall()
+            best_sim = -1.0
+            best_row: sqlite3.Row | None = None
+            for row in rows:
+                try:
+                    cached_vec = json.loads(str(row["query_embedding"]))
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(cached_vec, list):
+                    continue
+                sim = cosine_similarity(query_embedding, cached_vec)
+                if sim >= threshold and sim > best_sim:
+                    best_sim = sim
+                    best_row = row
+            if best_row is not None:
+                return (
+                    str(best_row["response_payload"]),
+                    str(best_row["sources_json"] or "[]"),
+                    best_sim,
+                )
+            return None
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        return None
+
+
+def put_semantic_cache_entry(
+    db_path: Path | str,
+    *,
+    query_hash: str,
+    normalized_query: str,
+    query_embedding: Sequence[float],
+    vault_index_version: str,
+    zone: str,
+    response_payload: str,
+    sources_json: str = "[]",
+) -> bool:
+    """Persist a Semantic Cache entry into SQLite WAL and prune oldest entries beyond cap."""
+    resolved = Path(db_path).resolve()
+    if not query_hash or not response_payload or not resolved.is_file():
+        return False
+    conn = connect_rw(resolved)
+    try:
+        ensure_semantic_cache_table(conn)
+        emb_json = json.dumps([round(float(v), 6) for v in query_embedding], separators=(",", ":"))
+        conn.execute(
+            """
+            INSERT OR REPLACE INTO semantic_cache (
+                query_hash,
+                normalized_query,
+                query_embedding,
+                vault_index_version,
+                zone,
+                response_payload,
+                sources_json,
+                created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+            """,
+            (
+                query_hash,
+                normalized_query,
+                emb_json,
+                vault_index_version,
+                zone,
+                response_payload,
+                sources_json,
+            ),
+        )
+        conn.execute(
+            """
+            DELETE FROM semantic_cache
+            WHERE query_hash NOT IN (
+                SELECT query_hash FROM semantic_cache
+                ORDER BY created_at DESC
+                LIMIT ?
+            )
+            """,
+            (MAX_SEMANTIC_CACHE_ROWS,),
         )
         conn.commit()
         return True

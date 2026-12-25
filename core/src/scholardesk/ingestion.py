@@ -46,8 +46,9 @@ from scholardesk.vault import (
 logger = logging.getLogger(__name__)
 
 SUPPORTED_EXTENSIONS: frozenset[str] = frozenset({".pdf", ".md", ".txt", ".docx", ".pptx", ".doc"})
-DEFAULT_CHUNK_SIZE = 800
-DEFAULT_CHUNK_OVERLAP = 120
+# Tier 2 target: ~400-600 tokens (~1600-2400 chars) with ~12% overlap only on oversized section splits.
+DEFAULT_CHUNK_SIZE = 2000
+DEFAULT_CHUNK_OVERLAP = 240
 DEFAULT_FALLBACK_SUBJECT = "general"
 DEFAULT_FILE_BATCH_SIZE = 64
 DEFAULT_PARSE_WORKERS: int = min(8, max(2, os.cpu_count() or 2))
@@ -769,6 +770,206 @@ def extract_single_page(path: Path, page_number: int) -> tuple[str, int, str]:
     return _normalize_newlines(raw_text).strip(), 1, path.name
 
 
+_MD_HEADING_RE = re.compile(r"^(#{1,3})\s+(.+?)\s*#*\s*$")
+_FENCE_START_RE = re.compile(r"^\s*(```|~~~)")
+_TABLE_SEP_RE = re.compile(r"^\s*\|?(?:\s*:?-{2,}:?\s*\|)+\s*:?-{2,}:?\s*\|?\s*$")
+
+
+@dataclass(frozen=True)
+class _StructuralBlock:
+    """Atomic unit extracted from a page/slide (paragraph, table, fenced code block, or heading)."""
+
+    kind: str  # "heading" | "table" | "code" | "paragraph"
+    text: str
+    section: str
+    page_number: int
+    char_offset: int
+
+
+def _format_breadcrumb(
+    *,
+    filename: str,
+    page_start: int,
+    page_end: int,
+    section: str,
+    is_slide: bool,
+) -> str:
+    """Build Tier-2 compact contextual breadcrumb header prepended to every chunk."""
+    unit = "Slide" if is_slide else "Page"
+    loc = f"{unit} {page_start}" if page_start == page_end else f"{unit} {page_start}-{page_end}"
+    clean_section = " ".join(section.replace("|", "/").replace("]", "").strip().split())[:80] or "General"
+    return f"[File: {filename} | Page/Slide: {loc} | Section: {clean_section}]"
+
+
+def _infer_slide_or_page_heading(page_text: str, *, fallback: str = "General") -> str:
+    """Extract a concise heading from the first short non-empty line of a slide or page."""
+    for raw_line in page_text.splitlines():
+        stripped = raw_line.strip()
+        if not stripped:
+            continue
+        m = _MD_HEADING_RE.match(stripped)
+        if m:
+            return m.group(2).strip()[:80] or fallback
+        if len(stripped) <= 80 and not stripped.startswith("|") and not stripped.startswith("```"):
+            return stripped
+        break
+    return fallback
+
+
+def _parse_page_structural_blocks(
+    page_text: str,
+    *,
+    page_number: int,
+    base_offset: int,
+    initial_section: str,
+) -> tuple[list[_StructuralBlock], str, bool]:
+    """Parse a page/slide into structural blocks without ever splitting Markdown tables or fenced code."""
+    lines = page_text.splitlines(keepends=True)
+    blocks: list[_StructuralBlock] = []
+    current_section = initial_section
+    has_structured_syntax = False
+    line_offsets: list[int] = []
+    pos = base_offset
+    for ln in lines:
+        line_offsets.append(pos)
+        pos += len(ln)
+
+    idx = 0
+    total = len(lines)
+    while idx < total:
+        raw_line = lines[idx]
+        stripped = raw_line.strip()
+        if not stripped:
+            idx += 1
+            continue
+
+        # 1. Markdown heading (#, ##, ###) starts a new section boundary
+        heading_match = _MD_HEADING_RE.match(stripped)
+        if heading_match:
+            has_structured_syntax = True
+            current_section = heading_match.group(2).strip()[:80] or current_section
+            blocks.append(
+                _StructuralBlock(
+                    kind="heading",
+                    text=stripped,
+                    section=current_section,
+                    page_number=page_number,
+                    char_offset=line_offsets[idx],
+                )
+            )
+            idx += 1
+            continue
+
+        # 2. Fenced code block (``` ... ``` or ~~~ ... ~~~) — strictly atomic, NEVER split mid-block
+        fence_match = _FENCE_START_RE.match(raw_line)
+        if fence_match:
+            has_structured_syntax = True
+            fence_token = fence_match.group(1)
+            start_off = line_offsets[idx]
+            code_lines = [raw_line.rstrip("\r\n")]
+            idx += 1
+            while idx < total:
+                cur_line = lines[idx]
+                code_lines.append(cur_line.rstrip("\r\n"))
+                if cur_line.strip().startswith(fence_token):
+                    idx += 1
+                    break
+                idx += 1
+            blocks.append(
+                _StructuralBlock(
+                    kind="code",
+                    text="\n".join(code_lines).strip(),
+                    section=current_section,
+                    page_number=page_number,
+                    char_offset=start_off,
+                )
+            )
+            continue
+
+        # 3. Markdown pipe table (header + separator + rows) — strictly atomic, NEVER split mid-table
+        if (
+            "|" in stripped
+            and idx + 1 < total
+            and _TABLE_SEP_RE.match(lines[idx + 1].strip())
+        ):
+            has_structured_syntax = True
+            start_off = line_offsets[idx]
+            table_lines = [raw_line.rstrip("\r\n"), lines[idx + 1].rstrip("\r\n")]
+            idx += 2
+            while idx < total:
+                row_stripped = lines[idx].strip()
+                if not row_stripped or "|" not in row_stripped:
+                    break
+                table_lines.append(lines[idx].rstrip("\r\n"))
+                idx += 1
+            blocks.append(
+                _StructuralBlock(
+                    kind="table",
+                    text="\n".join(table_lines).strip(),
+                    section=current_section,
+                    page_number=page_number,
+                    char_offset=start_off,
+                )
+            )
+            continue
+
+        # 4. Regular paragraph (collect consecutive plain lines up to blank line or next structural block)
+        start_off = line_offsets[idx]
+        para_lines = [raw_line.rstrip("\r\n")]
+        idx += 1
+        while idx < total:
+            nxt = lines[idx]
+            nxt_stripped = nxt.strip()
+            if not nxt_stripped:
+                break
+            if _MD_HEADING_RE.match(nxt_stripped) or _FENCE_START_RE.match(nxt):
+                break
+            if "|" in nxt_stripped and idx + 1 < total and _TABLE_SEP_RE.match(lines[idx + 1].strip()):
+                break
+            para_lines.append(nxt.rstrip("\r\n"))
+            idx += 1
+        para_text = "\n".join(para_lines).strip()
+        if para_text:
+            blocks.append(
+                _StructuralBlock(
+                    kind="paragraph",
+                    text=para_text,
+                    section=current_section,
+                    page_number=page_number,
+                    char_offset=start_off,
+                )
+            )
+
+    return blocks, current_section, has_structured_syntax
+
+
+def _split_oversized_text_with_overlap(
+    text: str,
+    *,
+    base_offset: int,
+    chunk_size: int,
+    chunk_overlap: int,
+) -> list[tuple[str, int]]:
+    """Split an oversized plain-text block into overlapping slices (10-15% overlap by default)."""
+    if len(text) <= chunk_size:
+        return [(text, base_offset)]
+    step = max(1, chunk_size - chunk_overlap)
+    pieces: list[tuple[str, int]] = []
+    start = 0
+    total_len = len(text)
+    while start < total_len:
+        end = min(start + chunk_size, total_len)
+        window = text[start:end]
+        stripped = window.strip()
+        if stripped:
+            leading_ws = len(window) - len(window.lstrip())
+            pieces.append((stripped, base_offset + start + leading_ws))
+        if end >= total_len:
+            break
+        start += step
+    return pieces
+
+
 def chunk_pages(
     pages: Sequence[tuple[int, str]],
     *,
@@ -778,45 +979,266 @@ def chunk_pages(
     doc_type: DocType = "other",
     chunk_size: int = DEFAULT_CHUNK_SIZE,
     chunk_overlap: int = DEFAULT_CHUNK_OVERLAP,
+    include_breadcrumbs: bool = True,
 ) -> list[DocumentChunk]:
-    """Deterministically chunk page-indexed text while tracking exact page spans and char offsets."""
+    """Structure-aware chunker preserving tables/code blocks, section/slide boundaries, and breadcrumbs."""
     if chunk_size < 1:
         raise ValueError(f"chunk_size must be >= 1; got {chunk_size}.")
     if chunk_overlap < 0 or chunk_overlap >= chunk_size:
         raise ValueError(f"chunk_overlap must satisfy 0 <= overlap < chunk_size; got {chunk_overlap}.")
 
-    # Concatenate non-empty pages into a unified buffer while recording exact page spans.
-    buffer_parts: list[str] = []
-    span_starts: list[int] = []
-    span_pages: list[int] = []
-    cursor = 0
+    norm_rel = rel_path.replace("\\", "/")
+    path_obj = PurePosixPath(norm_rel)
+    filename = path_obj.name
+    suffix = path_obj.suffix.lower()
+    is_slide_doc = suffix == ".pptx"
 
+    non_empty_pages: list[tuple[int, str, int]] = []
+    cursor = 0
     for page_num, page_text in pages:
         if page_num < 1:
             raise ValueError(f"Page numbers must be >= 1; got {page_num}.")
         if not page_text or not page_text.strip():
             continue
-        if buffer_parts:
-            buffer_parts.append("\n\n")
+        if non_empty_pages:
             cursor += 2
-        span_starts.append(cursor)
-        span_pages.append(page_num)
-        buffer_parts.append(page_text)
+        non_empty_pages.append((page_num, page_text, cursor))
         cursor += len(page_text)
+
+    if not non_empty_pages:
+        return []
+
+    # Parse every page/slide to detect Markdown headings, pipe tables, and fenced code blocks.
+    all_blocks: list[_StructuralBlock] = []
+    any_structured = False
+    running_section = "General"
+    for page_num, page_text, page_offset in non_empty_pages:
+        page_initial_section = (
+            _infer_slide_or_page_heading(page_text, fallback=f"Slide {page_num}")
+            if is_slide_doc
+            else running_section
+        )
+        blocks, running_section, has_struct = _parse_page_structural_blocks(
+            page_text,
+            page_number=page_num,
+            base_offset=page_offset,
+            initial_section=page_initial_section,
+        )
+        any_structured = any_structured or has_struct
+        all_blocks.extend(blocks)
+
+    chunks: list[DocumentChunk] = []
+
+    def _emit_chunk(
+        *,
+        body: str,
+        page_start: int,
+        page_end: int,
+        char_offset: int,
+        section: str,
+    ) -> None:
+        clean_body = body.strip()
+        if not clean_body:
+            return
+        if include_breadcrumbs:
+            header = _format_breadcrumb(
+                filename=filename,
+                page_start=page_start,
+                page_end=page_end,
+                section=section,
+                is_slide=is_slide_doc,
+            )
+            final_text = f"{header}\n{clean_body}"
+        else:
+            final_text = clean_body
+        chunk_index = len(chunks)
+        chunk_id = f"{file_sha256[:16]}_p{page_start}_c{chunk_index}"
+        chunks.append(
+            DocumentChunk(
+                chunk_id=chunk_id,
+                file_sha256=file_sha256,
+                rel_path=rel_path,
+                filename=filename,
+                subject=subject,
+                doc_type=doc_type,
+                page_number=page_start,
+                page_start=page_start,
+                page_end=max(page_start, page_end),
+                chunk_index=chunk_index,
+                char_offset=max(0, char_offset),
+                text=final_text,
+            )
+        )
+
+    # Path A: Structured Markdown (headings / tables / fenced code) or PPTX Slide deck
+    if is_slide_doc or any_structured:
+        # Group blocks into sections (for PPTX: per slide; for Markdown: per heading section).
+        section_groups: list[list[_StructuralBlock]] = []
+        for blk in all_blocks:
+            starts_new = (
+                not section_groups
+                or blk.kind == "heading"
+                or (is_slide_doc and blk.page_number != section_groups[-1][0].page_number)
+            )
+            if starts_new:
+                section_groups.append([blk])
+            else:
+                section_groups[-1].append(blk)
+
+        for group in section_groups:
+            sec_name = group[0].section
+            cur_texts: list[str] = []
+            cur_len = 0
+            cur_page_start = group[0].page_number
+            cur_page_end = group[0].page_number
+            cur_offset = group[0].char_offset
+
+            def _flush_current(
+                *,
+                _p_start: int = 0,
+                _p_end: int = 0,
+                _offset: int = 0,
+                _section: str = "",
+            ) -> None:
+                nonlocal cur_texts, cur_len
+                if not cur_texts:
+                    return
+                _emit_chunk(
+                    body="\n\n".join(cur_texts),
+                    page_start=_p_start,
+                    page_end=_p_end,
+                    char_offset=_offset,
+                    section=_section,
+                )
+                cur_texts = []
+                cur_len = 0
+
+            for blk in group:
+                blk_len = len(blk.text)
+
+                # Atomic Markdown tables and fenced code blocks MUST NEVER be split mid-block.
+                if blk.kind in ("table", "code"):
+                    if cur_texts and cur_len + 2 + blk_len <= chunk_size:
+                        cur_texts.append(blk.text)
+                        cur_len += 2 + blk_len
+                        cur_page_end = max(cur_page_end, blk.page_number)
+                    elif cur_texts and len(cur_texts) == 1 and cur_texts[0].startswith("#"):
+                        # Keep heading attached to its immediately following table/code block
+                        cur_texts.append(blk.text)
+                        cur_len += 2 + blk_len
+                        cur_page_end = max(cur_page_end, blk.page_number)
+                        _flush_current(
+                            _p_start=cur_page_start,
+                            _p_end=cur_page_end,
+                            _offset=cur_offset,
+                            _section=sec_name,
+                        )
+                    else:
+                        _flush_current(
+                            _p_start=cur_page_start,
+                            _p_end=cur_page_end,
+                            _offset=cur_offset,
+                            _section=sec_name,
+                        )
+                        _emit_chunk(
+                            body=blk.text,
+                            page_start=blk.page_number,
+                            page_end=blk.page_number,
+                            char_offset=blk.char_offset,
+                            section=sec_name,
+                        )
+                    continue
+
+                # Oversized paragraph exceeding chunk_size -> split with overlap ONLY within this section
+                if blk_len > chunk_size:
+                    _flush_current(
+                        _p_start=cur_page_start,
+                        _p_end=cur_page_end,
+                        _offset=cur_offset,
+                        _section=sec_name,
+                    )
+                    for piece_text, piece_offset in _split_oversized_text_with_overlap(
+                        blk.text,
+                        base_offset=blk.char_offset,
+                        chunk_size=chunk_size,
+                        chunk_overlap=chunk_overlap,
+                    ):
+                        _emit_chunk(
+                            body=piece_text,
+                            page_start=blk.page_number,
+                            page_end=blk.page_number,
+                            char_offset=piece_offset,
+                            section=sec_name,
+                        )
+                    continue
+
+                if not cur_texts:
+                    cur_texts = [blk.text]
+                    cur_len = blk_len
+                    cur_page_start = blk.page_number
+                    cur_page_end = blk.page_number
+                    cur_offset = blk.char_offset
+                elif cur_len + 2 + blk_len <= chunk_size:
+                    cur_texts.append(blk.text)
+                    cur_len += 2 + blk_len
+                    cur_page_end = max(cur_page_end, blk.page_number)
+                else:
+                    # Section exceeded chunk_size: flush and carry ~10-15% overlap tail into next chunk
+                    prev_joined = "\n\n".join(cur_texts)
+                    _flush_current(
+                        _p_start=cur_page_start,
+                        _p_end=cur_page_end,
+                        _offset=cur_offset,
+                        _section=sec_name,
+                    )
+                    overlap_prefix = (
+                        prev_joined[-chunk_overlap:].lstrip()
+                        if chunk_overlap > 0 and len(prev_joined) > chunk_overlap
+                        else ""
+                    )
+                    if overlap_prefix and len(overlap_prefix) + 2 + blk_len <= chunk_size:
+                        cur_texts = [overlap_prefix, blk.text]
+                        cur_len = len(overlap_prefix) + 2 + blk_len
+                    else:
+                        cur_texts = [blk.text]
+                        cur_len = blk_len
+                    cur_page_start = blk.page_number
+                    cur_page_end = blk.page_number
+                    cur_offset = blk.char_offset
+
+            _flush_current(
+                _p_start=cur_page_start,
+                _p_end=cur_page_end,
+                _offset=cur_offset,
+                _section=sec_name,
+            )
+
+        return chunks
+
+    # Path B: Plain-text multi-page PDF / DOCX / TXT without explicit Markdown structures.
+    # Preserves accurate page_start..page_end tracking and prepends contextual breadcrumb headers.
+    buffer_parts: list[str] = []
+    span_starts: list[int] = []
+    span_pages: list[int] = []
+    span_sections: list[str] = []
+    for idx_p, (page_num, page_text, page_off) in enumerate(non_empty_pages):
+        if idx_p > 0:
+            buffer_parts.append("\n\n")
+        span_starts.append(page_off)
+        span_pages.append(page_num)
+        span_sections.append(_infer_slide_or_page_heading(page_text, fallback=f"Page {page_num}"))
+        buffer_parts.append(page_text)
 
     full_text = "".join(buffer_parts)
     if not full_text.strip():
         return []
 
-    def _page_for_offset(offset: int) -> int:
-        idx = bisect.bisect_right(span_starts, offset) - 1
-        idx = max(0, min(idx, len(span_pages) - 1))
-        return span_pages[idx]
+    def _span_idx_for_offset(offset: int) -> int:
+        i_span = bisect.bisect_right(span_starts, offset) - 1
+        return max(0, min(i_span, len(span_pages) - 1))
 
-    filename = PurePosixPath(rel_path.replace("\\", "/")).name
     step = chunk_size - chunk_overlap
     total_len = len(full_text)
-    chunks: list[DocumentChunk] = []
     start = 0
 
     while start < total_len:
@@ -829,26 +1251,16 @@ def chunk_pages(
             actual_start = start + leading_ws
             actual_end = end - trailing_ws
 
-            page_start = _page_for_offset(actual_start)
-            page_end = max(page_start, _page_for_offset(max(actual_start, actual_end - 1)))
-            chunk_index = len(chunks)
-            chunk_id = f"{file_sha256[:16]}_p{page_start}_c{chunk_index}"
-
-            chunks.append(
-                DocumentChunk(
-                    chunk_id=chunk_id,
-                    file_sha256=file_sha256,
-                    rel_path=rel_path,
-                    filename=filename,
-                    subject=subject,
-                    doc_type=doc_type,
-                    page_number=page_start,
-                    page_start=page_start,
-                    page_end=page_end,
-                    chunk_index=chunk_index,
-                    char_offset=actual_start,
-                    text=stripped,
-                )
+            s_idx = _span_idx_for_offset(actual_start)
+            e_idx = _span_idx_for_offset(max(actual_start, actual_end - 1))
+            page_start = span_pages[s_idx]
+            page_end = max(page_start, span_pages[e_idx])
+            _emit_chunk(
+                body=stripped,
+                page_start=page_start,
+                page_end=page_end,
+                char_offset=actual_start,
+                section=span_sections[s_idx],
             )
         if end >= total_len:
             break

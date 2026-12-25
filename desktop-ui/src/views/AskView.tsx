@@ -453,7 +453,8 @@ export function AskView() {
               const isGrounded = answer?.status === "GROUNDED";
               const isHybridRefusedWithZone3 =
                 !turn.pending && isHybridTurn && answer?.status === "REFUSED" && hasZone3Answer;
-              const isCachedHit = Boolean(turn.response?.cache_hit);
+              const isCachedHit = Boolean(turn.response?.cached || turn.response?.cache_hit);
+              const fastSources = turn.fastPathSources ?? [];
 
               const displaySubject =
                 turn.subjectLabel === "Tất cả tài liệu" ||
@@ -461,9 +462,12 @@ export function AskView() {
                   ? t.ask.allDocuments
                   : turn.subjectLabel;
               const rawQuestionTitle = turn.response?.raw_question?.trim() || turn.question;
-              const normalizedQuestion = turn.response?.normalized_question?.trim() || "";
+              const normalizedQuestion =
+                turn.response?.normalized_question?.trim() ||
+                turn.fastPathNormalizedQuestion?.trim() ||
+                "";
               const showInterpretedCaption =
-                Boolean(turn.response?.query_rewritten) &&
+                Boolean(turn.response?.query_rewritten || turn.fastPathQueryRewritten) &&
                 normalizedQuestion.length > 0 &&
                 normalizedQuestion.toLowerCase() !== rawQuestionTitle.trim().toLowerCase();
 
@@ -623,26 +627,75 @@ export function AskView() {
                     </div>
                   </div>
 
-                  {/* Pending State */}
+                  {/* Pending / Live SSE Streaming State with Fast-Path Vault Citations */}
                   {turn.pending && (
-                    <div className="ask-pending-banner" role="status">
-                      <div className="row-between">
-                        <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
-                          <span className="ask-spinner" aria-hidden="true" />
-                          <div>
-                            <div style={{ fontWeight: 600, color: "var(--accent-ink)" }}>
-                              {turn.jobStage
-                                ? stageLabelMap[turn.jobStage]
-                                : t.ask.pendingFallbackTitle}
+                    <div className="answer-primary-block">
+                      <div className="ask-pending-banner" role="status">
+                        <div className="row-between">
+                          <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+                            <span className="ask-spinner" aria-hidden="true" />
+                            <div>
+                              <div style={{ fontWeight: 600, color: "var(--accent-ink)" }}>
+                                {turn.streamingText
+                                  ? t.ask.streamingLive
+                                  : turn.jobStage
+                                    ? stageLabelMap[turn.jobStage]
+                                    : t.ask.pendingFallbackTitle}
+                              </div>
+                              <div className="card-muted">{t.ask.pendingSub}</div>
                             </div>
-                            <div className="card-muted">{t.ask.pendingSub}</div>
+                          </div>
+                          <button type="button" className="btn btn-sm btn-danger" onClick={stopRequest}>
+                            <StopCircleIcon size={14} />
+                            {t.ask.stop}
+                          </button>
+                        </div>
+                      </div>
+
+                      {turn.streamingText && turn.streamingText.length > 0 && (
+                        <div className="streaming-markdown-live">
+                          <SafeMarkdown
+                            markdown={turn.streamingText}
+                            citations={fastSources}
+                            onSelectCitation={(cit) => handleInspectCitation(cit, turn.question)}
+                          />
+                          <span className="streaming-cursor" aria-hidden="true" />
+                        </div>
+                      )}
+
+                      {fastSources.length > 0 && (
+                        <div className="citations-section fast-path-citations">
+                          <div className="row-between">
+                            <span className="card-muted" style={{ fontWeight: 600 }}>
+                              {t.ask.fastPathSourcesLabel} ({fastSources.length})
+                            </span>
+                            <span className="card-muted" style={{ fontSize: 12 }}>
+                              {t.ask.clickToInspect}
+                            </span>
+                          </div>
+                          <div className="citations-grid">
+                            {fastSources.map((cit) => (
+                              <button
+                                key={cit.chunk_id}
+                                type="button"
+                                className={`citation-card citation-card-btn ${
+                                  highlightedChunkId === cit.chunk_id ? "highlighted" : ""
+                                }`}
+                                onClick={() => handleInspectCitation(cit, turn.question)}
+                              >
+                                <div className="citation-path mono">{cit.rel_path}</div>
+                                <div className="citation-meta">
+                                  <span>
+                                    {formatPageRange(cit.page_start, cit.page_end, t.citation.pageOf)}
+                                  </span>
+                                  <span className="mono">{cit.chunk_id}</span>
+                                </div>
+                                <blockquote className="citation-quote">{cit.quote_span}</blockquote>
+                              </button>
+                            ))}
                           </div>
                         </div>
-                        <button type="button" className="btn btn-sm btn-danger" onClick={stopRequest}>
-                          <StopCircleIcon size={14} />
-                          {t.ask.stop}
-                        </button>
-                      </div>
+                      )}
                     </div>
                   )}
 

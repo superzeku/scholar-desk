@@ -321,12 +321,35 @@ export interface AskResponse {
   zone3_source?: Zone3Source;
   zone3_fallback_reason?: string | null;
   cache_hit?: boolean;
+  cached?: boolean;
   elapsed_ms?: number;
   raw_question?: string | null;
   normalized_question?: string | null;
   query_rewritten?: boolean;
   normalize_ms?: number;
   stage_timings?: Record<string, number> | null;
+}
+
+export interface AskStreamSourcesEvent {
+  sources: Citation[];
+  retrieved_count: number;
+  raw_question: string;
+  normalized_question: string;
+  query_rewritten: boolean;
+  search_keywords?: string[];
+  retrieval_ms?: number;
+  cached?: boolean;
+}
+
+export interface AskStreamTokenEvent {
+  delta: string;
+  zone?: "vault" | "web" | "local" | "refused" | "cached";
+}
+
+export interface AskStreamErrorEvent {
+  ok: false;
+  code: string;
+  error: string;
 }
 
 /* ---------- Dual-Mode Local & One-Way Web Supplements ---------- */

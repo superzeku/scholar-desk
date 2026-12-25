@@ -16,6 +16,9 @@ import type {
   AskJobStatusResponse,
   AskRequest,
   AskResponse,
+  AskStreamErrorEvent,
+  AskStreamSourcesEvent,
+  AskStreamTokenEvent,
   ChatSessionCreateResponse,
   ChatSessionDeleteResponse,
   ChatSessionDetailResponse,
@@ -853,4 +856,224 @@ export function deleteChatSession(
     timeoutMs: FAST_READ_TIMEOUT_MS,
     signal,
   });
+}
+
+export interface AskStreamCallbacks {
+  onSources?: (payload: AskStreamSourcesEvent) => void;
+  onToken?: (payload: AskStreamTokenEvent) => void;
+  onDone?: (payload: AskResponse) => void;
+  onError?: (payload: AskStreamErrorEvent) => void;
+}
+
+/**
+ * End-to-end SSE streaming client for `POST /ask/stream`.
+ *
+ * Uses an idle-token watchdog (default 25s client-side guard matching server's 20s idle timeout)
+ * rather than a rigid total wall-clock timeout so rich 2048-token tables never abort mid-generation.
+ */
+export async function postAskStream(
+  payload: AskRequest,
+  callbacks: AskStreamCallbacks,
+  apiBase?: string,
+  signal?: AbortSignal,
+  idleTimeoutMs = 25_000
+): Promise<AskResponse> {
+  const base = assertLoopbackApiBase(apiBase ?? DEFAULT_API_BASE);
+  const url = `${base}/ask/stream`;
+
+  const controller = new AbortController();
+  let idleTimedOut = false;
+  let idleTimer: number | null = null;
+
+  const resetIdleTimer = () => {
+    if (idleTimer !== null) {
+      window.clearTimeout(idleTimer);
+    }
+    idleTimer = window.setTimeout(() => {
+      idleTimedOut = true;
+      controller.abort();
+    }, idleTimeoutMs);
+  };
+
+  const clearIdleTimer = () => {
+    if (idleTimer !== null) {
+      window.clearTimeout(idleTimer);
+      idleTimer = null;
+    }
+  };
+
+  const onExternalAbort = () => controller.abort();
+  if (signal) {
+    if (signal.aborted) {
+      throw new ApiClientError({
+        code: "USER_ABORTED",
+        message: "Stream cancelled by user.",
+        userMessageVi: "Bạn đã dừng yêu cầu đang chạy.",
+        isAborted: true,
+      });
+    }
+    signal.addEventListener("abort", onExternalAbort, { once: true });
+  }
+
+  resetIdleTimer();
+
+  try {
+    const response = await fetch(url, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Accept: "text/event-stream",
+      },
+      body: JSON.stringify(payload),
+      signal: controller.signal,
+    });
+
+    if (!response.ok) {
+      const text = await response.text();
+      let code = `HTTP_${response.status}`;
+      let detail = response.statusText;
+      try {
+        const parsed = JSON.parse(text) as Partial<ApiErrorPayload>;
+        if (typeof parsed.code === "string") {
+          code = parsed.code;
+        }
+        if (typeof parsed.error === "string") {
+          detail = parsed.error;
+        }
+      } catch {
+        // ignore non-JSON error body
+      }
+      throw new ApiClientError({
+        code,
+        status: response.status,
+        message: `${code}: ${detail}`,
+        userMessageVi: mapServerErrorToVietnamese(code, detail, response.status),
+      });
+    }
+
+    if (!response.body) {
+      throw new ApiClientError({
+        code: "STREAM_UNAVAILABLE",
+        message: "ReadableStream not available on SSE response.",
+        userMessageVi: "Trình duyệt không hỗ trợ đọc luồng SSE.",
+      });
+    }
+
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder("utf-8");
+    let buffer = "";
+    let finalResponse: AskResponse | null = null;
+    let streamError: AskStreamErrorEvent | null = null;
+
+    const dispatchBlock = (rawBlock: string) => {
+      const lines = rawBlock.split(/\r?\n/);
+      let eventName = "message";
+      const dataLines: string[] = [];
+      for (const line of lines) {
+        if (line.startsWith("event:")) {
+          eventName = line.slice(6).trim();
+        } else if (line.startsWith("data:")) {
+          dataLines.push(line.slice(5).trim());
+        }
+      }
+      if (dataLines.length === 0) {
+        return;
+      }
+      const rawJson = dataLines.join("\n");
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(rawJson);
+      } catch {
+        return;
+      }
+      if (eventName === "sources") {
+        callbacks.onSources?.(parsed as AskStreamSourcesEvent);
+      } else if (eventName === "token") {
+        callbacks.onToken?.(parsed as AskStreamTokenEvent);
+      } else if (eventName === "done") {
+        finalResponse = parsed as AskResponse;
+        callbacks.onDone?.(finalResponse);
+      } else if (eventName === "error") {
+        streamError = parsed as AskStreamErrorEvent;
+        callbacks.onError?.(streamError);
+      }
+    };
+
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) {
+        break;
+      }
+      resetIdleTimer();
+      buffer += decoder.decode(value, { stream: true });
+      const parts = buffer.split(/\r?\n\r?\n/);
+      buffer = parts.pop() ?? "";
+      for (const block of parts) {
+        if (block.trim()) {
+          dispatchBlock(block);
+        }
+      }
+    }
+
+    const tail = buffer + decoder.decode();
+    if (tail.trim()) {
+      dispatchBlock(tail);
+    }
+
+    if (streamError !== null) {
+      const errObj = streamError as AskStreamErrorEvent;
+      throw new ApiClientError({
+        code: errObj.code || "LLM_STREAM_ERROR",
+        message: errObj.error || "SSE stream error.",
+        userMessageVi: mapServerErrorToVietnamese(
+          errObj.code || "LLM_STREAM_ERROR",
+          errObj.error || "Luồng AI cục bộ gặp lỗi.",
+          500
+        ),
+      });
+    }
+
+    if (finalResponse === null) {
+      throw new ApiClientError({
+        code: "STREAM_INCOMPLETE",
+        message: "SSE stream closed before emitting a done event.",
+        userMessageVi: "Luồng phản hồi bị ngắt trước khi hoàn tất.",
+      });
+    }
+
+    return finalResponse;
+  } catch (err: unknown) {
+    if (err instanceof ApiClientError) {
+      throw err;
+    }
+    if (err instanceof DOMException && err.name === "AbortError") {
+      if (idleTimedOut) {
+        throw new ApiClientError({
+          code: "STREAM_IDLE_TIMEOUT",
+          message: `SSE stream idle timeout (${idleTimeoutMs}ms without new tokens)`,
+          userMessageVi:
+            "Luồng AI cục bộ dừng phản hồi quá lâu (quá 20 giây không có token mới). Hãy thử lại.",
+          isTimeout: true,
+        });
+      }
+      throw new ApiClientError({
+        code: "USER_ABORTED",
+        message: "Stream cancelled by user.",
+        userMessageVi: "Bạn đã dừng yêu cầu đang chạy.",
+        isAborted: true,
+      });
+    }
+    throw new ApiClientError({
+      code: "BACKEND_UNREACHABLE",
+      message: err instanceof Error ? err.message : "Network error",
+      userMessageVi:
+        "Không thể kết nối tới máy chủ cục bộ `sdesk serve` (127.0.0.1:8765).",
+      isOffline: true,
+    });
+  } finally {
+    clearIdleTimer();
+    if (signal) {
+      signal.removeEventListener("abort", onExternalAbort);
+    }
+  }
 }

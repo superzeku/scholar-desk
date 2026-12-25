@@ -16,7 +16,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from typing import Any, Protocol
 
 from pydantic import Field, field_validator
@@ -27,6 +27,8 @@ DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8080
 DEFAULT_IDLE_TIMEOUT_SECONDS = 300.0
 DEFAULT_REQUEST_TIMEOUT_SECONDS = 30.0
+DEFAULT_STREAM_IDLE_TIMEOUT_SECONDS = 20.0
+DEFAULT_STREAM_MAX_TOTAL_SECONDS = 300.0
 DEFAULT_TERMINATE_WAIT_SECONDS = 5.0
 
 
@@ -409,3 +411,112 @@ class LlamaServerClient:
         if not isinstance(content, str):
             raise LlamaRuntimeError("Local llama-server returned non-string completion content.")
         return content.strip()
+
+    def stream_text(
+        self,
+        *,
+        system_prompt: str,
+        user_prompt: str,
+        history: Sequence[tuple[str, str]] | None = None,
+        temperature: float = 0.2,
+        max_tokens: int = 2048,
+        seed: int = 42,
+        idle_timeout_seconds: float = DEFAULT_STREAM_IDLE_TIMEOUT_SECONDS,
+        max_total_seconds: float = DEFAULT_STREAM_MAX_TOTAL_SECONDS,
+        cancel_event: threading.Event | None = None,
+    ) -> Iterator[str]:
+        """Stream token deltas from local 127.0.0.1 llama-server with CAG (`cache_prompt: true`) and idle timeout.
+
+        Aborts only if no new token arrives within `idle_timeout_seconds` (default 20s)
+        or if overall streaming exceeds the generous `max_total_seconds` safety cap (default 300s).
+        """
+        endpoint = f"{validate_loopback_url(self.base_url)}/v1/chat/completions"
+        effective_idle = max(0.05, float(idle_timeout_seconds))
+        effective_total = max(effective_idle, float(max_total_seconds))
+
+        if self.manager is not None:
+            if not self.manager.is_running():
+                self.manager.start()
+            else:
+                self.manager.touch()
+
+        messages: list[dict[str, str]] = [{"content": system_prompt, "role": "system"}]
+        if history:
+            for role, content in history:
+                cleaned_content = str(content).replace("\x00", "").strip()
+                if not cleaned_content:
+                    continue
+                norm_role = "assistant" if str(role).strip().lower() == "assistant" else "user"
+                messages.append({"content": cleaned_content, "role": norm_role})
+        messages.append({"content": user_prompt, "role": "user"})
+
+        payload = {
+            "cache_prompt": True,
+            "max_tokens": max_tokens,
+            "messages": messages,
+            "repeat_penalty": 1.1,
+            "seed": seed,
+            "stream": True,
+            "temperature": temperature,
+        }
+        encoded = json.dumps(payload, sort_keys=True).encode("utf-8")
+        request = urllib.request.Request(
+            endpoint,
+            data=encoded,
+            headers={
+                "Accept": "text/event-stream",
+                "Content-Type": "application/json",
+            },
+            method="POST",
+        )
+
+        started_at = time.monotonic()
+        try:
+            with self._urlopen(request, timeout=effective_idle) as response:
+                last_activity = time.monotonic()
+                while True:
+                    if cancel_event is not None and cancel_event.is_set():
+                        return
+                    if (time.monotonic() - started_at) > effective_total:
+                        raise LlamaRuntimeError(
+                            f"Local llama-server stream exceeded overall safety cap ({effective_total:.1f}s)."
+                        )
+                    readline_fn = getattr(response, "readline", None)
+                    if callable(readline_fn):
+                        raw_line = readline_fn()
+                    else:
+                        raw_line = response.read()
+                    if not raw_line:
+                        break
+                    now = time.monotonic()
+                    if (now - last_activity) > effective_idle:
+                        raise LlamaRuntimeError(
+                            f"Local llama-server stream idle timeout ({effective_idle:.1f}s without tokens)."
+                        )
+                    line = raw_line.decode("utf-8", errors="replace").strip()
+                    if not line or line.startswith(":"):
+                        continue
+                    if not line.startswith("data:"):
+                        continue
+                    data_str = line[5:].strip()
+                    if data_str == "[DONE]":
+                        break
+                    try:
+                        chunk_obj = json.loads(data_str)
+                    except json.JSONDecodeError:
+                        continue
+                    choices = chunk_obj.get("choices")
+                    if not isinstance(choices, list) or not choices:
+                        continue
+                    delta_obj = choices[0].get("delta") if isinstance(choices[0], dict) else None
+                    if not isinstance(delta_obj, dict):
+                        continue
+                    token_text = delta_obj.get("content")
+                    if isinstance(token_text, str) and token_text:
+                        last_activity = time.monotonic()
+                        yield token_text
+        except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, OSError) as exc:
+            raise LlamaRuntimeError(f"Local llama-server stream failed or timed out: {exc}") from exc
+        finally:
+            if self.manager is not None and self.manager.is_running():
+                self.manager.touch()

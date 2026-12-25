@@ -2246,3 +2246,35 @@ input[type="radio"]:disabled {
     flex-basis: 220px;
   }
 }
+
+/* ---------- Live SSE Streaming & Fast-Path Citations ---------- */
+
+.streaming-markdown-live {
+  position: relative;
+}
+
+.streaming-cursor {
+  display: inline-block;
+  width: 7px;
+  height: 15px;
+  margin-left: 3px;
+  border-radius: 2px;
+  background: var(--accent-solid);
+  vertical-align: text-bottom;
+  animation: sdesk-blink 0.9s steps(2, start) infinite;
+}
+
+@keyframes sdesk-blink {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.15;
+  }
+}
+
+.fast-path-citations {
+  padding-top: 10px;
+  border-top: 1px dashed var(--border-hairline);
+}
